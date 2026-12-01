@@ -1,0 +1,10 @@
+name = "CertalKernel"
+version = "0.1.0"
+defaultTargets = ["CertalKernel", "certal_conformance"]
+
+[[lean_lib]]
+name = "CertalKernel"
+
+[[lean_exe]]
+name = "certal_conformance"
+root = "CertalKernel.ConformanceMain"

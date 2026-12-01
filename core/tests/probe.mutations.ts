@@ -1,0 +1,516 @@
+import { execFile } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
+
+interface MutationSpec {
+  readonly id: string;
+  readonly file: string;
+  readonly name: string;
+  readonly before: string;
+  readonly after: string;
+}
+
+const MUTATIONS: readonly MutationSpec[] = [
+  {
+    id: 'M01',
+    file: 'kernel/step.ts',
+    name: 'batch finalized without PASS',
+    before: "if (!attempt || attempt.status !== 'VERIFIED' || !attempt.binding || !attempt.snapshot)",
+    after: 'if (!attempt || !attempt.binding || !attempt.snapshot)',
+  },
+  {
+    id: 'M02',
+    file: 'kernel/step.ts',
+    name: 'scopeHash check skipped in FinalizeBatch',
+    before:
+      "const currentScopeHash = computeScopeHash(state, attempt.scopeId, attempt.classId, envelope.nowMs);\n      if (attempt.binding.scopeHash !== currentScopeHash) {\n        const { nextState, decision } = recordConflictStreak(stateAfterRedact, 'STALE_SCOPE');\n        return commitEntry(state, nextState, envelope, payloadHash, false, decision, [], attempt.scopeId, attempt.classId, attempt.diffHash, attempt.snapshot.hash);",
+    after:
+      "const currentScopeHash = computeScopeHash(state, attempt.scopeId, attempt.classId, envelope.nowMs);\n      if (false && attempt.binding.scopeHash !== currentScopeHash) {\n        const { nextState, decision } = recordConflictStreak(stateAfterRedact, 'STALE_SCOPE');\n        return commitEntry(state, nextState, envelope, payloadHash, false, decision, [], attempt.scopeId, attempt.classId, attempt.diffHash, attempt.snapshot.hash);",
+  },
+  {
+    id: 'M03',
+    file: 'kernel/witness.ts',
+    name: 'inputSnapshotHash check skipped in WitnessVerdict',
+    before: 'pv.inputSnapshotHash !== ev.inputSnapshotHash',
+    after: 'false',
+  },
+  {
+    id: 'M04',
+    file: 'kernel/witness.ts',
+    name: 'verdict with a wrong verifyId accepted',
+    before: 'pv.verifyId !== ev.verifyId ||',
+    after: 'false ||',
+  },
+  {
+    id: 'M05',
+    file: 'kernel/step.ts',
+    name: 'IRREVERSIBLE batch needs no approval',
+    before: "const hasIrreversible = ev.ops.some((o) => o.reversibility === 'IRREVERSIBLE');",
+    after: 'const hasIrreversible = false;',
+  },
+  {
+    id: 'M06',
+    file: 'kernel/step.ts',
+    name: 'spent approval used again',
+    before:
+      "if (hooks?.isApprovalSpent?.(approval.approvalId) || state.spentApprovals.includes(approval.approvalId)) {\n    return 'APPROVAL_ALREADY_SPENT';\n  }",
+    after: 'if (false) return "APPROVAL_ALREADY_SPENT";',
+  },
+  {
+    id: 'M07',
+    file: 'kernel/step.ts',
+    name: 'hard pin bypassed',
+    before: "if (pin.kind === 'H') {\n        return { blockedBy: 'PIN_HARD_BLOCKED', softPenalty: 0, softEscalate: false };\n      }",
+    after: "if (false && pin.kind === 'H') {\n        return { blockedBy: 'PIN_HARD_BLOCKED', softPenalty: 0, softEscalate: false };\n      }",
+  },
+  {
+    id: 'M08',
+    file: 'kernel/step.ts',
+    name: 'clock regression accepted',
+    before: 'if (envelope.nowMs < state.lastNowMs)',
+    after: 'if (false && envelope.nowMs < state.lastNowMs)',
+  },
+  {
+    id: 'M09',
+    file: 'kernel/step.ts',
+    name: 'actor change inside an attempt goes unnoticed',
+    before: 'if (ev.executorId !== attempt.executorId)',
+    after: 'if (false && ev.executorId !== attempt.executorId)',
+  },
+  {
+    id: 'M10',
+    file: 'kernel/step.ts',
+    name: 'input with Grade = unknown accepted',
+    before: "if (ev.snapshot.confidence === 'unknown' && !attempt.isRiskReducing)",
+    after: "if (false && ev.snapshot.confidence === 'unknown' && !attempt.isRiskReducing)",
+  },
+  {
+    id: 'M11',
+    file: 'kernel/step.ts',
+    name: 'opId conflict treated as an idempotent replay',
+    before: 'if (existingOp.payloadHash === payloadHash)',
+    after: 'if (true || existingOp.payloadHash === payloadHash)',
+  },
+  {
+    id: 'M12',
+    file: 'kernel/effects.ts',
+    name: 'Deliver sent again instead of Reconcile after UNKNOWN',
+    before:
+      "const reconcileIntent: Intent = {\n      kind: 'Reconcile',\n      effectId: eff.effectId,\n      recipientId: eff.recipientId,\n      attemptNumber: nextCount,\n    };",
+    after:
+      "const reconcileIntent: Intent = {\n      kind: 'Deliver',\n      effectId: eff.effectId,\n      batchId: eff.batchId,\n      scopeId: eff.scopeId,\n      classId: eff.classId,\n      recipientId: eff.recipientId,\n      supportsCas: eff.supportsCas,\n      binding: eff.binding,\n      postCommitScopeHash: '',\n      approvalExpiresAtMs: eff.approvalExpiresAtMs,\n      payload: eff.actionPayload,\n    };",
+  },
+  {
+    id: 'M13',
+    file: 'kernel/witness.ts',
+    name: 'cost regression in optimization does not escalate to approval',
+    before: 'escalateCost: opt.costDeltaMicroUnits > 0,',
+    after: 'escalateCost: false,',
+  },
+  {
+    id: 'M14',
+    file: 'kernel/undo.ts',
+    name: 'OriginUndo overwrites a direct human edit',
+    before: 'if (currentSlot.batchId !== batch.batchId)',
+    after: 'if (false && currentSlot.batchId !== batch.batchId)',
+  },
+  {
+    id: 'M15',
+    file: 'kernel/undo.ts',
+    name: 'OriginUndo ignores a human-owned dependent object',
+    before: 'if (dep?.blocked)',
+    after: 'if (false && dep?.blocked)',
+  },
+  {
+    id: 'M16',
+    file: 'kernel/step.ts',
+    name: 'op.classId bypasses the 2D lease in SubmitBatch',
+    before: "if (hasOutOfLeaseClass(attempt.classId, ev.ops)) {\n        const { nextState, decision } = recordFailStreak(\n          {\n            ...stateAfterRedact,\n            ...recordClusterOutcome(state, attempt.toolId, attempt.clusterId, 'VIOLATION', state.serverSeq + 1, hooks),\n          },\n          'OP_CLASS_OUT_OF_LEASE',\n        );",
+    after: "if (false && hasOutOfLeaseClass(attempt.classId, ev.ops)) {\n        const { nextState, decision } = recordFailStreak(\n          {\n            ...stateAfterRedact,\n            ...recordClusterOutcome(state, attempt.toolId, attempt.clusterId, 'VIOLATION', state.serverSeq + 1, hooks),\n          },\n          'OP_CLASS_OUT_OF_LEASE',\n        );",
+  },
+  {
+    id: 'M17',
+    file: 'kernel/witness.ts',
+    name: 'WitnessVerdict accepted from a non-System origin',
+    before: "if (cleanEnvelope.auth.origin.kind !== 'System') {\n    const { nextState, decision } = recordFailStreak(stateAfterRedact, 'FORBIDDEN_ORIGIN');",
+    after: "if (false && cleanEnvelope.auth.origin.kind !== 'System') {\n    const { nextState, decision } = recordFailStreak(stateAfterRedact, 'FORBIDDEN_ORIGIN');",
+  },
+  {
+    id: 'M18',
+    file: 'kernel/effects.ts',
+    name: 'EffectTransition accepted from a non-System origin',
+    before: "if (cleanEnvelope.auth.origin.kind !== 'System') {\n    const { nextState, decision } = recordFailStreak(stateAfterRedact, 'FORBIDDEN_ORIGIN');",
+    after: "if (false && cleanEnvelope.auth.origin.kind !== 'System') {\n    const { nextState, decision } = recordFailStreak(stateAfterRedact, 'FORBIDDEN_ORIGIN');",
+  },
+  {
+    id: 'M19',
+    file: 'kernel/undo.ts',
+    name: 'OriginUndo accepted from a non-Human origin',
+    before: "if (cleanEnvelope.auth.origin.kind !== 'Human') {\n    const { nextState, decision } = recordFailStreak(stateAfterRedact, 'FORBIDDEN_ORIGIN');",
+    after: "if (false && cleanEnvelope.auth.origin.kind !== 'Human') {\n    const { nextState, decision } = recordFailStreak(stateAfterRedact, 'FORBIDDEN_ORIGIN');",
+  },
+  {
+    id: 'M20',
+    file: 'kernel/undo.ts',
+    name: 'OriginUndo allowed while an external effect is active',
+    before: 'if (hasActiveEffect) {',
+    after: 'if (false && hasActiveEffect) {',
+  },
+  {
+    id: 'M21',
+    file: 'kernel/leases.ts',
+    name: 'leaseEpoch fencing skipped in RenewLease',
+    before: 'if (!lease || lease.leaseEpoch !== ev.leaseEpoch)',
+    after: 'if (!lease)',
+  },
+  {
+    id: 'M22',
+    file: 'kernel/common.ts',
+    name: 'conflictStreak halts instead of pausing',
+    before: "const decision: Decision = shouldPause\n    ? { code: 'PAUSE', reason: `CONTENTION_LIMIT:${reason}` }",
+    after: "const decision: Decision = shouldPause\n    ? { code: 'HALT', reason: `CONTENTION_LIMIT:${reason}` }",
+  },
+  {
+    id: 'M23',
+    file: 'runtime/outbox.ts',
+    name: 'approval expiry not checked before send in OutboxWorker',
+    before: "if (item.approvalExpiresAtMs !== null && currentNow > item.approvalExpiresAtMs) {\n          abortReason = 'APPROVAL_EXPIRED_BEFORE_SEND';",
+    after: "if (false && item.approvalExpiresAtMs !== null && currentNow > item.approvalExpiresAtMs) {\n          abortReason = 'APPROVAL_EXPIRED_BEFORE_SEND';",
+  },
+  {
+    id: 'M24',
+    file: 'runtime/outbox.ts',
+    name: 'scopeHash freshness not checked before send in OutboxWorker',
+    before: "if (liveScopeHash !== item.scopeHash) {\n            abortReason = 'SCOPE_STALE_BEFORE_SEND';\n          }",
+    after: "if (false && liveScopeHash !== item.scopeHash) {\n            abortReason = 'SCOPE_STALE_BEFORE_SEND';\n          }",
+  },
+  {
+    id: 'M25',
+    file: 'runtime/outbox.ts',
+    name: 'write-ahead transitionToInFlight skipped before I/O',
+    before: 'const inFlight = this.store.transitionToInFlight(item.effectId, currentNow);',
+    after: 'const inFlight = item;',
+  },
+  {
+    id: 'M26',
+    file: 'kernel/undo.ts',
+    name: 'OriginUndo without CAS degrades HALTED to PAUSED',
+    before: 'const nextTaskStatus = needsManual ? pauseUnlessHalted(prevState.taskStatus) : prevState.taskStatus;',
+    after: "const nextTaskStatus = needsManual ? 'PAUSED' : prevState.taskStatus;",
+  },
+  {
+    id: 'M27',
+    file: 'runtime/outbox.ts',
+    name: 'recoverInFlight ignores INTENT after a crash',
+    before: "stateEff.status === 'INTENT' ||\n          stateEff.status === 'IN_FLIGHT' ||",
+    after: "stateEff.status === 'IN_FLIGHT' ||",
+  },
+  {
+    id: 'M28',
+    file: 'kernel/leases.ts',
+    name: 'lease.ownerId not checked in RenewLease',
+    before: 'if (lease && lease.ownerId !== cleanEnvelope.auth.origin.actorId) {',
+    after: 'if (false && lease && lease.ownerId !== cleanEnvelope.auth.origin.actorId) {',
+  },
+  {
+    id: 'M29',
+    file: 'kernel/step.ts',
+    name: 'SHADOW tier bypassed in SubmitBatch',
+    before: "autonomy !== null &&\n        autonomy.tier === 'SHADOW' &&\n        ev.ops.some((o) => o.externalEffect !== undefined)",
+    after: 'false',
+  },
+  {
+    id: 'M30',
+    file: 'runtime/engine.ts',
+    name: 'raw envelope with secrets written to SQLiteStore',
+    before: 'this.store.commitStep(result.logEntry, cleanEnvelope, result.intents, cleanEnvelope.nowMs, {',
+    after: 'this.store.commitStep(result.logEntry, rawEnvelope, result.intents, cleanEnvelope.nowMs, {',
+  },
+  {
+    id: 'M31',
+    file: 'kernel/step.ts',
+    name: 'ExpireUndoWindow -> UNDO_EXPIRED unblocks OpenAttempt while HALTED',
+    before: "taskStatus: state.taskStatus,\n        undoExpiredScopes: nextUndoExpiredScopes,",
+    after: "taskStatus: state.taskStatus === 'HALTED' ? ('UNDO_EXPIRED' as never) : state.taskStatus,\n        undoExpiredScopes: nextUndoExpiredScopes,",
+  },
+  {
+    id: 'M32',
+    file: 'kernel/effects.ts',
+    name: 'effect stays UNKNOWN after RECONCILE_EXHAUSTED (endless outbox loop)',
+    before: "const nextStatus: EffectStatus = exhausted\n      ? 'RECONCILE_EXHAUSTED'\n      : eff.compensating\n        ? 'COMP_UNKNOWN'\n        : 'UNKNOWN';",
+    after: "const nextStatus: EffectStatus = eff.compensating ? 'COMP_UNKNOWN' : 'UNKNOWN';",
+  },
+  {
+    id: 'M33',
+    file: 'runtime/outbox.ts',
+    name: 'raw __certalBlobRef pointer sent to transport.deliver unresolved',
+    before: "const hydrated = this.hydrateRecordForTransport(inFlight);\n          if (!hydrated.ok) {\n            outcome = { status: 'REFUSED', reason: hydrated.reason };\n          } else if (hydrated.record.effectKind === 'Compensate') {\n            outcome = await this.transport.compensate(hydrated.record);\n          } else {\n            outcome = await this.transport.deliver(hydrated.record);\n          }",
+    after: "if (inFlight.effectKind === 'Compensate') {\n            outcome = await this.transport.compensate(inFlight);\n          } else {\n            outcome = await this.transport.deliver(inFlight);\n          }",
+  },
+  {
+    id: 'M34',
+    file: 'kernel/validation.ts',
+    name: 'negative costEstimateMicroUnits or budgetCpuMs in SubmitBatch lowers the spent budget',
+    before: '        isOptionalNonNegSafeInt(ev.budgetCpuMs) &&\n        isOptionalNonNegSafeInt(ev.costEstimateMicroUnits) &&\n',
+    after: '',
+  },
+  {
+    id: 'M35',
+    file: 'kernel/validation.ts',
+    name: 'negative extra* fields in HumanResume shrink the limits',
+    before: '        isOptionalNonNegSafeInt(ev.extraAttempts) &&\n        isOptionalNonNegSafeInt(ev.extraCpuMs) &&\n        isOptionalNonNegSafeInt(ev.extraCostMicroUnits)\n',
+    after: '        true\n',
+  },
+  {
+    id: 'M36',
+    file: 'runtime/store.ts',
+    name: 'replay ignores the stored genesis policy and takes constructor overrides',
+    before: '    }\n  }\n  return stored;\n}',
+    after: '    }\n  }\n  return createInitialState(policyOverrides).policy;\n}',
+  },
+  {
+    id: 'M37',
+    file: 'kernel/step.ts',
+    name: 'HumanEdit does not raise the global epoch',
+    before: 'const nextEpoch = state.epoch + 1;\n      const key = slotKey(ev.scopeId, ev.classId, ev.objectId, ev.field);',
+    after: 'const nextEpoch = state.epoch;\n      const key = slotKey(ev.scopeId, ev.classId, ev.objectId, ev.field);',
+  },
+  {
+    id: 'M38',
+    file: 'runtime/engine.ts',
+    name: 'server time is not raised to the state time after the human lane overtakes',
+    before: '? Math.max(preparedEnvelope.nowMs, this.state.lastNowMs)',
+    after: '? preparedEnvelope.nowMs',
+  },
+  {
+    id: 'M39',
+    file: 'kernel/step.ts',
+    name: 'HumanEdit does not raise the epoch of its own scope',
+    before: 'scopeEpochs: bumpScopeEpoch(state.scopeEpochs, ev.scopeId),',
+    after: 'scopeEpochs: state.scopeEpochs,',
+  },
+  {
+    id: 'M40',
+    file: 'kernel/common.ts',
+    name: 'scope epoch ignores global human events (key *)',
+    before: "return (state.scopeEpochs[scopeId] ?? 0) + (state.scopeEpochs['*'] ?? 0);",
+    after: 'return state.scopeEpochs[scopeId] ?? 0;',
+  },
+  {
+    id: 'M41',
+    file: 'kernel/undo.ts',
+    name: 'OriginUndo compensates automatically despite a field conflict',
+    before: 'if (!eff.supportsCas || conflictBlocksCompensation) {',
+    after: 'if (!eff.supportsCas) {',
+  },
+  {
+    id: 'M42',
+    file: 'runtime/engine.ts',
+    name: 'runtime port lets a forbidden origin through',
+    before: "if (typeof kind !== 'string' || !allowed.has(kind)) {",
+    after: "if (typeof kind !== 'string') {",
+  },
+  {
+    id: 'M43',
+    file: 'kernel/common.ts',
+    name: 'default policy does not require an approval signature',
+    before: '  enforceApprovalSignature: true,',
+    after: '  enforceApprovalSignature: false,',
+  },
+];
+
+/**
+ * Maps each mutant to the kernel laws it attacks.
+ * C1 fresh proof, C2 consent on content, C3 pins, C4 budget and HALTED, C5 independent witness,
+ * C6 stable actor and owner, C7 2D isolation and hashes, CN1 human priority, CN3 fail closed.
+ * Other tags name a subsystem: EFFECTS, UNDO, REPLAY, CLOCK, TRUST, SCOPE, INGRESS, DET (determinism).
+ */
+const LAWS: Readonly<Record<string, readonly string[]>> = {
+  M01: ['C1'],
+  M02: ['C1', 'C7'],
+  M03: ['C1'],
+  M04: ['C1', 'C5'],
+  M05: ['C2'],
+  M06: ['C2'],
+  M07: ['C3'],
+  M08: ['DET'],
+  M09: ['C6'],
+  M10: ['CN3'],
+  M11: ['DET'],
+  M12: ['EFFECTS'],
+  M13: ['C2'],
+  M14: ['CN1', 'EFFECTS'],
+  M15: ['EFFECTS'],
+  M16: ['C7'],
+  M17: ['C5'],
+  M18: ['EFFECTS'],
+  M19: ['CN1'],
+  M20: ['EFFECTS'],
+  M21: ['C7'],
+  M22: ['C4'],
+  M23: ['C2'],
+  M24: ['C1'],
+  M25: ['EFFECTS'],
+  M26: ['C4'],
+  M27: ['EFFECTS'],
+  M28: ['C6'],
+  M29: ['C2'],
+  M30: ['INGRESS'],
+  M31: ['C4'],
+  M32: ['EFFECTS'],
+  M33: ['INGRESS'],
+  M34: ['C4'],
+  M35: ['C4'],
+  M36: ['REPLAY'],
+  M37: ['CN1'],
+  M38: ['CN1', 'CLOCK'],
+  M39: ['CN1', 'SCOPE'],
+  M40: ['CN1', 'SCOPE'],
+  M41: ['EFFECTS', 'UNDO'],
+  M42: ['C2', 'TRUST'],
+  M43: ['C2', 'TRUST'],
+};
+
+const REQUIRED_LAWS: readonly string[] = ['C1', 'C2', 'C3', 'C4', 'C5', 'C6', 'C7', 'CN1', 'CN3', 'EFFECTS'];
+
+function copyDirRecursive(src: string, dest: string): void {
+  fs.mkdirSync(dest, { recursive: true });
+  for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
+    const srcPath = path.join(src, entry.name);
+    const destPath = path.join(dest, entry.name);
+    if (entry.isDirectory()) {
+      copyDirRecursive(srcPath, destPath);
+    } else if (entry.isFile()) {
+      fs.copyFileSync(srcPath, destPath);
+    }
+  }
+}
+
+function cleanupDir(dir: string): void {
+  try {
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  } catch {
+    // Windows may release the temporary directory late
+  }
+}
+
+async function runTestSuiteIn(workRoot: string): Promise<{ ok: boolean; output: string }> {
+  const coreRoot = path.join(workRoot, 'core');
+  const testFiles = [
+    path.join(coreRoot, 'tests', 'kernel.laws.test.ts'),
+    path.join(coreRoot, 'tests', 'interleavings.bfs.test.ts'),
+    path.join(coreRoot, 'tests', 'sqlite.replay.test.ts'),
+    path.join(coreRoot, 'tests', 'e2e.sdk.test.ts'),
+  ];
+  try {
+    const { stdout } = await execFileAsync(process.execPath, ['--test', ...testFiles], {
+      cwd: workRoot,
+      encoding: 'utf8',
+    });
+    return { ok: true, output: stdout };
+  } catch (err) {
+    const e = err as { stdout?: string; stderr?: string };
+    return { ok: false, output: `${e.stdout ?? ''}\n${e.stderr ?? ''}` };
+  }
+}
+
+function createWorkspaceCopy(srcCore: string, tmpBase: string, tag: string): string {
+  const workRoot = path.join(tmpBase, tag);
+  const workCore = path.join(workRoot, 'core');
+  copyDirRecursive(srcCore, workCore);
+  fs.writeFileSync(path.join(workRoot, 'package.json'), JSON.stringify({ type: 'module' }), 'utf8');
+  return workRoot;
+}
+
+async function main(): Promise<number> {
+  const unmapped = MUTATIONS.filter((m) => (LAWS[m.id] ?? []).length === 0).map((m) => m.id);
+  if (unmapped.length > 0) {
+    console.error(`ERROR: mutants without an assigned law: ${unmapped.join(', ')}`);
+    return 1;
+  }
+  const repoRoot = process.cwd();
+  const srcCore = path.join(repoRoot, 'core');
+  const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'certal-probe-'));
+
+  try {
+    const baseRoot = createWorkspaceCopy(srcCore, tmpBase, 'baseline');
+    const baseline = await runTestSuiteIn(baseRoot);
+    cleanupDir(baseRoot);
+
+    if (!baseline.ok) {
+      console.error('ERROR: the baseline test suite failed in the working copy:');
+      console.error(baseline.output);
+      return 1;
+    }
+    console.log(`Baseline is green. Running ${MUTATIONS.length} mutants...`);
+
+    const results = new Array<{ id: string; name: string; killed: boolean }>(MUTATIONS.length);
+    let nextIdx = 0;
+    const concurrency = 4;
+
+    async function worker(): Promise<void> {
+      while (true) {
+        const idx = nextIdx;
+        nextIdx += 1;
+        if (idx >= MUTATIONS.length) return;
+
+        const mut = MUTATIONS[idx]!;
+        const workRoot = createWorkspaceCopy(srcCore, tmpBase, mut.id);
+        try {
+          const targetPath = path.join(workRoot, 'core', ...mut.file.split('/'));
+          const original = fs.readFileSync(targetPath, 'utf8');
+          const occurrences = original.split(mut.before).length - 1;
+          if (occurrences !== 1) {
+            throw new Error(
+              `${mut.id} (${mut.file}): mutation pattern occurs ${occurrences} times (expected 1)`,
+            );
+          }
+          fs.writeFileSync(targetPath, original.replace(mut.before, mut.after), 'utf8');
+          const res = await runTestSuiteIn(workRoot);
+          results[idx] = { id: mut.id, name: mut.name, killed: !res.ok };
+        } finally {
+          cleanupDir(workRoot);
+        }
+      }
+    }
+
+    await Promise.all(Array.from({ length: concurrency }, () => worker()));
+
+    let killed = 0;
+    const killedPerLaw = new Map<string, number>();
+    for (const r of results) {
+      const laws = LAWS[r.id] ?? [];
+      if (r.killed) {
+        killed += 1;
+        for (const law of laws) killedPerLaw.set(law, (killedPerLaw.get(law) ?? 0) + 1);
+        console.log(`${r.id} [${laws.join(', ')}] (${r.name}): killed`);
+      } else {
+        console.error(`${r.id} [${laws.join(', ')}] (${r.name}): SURVIVED`);
+      }
+    }
+    const coverage = [...killedPerLaw.entries()]
+      .sort((a, b) => (a[0] < b[0] ? -1 : 1))
+      .map(([law, count]) => `${law}=${count}`)
+      .join(' ');
+    console.log(`Killed mutants by law: ${coverage}`);
+    const uncovered = REQUIRED_LAWS.filter((law) => (killedPerLaw.get(law) ?? 0) === 0);
+    if (uncovered.length > 0) {
+      console.error(`ERROR: laws without a killed mutant: ${uncovered.join(', ')}`);
+    }
+    console.log(`Mutation result: ${killed}/${MUTATIONS.length} killed.`);
+    return killed === MUTATIONS.length && uncovered.length === 0 ? 0 : 1;
+  } finally {
+    cleanupDir(tmpBase);
+  }
+}
+
+main()
+  .then((code) => process.exit(code))
+  .catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });

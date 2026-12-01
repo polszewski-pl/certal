@@ -1,0 +1,212 @@
+# Certal
+
+A deterministic execution firewall and runtime for AI agents.
+
+Timeouts do not double-charge. Human edits do not get clobbered. Runaway agent loops hit a hard halt.
+
+Certal sits between untrusted agents and real state. An agent never writes state or fires a side effect directly. It submits typed proposals to a pure decision kernel, which is modelled and proven in Lean 4 and backed by a single-writer SQLite WAL log, a write-ahead outbox and signed operator approvals.
+
+| | |
+|---|---|
+| Runtime dependencies | None. Node.js 24 built-ins only, including `node:sqlite` and `node:crypto`. |
+| Machine-checked core | 29 theorems in Lean 4.34.0, no Mathlib, no `sorry`. The model is checked against the TypeScript kernel on 1,622 conformance vectors. |
+| Hostile agents | Origin-restricted ports stop agent code from forging human edits, witness verdicts or approvals. |
+| License | MIT |
+
+```text
+  Agent (untrusted)             Witness (System)             Operator (Human)
+         │                             │                            │
+         ▼                             ▼                            ▼
+  ┌─────────────────────────────────────────────────────────────────────────┐
+  │                      CertalRuntime (single writer)                      │
+  │   agent queue ◄──────────── human priority lane (skips the queue)       │
+  │   secret redaction, blob offload                                        │
+  │                                   │                                     │
+  │                                   ▼                                     │
+  │             pure decision kernel: step(state, envelope, hooks)          │
+  │      leases · pins · budgets · signed approvals · Lean 4 model          │
+  └──────────────────────────┬─────────────────────────────┬────────────────┘
+                             ▼                             ▼
+                    SQLite WAL log                  write-ahead outbox
+            RFC 8785 JSON + SHA-256 chain     INTENT → IN_FLIGHT → APPLIED
+            atomic per step, replayable       crash or timeout → reconcile only
+```
+
+## Why Certal exists
+
+Prompt guardrails stop working when an agent meets a real production edge case.
+
+**The timeout double-send.** A call to an external API times out after it succeeded on the remote side. A retry charges or trades twice. Certal records every external effect before sending it, moves a crash or a timeout to `UNKNOWN`, and from there allows only `Reconcile`. It never delivers the same effect a second time.
+
+**The human overwrite.** An operator fixes a record while an agent is mid-flight, and the agent overwrites the fix two seconds later. In Certal a human edit skips the queue, evicts the colliding agent lease, raises the epoch of that scope and invalidates the agent's stale work. Other scopes keep running.
+
+**The silent undo trap.** Rolling back an agent's changes often wipes later human edits. Certal's undo restores only the fields that still belong to that agent batch and keeps what the human changed. When a field conflicts, compensation of the external effect goes to the operator instead of firing on its own.
+
+**The approval bypass.** A human-in-the-loop flag is useless if the agent can change the payload after approval or replay an old token. Certal binds each approval to the exact diff, scope hash and input snapshot. A token is single-use, it expires, and by default it must carry the operator's signature.
+
+## Guarantees
+
+| Mechanism | What the kernel enforces |
+|---|---|
+| Fresh proof | A batch closes only with a `PASS` witness verdict that matches the live scope hash, scope epoch and input snapshot. |
+| Human priority | A human edit bypasses the agent queue, evicts colliding leases and invalidates stale work in its scope. Other scopes are untouched. |
+| Signed consent | An approval binds `diffHash`, `scopeHash` and `inputSnapshotHash`. It is single-use, time-bounded and signature-checked by default. |
+| Autonomy ladder | A new tool starts in `SHADOW`: external effects are blocked and every batch needs a signed approval. Clean history raises the tier, a violation drops it. |
+| Pins | A hard pin blocks agent writes. A timed pin blocks them until it expires. A soft pin adds cost or escalates to approval. |
+| Hard budgets | Attempt, CPU and cost limits pause the task. A fail streak moves it to `HALTED`, which only a human `HumanReset` clears. |
+| Crash-safe effects | Every external call goes through the write-ahead outbox. An unknown outcome can only be reconciled. |
+| Undo by origin | A human reverts an agent batch field by field. Later human edits stay. Conflicting compensations go to the operator. |
+
+## Quick start
+
+Requires Node.js 24 or newer. The package is not on npm yet, so build it from source.
+
+```bash
+git clone https://github.com/polszewski-pl/certal.git
+cd certal
+npm install
+npm run build
+```
+
+An agent changes two fields, a human corrects one of them, and the undo reverts only what is still the agent's.
+
+```js
+import { CertalRuntime, InMemoryStore } from 'certal/runtime';
+import { EmbeddedToolSdk, InMemoryReferenceAdapter } from 'certal/adapters';
+
+const adapter = new InMemoryReferenceAdapter();
+const runtime = new CertalRuntime({
+  store: new InMemoryStore(),
+  hooks: adapter.hooks,
+  // Demo settings. The default policy starts a new tool in SHADOW,
+  // which blocks external effects and requires a signed approval.
+  policyOverrides: {
+    enforceAutonomyLadder: false,
+    requiredWitnessStages: ['L0'],
+  },
+});
+const sdk = new EmbeddedToolSdk(runtime, adapter);
+
+// 1. The agent proposes a batch. The kernel checks the lease,
+//    the base revisions and the witness verdict.
+const outcome = await sdk.agent.executeToolCall({
+  opId: 'call-1',
+  attemptId: 'attempt-1',
+  taskId: 'task-1',
+  toolId: 'crm',
+  domainObjectId: 'order-42',
+  executorId: 'agent-a',
+  scopeId: 'orders',
+  classId: 'order-fields',
+  rawInputs: { source: 'demo' },
+  confidence: 'exact',
+  ops: [
+    {
+      opIndex: 0,
+      objectId: 'order-42',
+      classId: 'order-fields',
+      field: 'status',
+      expectedBeforeRev: 0,
+      beforeValue: null,
+      afterValue: 'booked',
+      reversibility: 'REVERSIBLE',
+    },
+    {
+      opIndex: 1,
+      objectId: 'order-42',
+      classId: 'order-fields',
+      field: 'note',
+      expectedBeforeRev: 0,
+      beforeValue: null,
+      afterValue: 'booked by agent',
+      reversibility: 'REVERSIBLE',
+    },
+  ],
+});
+console.log(outcome.finalized, outcome.reason);
+// true BATCH_FINALIZED
+
+// 2. A human overrides one field, then rolls back the agent's batch.
+await sdk.operator.humanEdit(
+  'alice', 'orders', 'order-fields', 'order-42', 'note', 'call the customer first',
+);
+const undo = await sdk.originUndo('alice', 'attempt-1', 'orders', 'wrong booking');
+
+console.log(undo.report.appliedFields);
+// [ { objectId: 'order-42', field: 'status' } ]
+console.log(undo.report.skippedConflicts.map((c) => c.reason));
+// [ 'HUMAN_OVERWRITE' ]
+```
+
+`status` goes back to `null`. Alice's `note` is untouched.
+
+## Trust boundary
+
+The SDK has three parts. Each one holds a runtime port that accepts a single origin kind and rejects anything else before it reaches the log.
+
+| Part | Port | Can do |
+|---|---|---|
+| `AgentToolSdk` | `Agent` | Acquire a lease, open an attempt, submit and finalize a batch. It cannot issue human or witness events. |
+| `WitnessService` | `System` | Run verification stages and submit verdicts. |
+| `OperatorConsole` | `Human` | Edit, approve and sign, cancel an attempt, resume, undo. |
+
+`EmbeddedToolSdk` wires all three in one process for local runs and tests. The separation is between objects, not processes. In production give agent code only an `AgentToolSdk`, and run the operator and witness ports in a separate process with its own authentication.
+
+## Architecture
+
+Imports go one way: `kernel → runtime → adapters → tests`. A static check enforces the direction.
+
+| Layer | Contents |
+|---|---|
+| [`core/kernel/`](core/kernel/index.ts) | Pure transition function `step(state, envelope, hooks)`. No I/O, no system clock, no randomness. RFC 8785 canonical JSON and SHA-256 with the `certal:v1:` domain prefix. |
+| [`core/runtime/`](core/runtime/index.ts) | `CertalRuntime` single-writer engine with a human priority lane, `SQLiteStore` (WAL) and `InMemoryStore`, secret redaction before persistence, blob offload, outbox worker with crash recovery. |
+| [`core/adapters/`](core/adapters/index.ts) | Domain adapter contracts, a reference in-memory adapter and the SDK. |
+| [`formal/CertalKernel/`](formal/README.md) | Lean 4 model of the kernel, module by module, with proofs and the `certal_conformance` runner. |
+
+The repository layout follows axiomatic design: one functional requirement, one design parameter, one directory. The decomposition and its dependency matrices are in [docs/DESIGN.md](docs/DESIGN.md).
+
+## Formal verification
+
+The model in [`formal/CertalKernel/`](formal/README.md) uses Lean 4.34.0 without Mathlib. Every theorem depends only on `propext`, `Classical.choice` and `Quot.sound`.
+
+| Theorems | Property (short form) |
+|---|---|
+| `T01`, `R01` | `HALTED` is absorbing. No sequence of events without a human `HumanReset` leaves it. |
+| `T02` | A clock that goes back returns `REJECT` with `CLOCK_REGRESSION` and changes no slots, epoch, status, batches or effects. |
+| `T03`, `T04` | A repeated `opId` with the same payload is an idempotent replay. With another payload it ends in `REJECT` or `HALT`, and nothing is applied. |
+| `T05`, `T06` | Finalizing a batch requires a verified attempt, a fresh scope epoch and a matching scope hash. A verdict that does not match the pending verification is rejected. |
+| `T16`, `T23`, `T24` | An accepted human edit leaves no colliding lease, raises the epoch of its own scope by one and does not change the epoch of any other scope. |
+| `V01`–`V04` | Non-vacuity: the assumptions of the theorems can be satisfied. |
+
+Exact statements of all 29 are in [`Challenge.lean`](formal/CertalKernel/Challenge.lean).
+
+### Proof boundaries
+
+Read these before you rely on the formal claims.
+
+- Hashes, identifiers and signature checks enter the Lean model through an oracle. The theorems hold for any oracle. SHA-256, canonical JSON and signature verification are tested in TypeScript, not proven.
+- `R01` is the only theorem over arbitrary event sequences. `T01`–`T24` describe a single step. General trace invariants are not proven.
+- The model and the TypeScript kernel are compared on 1,622 deterministic vectors that cover all 20 event kinds. That is a test. The TypeScript code is not extracted from the model.
+
+More limits are listed in [formal/README.md](formal/README.md).
+
+## Checks
+
+```bash
+npm run check          # structure, typecheck, 29 tests, 43 mutants
+npm run check:formal   # token scan, clean lake build, axiom audit, 1,622 vectors, 3 model mutations
+npm run check:all      # both
+npm run test:bench     # latency of the human lane under agent load
+```
+
+`check:formal` uses a local `lake` when it finds one. Otherwise it runs Docker with `--network none` and the image named in `CERTAL_LEAN_IMAGE` (default `certal-lean:4.34.0`).
+
+## Documentation
+
+- [docs/DESIGN.md](docs/DESIGN.md): functional requirements, design parameters, dependency matrices, kernel laws
+- [core/README.md](core/README.md): layers and modules
+- [formal/README.md](formal/README.md): what is proven, limits of the model, the conformance check
+
+## License
+
+MIT. See [LICENSE](LICENSE).

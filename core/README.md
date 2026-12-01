@@ -1,0 +1,77 @@
+# core
+
+TypeScript sources of Certal. Node.js 24 runs them directly, without a build step. `npm run build` compiles the first three layers to `dist/` for the npm package.
+
+## Layers
+
+Imports go one way. A layer may import itself and the layers above it in this table. `npm run check:structure` enforces that.
+
+| Layer | Directory | Responsibility | May import |
+|---|---|---|---|
+| Kernel | `kernel/` | Pure decision function `step(state, envelope, hooks)` | `./*`, `node:crypto` |
+| Runtime | `runtime/` | Write loop, storage, ingress filter, outbox | kernel, `node:*` |
+| Adapters | `adapters/` | Domain contracts, reference adapter, SDK | kernel, runtime, `node:*` |
+| Tests | `tests/` | Law tests, interleavings, replay, mutants, benchmark, conformance export | everything above |
+
+The reasons for this split and the dependency matrices are in [docs/DESIGN.md](../docs/DESIGN.md).
+
+## Kernel
+
+| Module | Contents |
+|---|---|
+| [jcs.ts](kernel/jcs.ts) | RFC 8785 canonical JSON, `hashCanonical` with the `certal:v1:` domain prefix, `HASH_ALG = 'sha256-jcs-v1'` |
+| [crypto.ts](kernel/crypto.ts) | Approval signatures: HMAC-SHA256 and Ed25519 |
+| [types.ts](kernel/types.ts) | State, events, intents, results |
+| [common.ts](kernel/common.ts) | Default policy, scope hash, scope epoch, log entry commit, streak counters |
+| [validation.ts](kernel/validation.ts) | Envelope shape, origin, policy bounds |
+| [leases.ts](kernel/leases.ts) | Leases on `(scopeId, classId)` with epoch fencing and owner checks |
+| [witness.ts](kernel/witness.ts) | Verdict handling, witness stages, autonomy ladder `SHADOW / APPROVAL / AUTO` |
+| [effects.ts](kernel/effects.ts) | External effect state machine, reconciliation, prefix compensation |
+| [undo.ts](kernel/undo.ts) | Undo by origin |
+| [step.ts](kernel/step.ts) | Transition function and the remaining event rules |
+
+The kernel takes time from `envelope.nowMs` and reaches storage only through `DeterministicHooks`. It never mutates its input. The tests freeze every state they pass in.
+
+## Runtime
+
+| Module | Contents |
+|---|---|
+| [store.ts](runtime/store.ts) | `InMemoryStore` and `SQLiteStore` (WAL): log, `op_index`, spent approvals, cluster index, outbox table, checkpoints, blobs, genesis policy. Replay with hash verification. |
+| [dp1.ts](runtime/dp1.ts) | Ingress filter: secret redaction, event size limit, offload of large fields to the blob store |
+| [outbox.ts](runtime/outbox.ts) | `OutboxWorker`: write-ahead delivery, checks before send, recovery after a crash |
+| [engine.ts](runtime/engine.ts) | `CertalRuntime`: single writer, human priority lane, monotonic clock, origin-restricted ports |
+
+## Adapters
+
+| Module | Contents |
+|---|---|
+| [contracts.ts](adapters/contracts.ts) | Interfaces a domain implements: input snapshot, witness stages, delivery, reconciliation |
+| [in-memory.ts](adapters/in-memory.ts) | Reference adapter used by the tests |
+| [tool-sdk.ts](adapters/tool-sdk.ts) | `AgentToolSdk`, `WitnessService`, `OperatorConsole`, and `EmbeddedToolSdk`, which wires the three in one process |
+
+## Tests
+
+| File | What it covers |
+|---|---|
+| [kernel.laws.test.ts](tests/kernel.laws.test.ts) | Kernel laws C1–C7, CN1, CN3, one scenario group per law |
+| [interleavings.bfs.test.ts](tests/interleavings.bfs.test.ts) | All orderings of verdict, human edit and finalize, plus a breadth-first state explorer |
+| [sqlite.replay.test.ts](tests/sqlite.replay.test.ts) | Restart, replay from a checkpoint, crash window between outbox and kernel |
+| [e2e.sdk.test.ts](tests/e2e.sdk.test.ts) | Full flows through the SDK, including the trust boundary |
+| [probe.mutations.ts](tests/probe.mutations.ts) | Mutants. Each one breaks a rule in a copy of the sources, and the test suite must fail. |
+| [bench.human-lane.ts](tests/bench.human-lane.ts) | Latency of human edits under agent load |
+| [export.conformance.ts](tests/export.conformance.ts) | Vectors for the Lean conformance check |
+
+## Commands
+
+Run them from the repository root.
+
+```bash
+npm run check:structure   # layout, import direction, kernel purity
+npm run typecheck
+npm test
+npm run test:mutations
+npm run test:bench
+npm run build
+```
+
+A change in `kernel/` needs the same change in [`formal/CertalKernel/`](../formal/README.md), followed by `npm run check:all`.

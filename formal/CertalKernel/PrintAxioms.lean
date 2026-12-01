@@ -1,0 +1,31 @@
+import CertalKernel.Proofs
+
+#print axioms CertalKernel.T01
+#print axioms CertalKernel.T02
+#print axioms CertalKernel.T03
+#print axioms CertalKernel.T04
+#print axioms CertalKernel.T05
+#print axioms CertalKernel.T06
+#print axioms CertalKernel.T07
+#print axioms CertalKernel.T08
+#print axioms CertalKernel.T09
+#print axioms CertalKernel.T10
+#print axioms CertalKernel.T11
+#print axioms CertalKernel.T12
+#print axioms CertalKernel.T13
+#print axioms CertalKernel.T14
+#print axioms CertalKernel.T15
+#print axioms CertalKernel.T16
+#print axioms CertalKernel.T17
+#print axioms CertalKernel.T18
+#print axioms CertalKernel.T19
+#print axioms CertalKernel.T20
+#print axioms CertalKernel.T21
+#print axioms CertalKernel.T22
+#print axioms CertalKernel.T23
+#print axioms CertalKernel.T24
+#print axioms CertalKernel.R01
+#print axioms CertalKernel.V01
+#print axioms CertalKernel.V02
+#print axioms CertalKernel.V03
+#print axioms CertalKernel.V04

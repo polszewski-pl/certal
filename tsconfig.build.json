@@ -1,0 +1,15 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": false,
+    "outDir": "dist",
+    "rootDir": "core",
+    "declaration": true,
+    "rewriteRelativeImportExtensions": true
+  },
+  "include": [
+    "core/kernel/**/*.ts",
+    "core/runtime/**/*.ts",
+    "core/adapters/**/*.ts"
+  ]
+}
