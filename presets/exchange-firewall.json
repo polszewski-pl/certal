@@ -1,0 +1,40 @@
+{
+  "version": 1,
+  "profile": "exchange",
+  "policy": {
+    "requiredWitnessStages": ["L0", "L1"],
+    "enforceApprovalSignature": true,
+    "enforceAutonomyLadder": true,
+    "maxAttempts": 20,
+    "maxReconcileAttempts": 3,
+    "maxCostMicroUnits": 5000000
+  },
+  "scopes": [
+    { "id": "orders", "classId": "order", "paths": ["orders/**"] },
+    { "id": "risk", "classId": "limit", "paths": ["risk/**"] }
+  ],
+  "pins": [
+    { "id": "risk-limits-human-only", "kind": "H", "scopeId": "risk", "classId": "*", "rule": "exposure and leverage limits are set by a human" },
+    { "id": "no-withdrawals", "kind": "H", "scopeId": "orders", "classId": "withdrawal", "rule": "agents never move funds off the venue" }
+  ],
+  "tools": {
+    "place-order": {
+      "reversibility": "IRREVERSIBLE",
+      "supportsCas": true,
+      "preflightCommand": ["node", "exchange/preflight.mjs", "--max-slippage-bps", "15", "--max-book-age-ms", "500", "--max-exposure-usd", "25000", "--max-leverage", "2"],
+      "deliverCommand": ["node", "exchange/place-order.mjs"],
+      "reconcileCommand": ["node", "exchange/reconcile-order.mjs"],
+      "compensateCommand": ["node", "exchange/cancel-order.mjs"]
+    },
+    "cancel-order": {
+      "reversibility": "COMPENSABLE",
+      "supportsCas": true,
+      "deliverCommand": ["node", "exchange/cancel-order.mjs"],
+      "reconcileCommand": ["node", "exchange/reconcile-order.mjs"]
+    }
+  },
+  "witness": {
+    "L0": { "command": ["node", "exchange/check-order-shape.mjs"], "budgetCpuMs": 2000, "requireNearMiss": false },
+    "L1": { "command": ["node", "exchange/check-risk.mjs"], "budgetCpuMs": 5000, "requireNearMiss": true, "nearMissProbeCommand": ["node", "exchange/check-risk-probe.mjs"] }
+  }
+}

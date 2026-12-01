@@ -1,4 +1,4 @@
-// Builds the npm package: compiles core/kernel, core/runtime and core/adapters to dist/ (JavaScript and type declarations).
+// Builds the npm package: compiles the layers of core/ except tests to dist/ (JavaScript and type declarations).
 // Node.js does not strip types from files under node_modules, so the package ships compiled code, not .ts sources.
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -12,10 +12,10 @@ if (!fs.existsSync(tsc)) {
 }
 fs.rmSync(path.join(root, 'dist'), { recursive: true, force: true });
 execFileSync(process.execPath, [tsc, '-p', path.join(root, 'tsconfig.build.json')], { stdio: 'inherit', cwd: root });
-for (const layer of ['kernel', 'runtime', 'adapters']) {
+for (const layer of ['kernel', 'runtime', 'adapters', 'mcp', 'cli']) {
   if (!fs.existsSync(path.join(root, 'dist', layer, 'index.js'))) {
     console.error(`The build did not create dist/${layer}/index.js`);
     process.exit(1);
   }
 }
-console.log('Built dist/ (kernel, runtime, adapters)');
+console.log('Built dist/ (kernel, runtime, adapters, mcp, cli)');

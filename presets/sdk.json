@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "profile": "sdk",
+  "policy": {
+    "requiredWitnessStages": ["L0"]
+  },
+  "scopes": [
+    { "id": "workspace", "classId": "file", "paths": ["**"] }
+  ],
+  "pins": [],
+  "tools": {
+    "edit": { "reversibility": "REVERSIBLE", "supportsCas": false }
+  },
+  "witness": {
+    "L0": { "command": ["npm", "test", "--silent"], "budgetCpuMs": 120000, "requireNearMiss": false }
+  }
+}

@@ -1,6 +1,6 @@
 # core
 
-TypeScript sources of Certal. Node.js 24 runs them directly, without a build step. `npm run build` compiles the first three layers to `dist/` for the npm package.
+TypeScript sources of Certal. Node.js 24 runs them directly, without a build step. `npm run build` compiles every layer except the tests to `dist/` for the npm package.
 
 ## Layers
 
@@ -10,7 +10,9 @@ Imports go one way. A layer may import itself and the layers above it in this ta
 |---|---|---|---|
 | Kernel | `kernel/` | Pure decision function `step(state, envelope, hooks)` | `./*`, `node:crypto` |
 | Runtime | `runtime/` | Write loop, storage, ingress filter, outbox | kernel, `node:*` |
-| Adapters | `adapters/` | Domain contracts, reference adapter, SDK | kernel, runtime, `node:*` |
+| Adapters | `adapters/` | Domain contracts, reference adapter, SDK, manifest, declared commands, operator key, approval channels, file watcher | kernel, runtime, `node:*` |
+| MCP | `mcp/` | Host of one state directory and the MCP server | kernel, runtime, adapters, `node:*` |
+| CLI | `cli/` | The `certal` command | everything above, `node:*` |
 | Tests | `tests/` | Law tests, interleavings, replay, mutants, benchmark, conformance export | everything above |
 
 The reasons for this split and the dependency matrices are in [docs/DESIGN.md](../docs/DESIGN.md).
@@ -48,6 +50,19 @@ The kernel takes time from `envelope.nowMs` and reaches storage only through `De
 | [contracts.ts](adapters/contracts.ts) | Interfaces a domain implements: input snapshot, witness stages, delivery, reconciliation |
 | [in-memory.ts](adapters/in-memory.ts) | Reference adapter used by the tests |
 | [tool-sdk.ts](adapters/tool-sdk.ts) | `AgentGateway`, `WitnessService`, `OperatorConsole`, and `EmbeddedToolSdk`, which wires the three in one process |
+| [manifest.ts](adapters/manifest.ts) | `certal.json`: validation, and the merge of parent directories that only lets a subdirectory tighten |
+| [commands.ts](adapters/commands.ts) | Witness stages and tool steps as child processes with a hard time limit |
+| [operator-auth.ts](adapters/operator-auth.ts) | Operator Ed25519 key, signed approval tokens, signed operator commands |
+| [approval-channel.ts](adapters/approval-channel.ts) | `LocalCliApprovalChannel` and `WebhookApprovalChannel` |
+| [file-watcher.ts](adapters/file-watcher.ts) | `HumanFileWatcher`: a manual file save becomes a human edit |
+
+## MCP and CLI
+
+| Module | Contents |
+|---|---|
+| [mcp/host.ts](mcp/host.ts) | `CertalHost`: manifest, SQLite log, runtime, outbox, checkpoints, the signed operator endpoint, status |
+| [mcp/server.ts](mcp/server.ts) | `McpGateway` with the five agent tools, JSON-RPC, stdio and HTTP transports |
+| [cli/main.ts](cli/main.ts) | `init`, `mcp`, `status`, `approve`, `undo`, `halt`, `reset`, `resume`, `stop`, `verify --offline`, and the `--agent` output |
 
 ## Tests
 
@@ -57,8 +72,11 @@ The kernel takes time from `envelope.nowMs` and reaches storage only through `De
 | [interleavings.bfs.test.ts](tests/interleavings.bfs.test.ts) | All orderings of verdict, human edit and finalize, plus a breadth-first state explorer |
 | [sqlite.replay.test.ts](tests/sqlite.replay.test.ts) | Restart, replay from a checkpoint, crash window between outbox and kernel |
 | [e2e.sdk.test.ts](tests/e2e.sdk.test.ts) | Full flows through the SDK, including the trust boundary |
+| [manifest.federation.test.ts](tests/manifest.federation.test.ts) | Manifest shape, presets against the schema, and the rule that a subdirectory cannot relax its parents |
+| [e2e.cli-mcp.test.ts](tests/e2e.cli-mcp.test.ts) | The `certal` processes end to end: MCP over HTTP and stdio, a human cut-in, a signed approval, undo, the offline audit, the webhook channel |
 | [probe.mutations.ts](tests/probe.mutations.ts) | Mutants. Each one breaks a rule in a copy of the sources, and the test suite must fail. |
 | [bench.human-lane.ts](tests/bench.human-lane.ts) | Latency of human edits under agent load |
+| [bench.cli.ts](tests/bench.cli.ts) | Cold start of `certal status --agent` and round trips of MCP calls |
 | [export.conformance.ts](tests/export.conformance.ts) | Vectors for the Lean conformance check |
 
 ## Commands
@@ -71,6 +89,7 @@ npm run typecheck
 npm test
 npm run test:mutations
 npm run test:bench
+npm run test:bench:cli
 npm run build
 ```
 

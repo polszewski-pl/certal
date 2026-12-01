@@ -1,0 +1,514 @@
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import {
+  computeToolAutonomy,
+  createKeyringSignatureVerifier,
+  hashBinding,
+  hashCanonical,
+  scopeEpochOf,
+  slotKey,
+} from '../kernel/index.ts';
+import type { ApprovalToken, AuthContext, CompensationPolicy, DeterministicHooks, KernelState, StepResult } from '../kernel/index.ts';
+import { CertalRuntime, OutboxWorker, SQLiteStore } from '../runtime/index.ts';
+import type { RuntimePort } from '../runtime/index.ts';
+import { LocalCliApprovalChannel, WebhookApprovalChannel } from '../adapters/approval-channel.ts';
+import type { ApprovalChannel, ApprovalNotice } from '../adapters/approval-channel.ts';
+import { CommandTransport, CommandWitness, createCommandPreflight } from '../adapters/commands.ts';
+import { FILE_FIELD, HumanFileWatcher } from '../adapters/file-watcher.ts';
+import { loadManifest, policyDifference, policyRelaxations } from '../adapters/manifest.ts';
+import type { ResolvedManifest } from '../adapters/manifest.ts';
+import { COMMAND_MAX_AGE_MS, verifyOperatorCommand } from '../adapters/operator-auth.ts';
+import type { SignedOperatorCommand } from '../adapters/operator-auth.ts';
+
+/**
+ * One Certal host per state directory: the manifest, the SQLite log, the runtime with its single
+ * writer, the outbox worker and the operator endpoint. Agents reach it through the MCP server.
+ * The operator reaches it through the CLI, which signs every command with the Ed25519 key.
+ */
+
+export const DB_FILE = 'certal.db';
+export const RUNTIME_FILE = 'runtime.json';
+const DEFAULT_HUMAN_ID = 'operator';
+/** A checkpoint is saved after this many new log entries, so a cold start replays a short tail only. */
+const CHECKPOINT_EVERY = 100;
+
+export interface RuntimeInfo {
+  readonly pid: number;
+  readonly operatorPort: number;
+  readonly startedAtMs: number;
+}
+
+export interface PendingApproval {
+  readonly attemptId: string;
+  readonly scopeId: string;
+  readonly toolId: string;
+  readonly executorId: string;
+  readonly reason: string | null;
+  readonly binding: { readonly diffHash: string; readonly scopeHash: string; readonly inputSnapshotHash: string };
+  readonly bindingHash: string;
+  readonly diffSummary: readonly string[];
+}
+
+export interface HostStatus {
+  readonly taskStatus: KernelState['taskStatus'];
+  readonly pauseReason: string | null;
+  readonly haltReason: string | null;
+  readonly serverSeq: number;
+  readonly lastEntryHash: string;
+  readonly scopeEpochs: Readonly<Record<string, number>>;
+  readonly leases: readonly { readonly leaseId: string; readonly scopeId: string; readonly classId: string; readonly ownerId: string; readonly attemptId: string; readonly leaseEpoch: number; readonly expiresInMs: number }[];
+  readonly autonomy: readonly { readonly toolId: string; readonly tier: string; readonly toApproval: string; readonly toAuto: string; readonly violations: number }[];
+  readonly pendingApprovals: readonly PendingApproval[];
+}
+
+export interface OperatorReply {
+  readonly ok: boolean;
+  readonly decision?: string;
+  readonly reason?: string;
+  readonly data?: unknown;
+}
+
+export class HostBusyError extends Error {
+  readonly info: RuntimeInfo;
+  constructor(info: RuntimeInfo) {
+    super(`another Certal process (pid ${info.pid}) owns this state directory`);
+    this.name = 'HostBusyError';
+    this.info = info;
+  }
+}
+
+function isAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
+/** The process that owns the state directory right now, or null. A stale file is removed. */
+export function readRuntimeInfo(stateDir: string): RuntimeInfo | null {
+  const file = path.join(stateDir, RUNTIME_FILE);
+  try {
+    const info = JSON.parse(fs.readFileSync(file, 'utf8')) as RuntimeInfo;
+    if (typeof info.pid === 'number' && isAlive(info.pid)) return info;
+    fs.rmSync(file, { force: true });
+  } catch {
+    // No file, or an unreadable one: nobody owns the directory.
+  }
+  return null;
+}
+
+function hooksFor(publicKeys: Readonly<Record<string, string>>): DeterministicHooks {
+  return { signatureVerifier: createKeyringSignatureVerifier({ ed25519PublicKeysPem: publicKeys }) };
+}
+
+/** Operator public keys that the database carries, so an audit needs no other file. */
+export function readStoredOperatorKeys(dbPath: string): Record<string, string> {
+  const db = new DatabaseSync(dbPath);
+  try {
+    const exists = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'operator_keys'").get();
+    if (!exists) return {};
+    const keys: Record<string, string> = {};
+    for (const row of db.prepare('SELECT key_id, public_key_pem FROM operator_keys ORDER BY key_id').all()) {
+      keys[String(row.key_id)] = String(row.public_key_pem);
+    }
+    return keys;
+  } finally {
+    db.close();
+  }
+}
+
+function storeOperatorKeys(dbPath: string, publicKeys: Readonly<Record<string, string>>): void {
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.exec('CREATE TABLE IF NOT EXISTS operator_keys (key_id TEXT PRIMARY KEY, public_key_pem TEXT NOT NULL)');
+    const insert = db.prepare('INSERT OR IGNORE INTO operator_keys (key_id, public_key_pem) VALUES (?, ?)');
+    for (const [keyId, pem] of Object.entries(publicKeys)) insert.run(keyId, pem);
+  } finally {
+    db.close();
+  }
+}
+
+export function describeOps(ops: readonly { readonly objectId: string; readonly field: string; readonly reversibility: string; readonly externalEffect?: unknown }[]): string[] {
+  return ops.slice(0, 20).map((op) => `${op.objectId}.${op.field} ${op.reversibility}${op.externalEffect ? ' +effect' : ''}`);
+}
+
+export function pendingApprovalsOf(state: KernelState): PendingApproval[] {
+  const ladder = state.policy.enforceAutonomyLadder;
+  return state.activeAttempts
+    .filter((a) => a.status === 'VERIFIED' && a.binding !== null && a.approval === null)
+    .filter((a) => {
+      const tier = computeToolAutonomy(state, a.toolId).tier;
+      return a.needsApproval || a.ops.some((o) => o.reversibility === 'IRREVERSIBLE') || (ladder && tier !== 'AUTO');
+    })
+    .map((a) => {
+      const binding = a.binding as PendingApproval['binding'];
+      return {
+        attemptId: a.attemptId,
+        scopeId: a.scopeId,
+        toolId: a.toolId,
+        executorId: a.executorId,
+        reason: a.approvalReason,
+        binding,
+        bindingHash: hashBinding(binding.diffHash, binding.scopeHash, binding.inputSnapshotHash),
+        diffSummary: describeOps(a.ops),
+      };
+    });
+}
+
+export function buildStatus(state: KernelState, nowMs: number, toolIds: readonly string[]): HostStatus {
+  const tools = [...new Set([...toolIds, ...Object.keys(state.toolClusterStats)])].sort();
+  return {
+    taskStatus: state.taskStatus,
+    pauseReason: state.pauseReason,
+    haltReason: state.haltReason,
+    serverSeq: state.serverSeq,
+    lastEntryHash: state.lastEntryHash,
+    scopeEpochs: { ...state.scopeEpochs },
+    leases: state.leases
+      .filter((l) => l.expiresAtMs > nowMs)
+      .map((l) => ({ leaseId: l.leaseId, scopeId: l.scopeId, classId: l.classId, ownerId: l.ownerId, attemptId: l.attemptId, leaseEpoch: l.leaseEpoch, expiresInMs: l.expiresAtMs - nowMs })),
+    autonomy: tools.map((toolId) => {
+      const a = computeToolAutonomy(state, toolId);
+      return { toolId, tier: a.tier, toApproval: `${Math.min(a.cleanClusterCount, 59)}/59`, toAuto: `${Math.min(a.cleanClusterCount, 299)}/299`, violations: a.violationCount };
+    }),
+    pendingApprovals: pendingApprovalsOf(state),
+  };
+}
+
+/** Reads the state from the log without taking ownership of the state directory. */
+export function readStatus(cwd: string): { readonly status: HostStatus; readonly manifest: ResolvedManifest; readonly live: boolean } {
+  const manifest = loadManifest(cwd);
+  const dbPath = path.join(manifest.stateDir, DB_FILE);
+  const live = readRuntimeInfo(manifest.stateDir) !== null;
+  if (!fs.existsSync(dbPath)) {
+    const runtime = new CertalRuntime({ store: new SQLiteStore(':memory:') });
+    const status = buildStatus(runtime.getState(), Date.now(), Object.keys(manifest.tools));
+    runtime.close();
+    return { status, manifest, live };
+  }
+  const store = new SQLiteStore(dbPath);
+  try {
+    const replayed = store.replay(hooksFor(manifest.operator?.publicKeys ?? {}));
+    return { status: buildStatus(replayed.state, Date.now(), Object.keys(manifest.tools)), manifest, live };
+  } finally {
+    store.close();
+  }
+}
+
+export interface HostOptions {
+  readonly cwd: string;
+  readonly watch?: boolean;
+  /** Start the signed operator endpoint and take ownership of the state directory. Default: true. */
+  readonly serveOperator?: boolean;
+}
+
+export class CertalHost {
+  readonly manifest: ResolvedManifest;
+  readonly runtime: CertalRuntime;
+  readonly witness: CommandWitness;
+  readonly agentPort: RuntimePort;
+  readonly systemPort: RuntimePort;
+  private readonly humanPort: RuntimePort;
+  private readonly outbox: OutboxWorker;
+  private readonly channel: ApprovalChannel;
+  private readonly notified = new Set<string>();
+  private readonly seenNonces = new Map<string, number>();
+  private watcher: HumanFileWatcher | null = null;
+  private operatorServer: http.Server | null = null;
+  private ownsDirectory = false;
+  private closed = false;
+  private checkpointSeq = 0;
+  /** Called after the operator asks the host to stop. */
+  onShutdown: (() => void) | null = null;
+
+  private constructor(manifest: ResolvedManifest, runtime: CertalRuntime) {
+    this.manifest = manifest;
+    this.runtime = runtime;
+    this.witness = new CommandWitness(manifest.witness, manifest.baseDir);
+    this.agentPort = runtime.createPort(['Agent']);
+    this.systemPort = runtime.createPort(['System']);
+    this.humanPort = runtime.createPort(['Human']);
+    this.outbox = new OutboxWorker(
+      runtime.getStore(),
+      new CommandTransport(manifest.tools, manifest.baseDir),
+      { getState: () => runtime.getState(), getNowMs: () => runtime.getNowMs(), dispatch: (env) => runtime.dispatch(env) },
+      { baseBackoffMs: 0, maxBackoffMs: 0, blobStore: runtime.getStore(), preflightCheck: createCommandPreflight(manifest.tools, manifest.baseDir) },
+    );
+    const keys = manifest.operator?.publicKeys ?? {};
+    this.channel = manifest.approvals.channel === 'webhook' && manifest.approvals.url
+      ? new WebhookApprovalChannel(manifest.approvals.url, keys)
+      : new LocalCliApprovalChannel();
+  }
+
+  static async open(options: HostOptions): Promise<CertalHost> {
+    const manifest = loadManifest(options.cwd);
+    fs.mkdirSync(manifest.stateDir, { recursive: true });
+    const owner = readRuntimeInfo(manifest.stateDir);
+    if (owner) throw new HostBusyError(owner);
+
+    const dbPath = path.join(manifest.stateDir, DB_FILE);
+    const keys = manifest.operator?.publicKeys ?? {};
+    storeOperatorKeys(dbPath, keys);
+    const store = new SQLiteStore(dbPath);
+    const fresh = store.getLastServerSeq() === 0;
+    let runtime: CertalRuntime;
+    try {
+      runtime = new CertalRuntime({ store, hooks: hooksFor(keys), ...(fresh ? { policyOverrides: manifest.policy } : {}) });
+    } catch (err) {
+      store.close();
+      throw err;
+    }
+    const host = new CertalHost(manifest, runtime);
+    try {
+      if (!fresh) await host.applyPolicyDrift();
+      await host.applyPins();
+      await host.outbox.recoverInFlight();
+      await host.drainOutbox();
+      if (options.serveOperator !== false) await host.startOperatorEndpoint();
+      if (options.watch ?? manifest.watch) host.startWatcher();
+    } catch (err) {
+      host.close();
+      throw err;
+    }
+    return host;
+  }
+
+  get humanId(): string {
+    return this.manifest.operator?.humanId ?? DEFAULT_HUMAN_ID;
+  }
+
+  private humanAuth(humanId = this.humanId): AuthContext {
+    return { origin: { kind: 'Human', actorId: humanId }, roles: ['operator'], authMethod: 'session' };
+  }
+
+  /** A manifest that became stricter since the log started is applied. A looser one is refused. */
+  private async applyPolicyDrift(): Promise<void> {
+    const current = this.runtime.getState().policy;
+    const diff = policyDifference(current, this.manifest.policy);
+    if (Object.keys(diff).length === 0) return;
+    const relaxed = policyRelaxations(current, diff);
+    if (relaxed.length > 0) {
+      throw new Error(`The manifest relaxes the policy that this log records:\n- ${relaxed.join('\n- ')}\nA manifest edit cannot do that. Use a new state directory to start with a looser policy.`);
+    }
+    const res = await this.systemPort.submit(
+      `manifest:policy:${hashCanonical('manifest_policy', 1, diff)}:${this.runtime.getState().serverSeq}`,
+      { origin: { kind: 'System', actorId: 'certal-manifest' }, roles: ['system'], authMethod: 'internal' },
+      { kind: 'PolicyUpdated', policy: diff },
+    );
+    if (res.decision.code !== 'ALLOW') throw new Error(`The stricter manifest policy was not applied: ${res.decision.reason}`);
+  }
+
+  /** Sets every declared pin that the state does not hold yet. Pins are never removed from here. */
+  private async applyPins(): Promise<void> {
+    for (const pin of this.manifest.pins) {
+      const wanted = {
+        pinId: pin.id,
+        kind: pin.kind,
+        scopeId: pin.scopeId,
+        classId: pin.classId,
+        ruleId: pin.rule,
+        ownerId: this.humanId,
+        ...(pin.costPenaltyMicroUnits !== undefined ? { costPenaltyMicroUnits: pin.costPenaltyMicroUnits } : {}),
+      };
+      const held = this.runtime.getState().pins.find((p) => p.pinId === pin.id);
+      if (held && hashCanonical('pin', 1, held) === hashCanonical('pin', 1, wanted)) continue;
+      await this.humanPort.submit(`manifest:pin:${hashCanonical('pin', 1, wanted)}:${this.runtime.getState().serverSeq}`, this.humanAuth(), { kind: 'SetPin', pin: wanted });
+    }
+  }
+
+  async drainOutbox(): Promise<void> {
+    for (let guard = 0; guard < 10; guard += 1) {
+      if ((await this.outbox.processOnce()) === 0) break;
+    }
+    this.checkpoint(false);
+  }
+
+  private checkpoint(force: boolean): void {
+    const seq = this.runtime.getState().serverSeq;
+    if (seq === this.checkpointSeq || (!force && seq - this.checkpointSeq < CHECKPOINT_EVERY)) return;
+    this.runtime.saveCheckpoint();
+    this.checkpointSeq = seq;
+  }
+
+  status(): HostStatus {
+    return buildStatus(this.runtime.getState(), this.runtime.getNowMs(), Object.keys(this.manifest.tools));
+  }
+
+  /** Announces a pending approval once per attempt. A token that the channel returns is granted at once. */
+  async announceApproval(attemptId: string): Promise<void> {
+    if (this.notified.has(attemptId)) return;
+    const pending = pendingApprovalsOf(this.runtime.getState()).find((p) => p.attemptId === attemptId);
+    if (!pending) return;
+    this.notified.add(attemptId);
+    const notice: ApprovalNotice = {
+      attemptId,
+      scopeId: pending.scopeId,
+      toolId: pending.toolId,
+      reason: pending.reason,
+      binding: pending.binding,
+      bindingHash: pending.bindingHash,
+      diffSummary: pending.diffSummary,
+      expiresAtMs: this.runtime.getNowMs() + 15 * 60_000,
+    };
+    const token = await this.channel.notify(notice);
+    if (token) await this.grant(token);
+  }
+
+  grant(token: ApprovalToken): Promise<StepResult> {
+    return this.humanPort.submit(`grant:${token.approvalId}`, this.humanAuth(token.humanId), { kind: 'GrantApproval', approval: token });
+  }
+
+  private humanOp(prefix: string): string {
+    return `${prefix}:${this.runtime.getState().serverSeq}:${this.runtime.getNowMs()}`;
+  }
+
+  /** Runs one operator command. The caller has already established that a human issued it. */
+  async operatorCommand(command: string, args: Record<string, unknown>): Promise<OperatorReply> {
+    const text = (key: string): string => (typeof args[key] === 'string' ? (args[key] as string) : '');
+    const reply = (res: StepResult, data?: unknown): OperatorReply => ({
+      // A human halt is applied and answers HALT, so success is read from the log entry.
+      ok: res.logEntry ? res.logEntry.applied : res.decision.code === 'ALLOW',
+      decision: res.decision.code,
+      reason: res.decision.reason,
+      ...(data !== undefined ? { data } : {}),
+    });
+    switch (command) {
+      case 'status':
+        return { ok: true, data: this.status() };
+      case 'grant': {
+        const token = args.token as ApprovalToken | undefined;
+        if (!token || typeof token.approvalId !== 'string' || typeof token.humanId !== 'string') return { ok: false, reason: 'BAD_TOKEN' };
+        return reply(await this.grant(token));
+      }
+      case 'undo': {
+        const batch = this.runtime.getState().batches.find((b) => b.batchId === text('batchId'));
+        if (!batch) return { ok: false, decision: 'REJECT', reason: 'BATCH_NOT_FOUND' };
+        const res = await this.humanPort.submit(this.humanOp('undo'), this.humanAuth(), {
+          kind: 'OriginUndo',
+          batchId: batch.batchId,
+          scopeId: batch.scopeId,
+          reason: text('reason') || 'operator undo',
+          ...(typeof args.compensationPolicy === 'string' ? { compensationPolicy: args.compensationPolicy as CompensationPolicy } : {}),
+        });
+        await this.drainOutbox();
+        return reply(res, res.undoReport ?? null);
+      }
+      case 'halt':
+        return reply(await this.humanPort.submit(this.humanOp('halt'), this.humanAuth(), { kind: 'HumanHalt', scopeId: text('scopeId'), reason: text('reason') }));
+      case 'reset':
+        return reply(await this.humanPort.submit(this.humanOp('reset'), this.humanAuth(), { kind: 'HumanReset', scopeId: text('scopeId'), reason: text('reason') }));
+      case 'resume':
+        return reply(await this.humanPort.submit(this.humanOp('resume'), this.humanAuth(), { kind: 'HumanResume', scopeId: text('scopeId') }));
+      case 'shutdown':
+        setImmediate(() => this.onShutdown?.());
+        return { ok: true };
+      default:
+        return { ok: false, reason: 'UNKNOWN_COMMAND' };
+    }
+  }
+
+  private startWatcher(): void {
+    const classOf = new Map(this.manifest.scopes.map((s) => [s.id, s.classId]));
+    this.watcher = new HumanFileWatcher({
+      baseDir: this.manifest.baseDir,
+      scopes: this.manifest.scopes,
+      ignore: ['.git', 'node_modules', path.relative(this.manifest.baseDir, this.manifest.stateDir).split(path.sep).join('/') || '.certal'],
+      sink: {
+        currentHash: (scope, relativePath) =>
+          this.runtime.getState().slots[slotKey(scope.id, classOf.get(scope.id) ?? scope.classId, relativePath, FILE_FIELD)]?.value,
+        humanEdit: async (scope, relativePath, hash) => {
+          await this.humanPort.submit(this.humanOp(`watch:${relativePath}`), this.humanAuth(), {
+            kind: 'HumanEdit',
+            scopeId: scope.id,
+            classId: scope.classId,
+            objectId: relativePath,
+            field: FILE_FIELD,
+            value: hash,
+          });
+        },
+      },
+    });
+    this.watcher.start();
+  }
+
+  /** Resolves when the file watcher has handled every change seen so far. */
+  async watcherSettled(): Promise<void> {
+    await this.watcher?.settled();
+  }
+
+  private acceptSigned(signed: SignedOperatorCommand): string | null {
+    const keys = this.manifest.operator?.publicKeys ?? {};
+    if (!signed || typeof signed !== 'object' || !signed.body || typeof signed.body.command !== 'string') return 'BAD_REQUEST';
+    if (!verifyOperatorCommand(signed, keys)) return 'BAD_SIGNATURE';
+    const now = Date.now();
+    if (Math.abs(now - signed.body.issuedAtMs) > COMMAND_MAX_AGE_MS) return 'STALE_COMMAND';
+    for (const [nonce, at] of this.seenNonces) if (now - at > 2 * COMMAND_MAX_AGE_MS) this.seenNonces.delete(nonce);
+    if (this.seenNonces.has(signed.body.nonce)) return 'REPLAYED_COMMAND';
+    this.seenNonces.set(signed.body.nonce, now);
+    return null;
+  }
+
+  private startOperatorEndpoint(): Promise<void> {
+    const server = http.createServer((req, res) => {
+      const send = (status: number, body: unknown): void => {
+        res.writeHead(status, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(body));
+      };
+      if (req.method !== 'POST' || req.url !== '/operator') return send(404, { ok: false, reason: 'NOT_FOUND' });
+      const chunks: Buffer[] = [];
+      let size = 0;
+      req.on('data', (chunk: Buffer) => {
+        size += chunk.length;
+        if (size > 1_000_000) req.destroy();
+        else chunks.push(chunk);
+      });
+      req.on('end', () => {
+        let signed: SignedOperatorCommand;
+        try {
+          signed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as SignedOperatorCommand;
+        } catch {
+          return send(400, { ok: false, reason: 'BAD_JSON' });
+        }
+        const refusal = this.acceptSigned(signed);
+        if (refusal) return send(403, { ok: false, reason: refusal });
+        this.operatorCommand(signed.body.command, (signed.body.args ?? {}) as Record<string, unknown>)
+          .then((out) => send(200, out))
+          .catch((err: unknown) => send(500, { ok: false, reason: String((err as Error).message ?? err) }));
+      });
+    });
+    return new Promise((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(0, '127.0.0.1', () => {
+        const address = server.address();
+        const port = typeof address === 'object' && address ? address.port : 0;
+        const info: RuntimeInfo = { pid: process.pid, operatorPort: port, startedAtMs: Date.now() };
+        fs.writeFileSync(path.join(this.manifest.stateDir, RUNTIME_FILE), JSON.stringify(info), { mode: 0o600 });
+        this.operatorServer = server;
+        this.ownsDirectory = true;
+        resolve();
+      });
+    });
+  }
+
+  scopeEpoch(scopeId: string): number {
+    return scopeEpochOf(this.runtime.getState(), scopeId);
+  }
+
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.watcher?.stop();
+    this.operatorServer?.close();
+    this.operatorServer?.closeAllConnections();
+    if (this.ownsDirectory) fs.rmSync(path.join(this.manifest.stateDir, RUNTIME_FILE), { force: true });
+    try {
+      this.checkpoint(true);
+    } finally {
+      this.runtime.close();
+    }
+  }
+}

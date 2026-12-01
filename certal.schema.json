@@ -1,0 +1,154 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/polszewski-pl/certal/main/certal.schema.json",
+  "title": "Certal manifest",
+  "description": "Declarative manifest certal.json. Manifests in parent directories are merged, and a subdirectory may only tighten them.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "profile"],
+  "properties": {
+    "$schema": { "type": "string" },
+    "version": { "const": 1 },
+    "profile": { "enum": ["sdk", "exchange", "vibeops", "solver", "custom"] },
+    "stateDir": { "type": "string", "minLength": 1, "description": "Directory of the log, relative to the manifest. Default: .certal" },
+    "operator": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["humanId", "publicKeys"],
+      "properties": {
+        "humanId": { "type": "string", "minLength": 1 },
+        "publicKeys": {
+          "type": "object",
+          "description": "Ed25519 public keys in PEM format, by key id. Only the outermost manifest that declares an operator counts.",
+          "additionalProperties": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "policy": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Overrides of the default policy. The policy is recorded in the log as the first entry.",
+      "properties": {
+        "maxAttempts": { "$ref": "#/$defs/count" },
+        "maxFailStreak": { "$ref": "#/$defs/count" },
+        "maxConflictStreak": { "$ref": "#/$defs/count" },
+        "maxCpuMs": { "$ref": "#/$defs/count" },
+        "maxCostMicroUnits": { "$ref": "#/$defs/count" },
+        "maxReconcileAttempts": { "$ref": "#/$defs/count" },
+        "defaultLeaseTtlMs": { "$ref": "#/$defs/count" },
+        "maxConcurrentPerScope": { "$ref": "#/$defs/count" },
+        "maxEventBytes": { "$ref": "#/$defs/count" },
+        "minImprovementMicroUnits": { "$ref": "#/$defs/count" },
+        "undoWindowTtlMs": { "$ref": "#/$defs/count" },
+        "escalatePartialToC2": { "type": "boolean" },
+        "denyPartial": { "type": "boolean" },
+        "escalateSoftPinToC2": { "type": "boolean" },
+        "enforceApprovalSignature": { "type": "boolean" },
+        "enforceAutonomyLadder": { "type": "boolean" },
+        "resourcePoolCapacity": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "inferenceSlots": { "$ref": "#/$defs/count" },
+            "witnessSlots": { "$ref": "#/$defs/count" },
+            "mutationSlots": { "$ref": "#/$defs/count" }
+          }
+        },
+        "requiredWitnessStages": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/stage" }
+        }
+      }
+    },
+    "scopes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "classId", "paths"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "classId": { "type": "string", "minLength": 1 },
+          "paths": { "type": "array", "items": { "type": "string", "minLength": 1 }, "description": "Glob patterns with **, * and ?" }
+        }
+      }
+    },
+    "pins": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "kind", "scopeId", "classId", "rule"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "kind": { "enum": ["H", "N"], "description": "H blocks agent writes. N adds cost or escalates to approval." },
+          "scopeId": { "type": "string", "minLength": 1 },
+          "classId": { "type": "string", "minLength": 1 },
+          "rule": { "type": "string", "minLength": 1 },
+          "costPenaltyMicroUnits": { "$ref": "#/$defs/count" }
+        }
+      }
+    },
+    "tools": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["reversibility", "supportsCas"],
+        "properties": {
+          "reversibility": { "enum": ["REVERSIBLE", "COMPENSABLE", "IRREVERSIBLE"] },
+          "supportsCas": { "type": "boolean" },
+          "preflightCommand": { "$ref": "#/$defs/command" },
+          "deliverCommand": { "$ref": "#/$defs/command" },
+          "reconcileCommand": { "$ref": "#/$defs/command" },
+          "compensateCommand": { "$ref": "#/$defs/command" }
+        }
+      }
+    },
+    "witness": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "L0": { "$ref": "#/$defs/witnessStage" },
+        "L1": { "$ref": "#/$defs/witnessStage" },
+        "L2": { "$ref": "#/$defs/witnessStage" },
+        "L3": { "$ref": "#/$defs/witnessStage" }
+      }
+    },
+    "approvals": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["channel"],
+      "properties": {
+        "channel": { "enum": ["local-cli", "webhook"] },
+        "url": { "type": "string", "minLength": 1 }
+      }
+    },
+    "watch": { "type": "boolean", "description": "Report manual file saves in declared scopes as human edits." }
+  },
+  "$defs": {
+    "count": { "type": "integer", "minimum": 0 },
+    "stage": { "enum": ["L0", "L1", "L2", "L3"] },
+    "command": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "type": "string", "minLength": 1 },
+      "description": "Program and arguments. Runs without a shell and reads one JSON document on stdin."
+    },
+    "witnessStage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["budgetCpuMs", "requireNearMiss"],
+      "oneOf": [{ "required": ["command"] }, { "required": ["builtin"] }],
+      "properties": {
+        "command": { "$ref": "#/$defs/command" },
+        "builtin": { "const": "accept" },
+        "budgetCpuMs": { "$ref": "#/$defs/count" },
+        "requireNearMiss": { "type": "boolean" },
+        "nearMissProbeCommand": { "$ref": "#/$defs/command" }
+      }
+    }
+  }
+}

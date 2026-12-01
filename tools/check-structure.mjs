@@ -11,7 +11,7 @@ const fail = (message) => errors.push(message);
 // Top level. Every entry maps to a design parameter in docs/DESIGN.md.
 const TOP_LEVEL = new Set([
   '.gitattributes', '.github', '.gitignore', 'LICENSE', 'README.md',
-  'core', 'docs', 'formal', 'tools',
+  '.claude-plugin', 'bin', 'core', 'docs', 'formal', 'presets', 'skills', 'tools', 'certal.schema.json',
   'package.json', 'package-lock.json', 'tsconfig.json', 'tsconfig.build.json',
 ]);
 // Local, untracked entries: build output and dependencies.
@@ -25,7 +25,7 @@ for (const entry of TOP_LEVEL) {
 }
 
 // Layers and their allowed imports. A layer may import itself and the layers before it.
-const LAYERS = ['kernel', 'runtime', 'adapters', 'tests'];
+const LAYERS = ['kernel', 'runtime', 'adapters', 'mcp', 'cli', 'tests'];
 const coreEntries = fs.readdirSync(path.join(root, 'core')).sort();
 const expectedCore = [...LAYERS, 'README.md'].sort();
 if (coreEntries.join() !== expectedCore.join()) fail(`core/ must contain exactly: ${expectedCore.join(', ')}`);

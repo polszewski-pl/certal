@@ -38,22 +38,28 @@ Constraints apply to every part of the design.
 | 1 | Decide every event deterministically | `core/kernel/` |
 | 2 | Order, persist and replay decisions, and deliver external effects | `core/runtime/` |
 | 3 | Connect the domain, the agent, the witness and the operator | `core/adapters/` |
-| 4 | Show on running code that the kernel laws hold | `core/tests/` |
-| 5 | Prove the kernel laws and check that the model matches the code | `formal/` |
-| 6 | Stop a change that breaks any of the above | `tools/`, `.github/` |
-| 7 | Explain the design and its evidence | `docs/`, `README.md` files |
+| 4 | Give agents one narrow gate to a running runtime | `core/mcp/` |
+| 5 | Give the operator one command line and a declarative setup | `core/cli/`, `bin/`, `presets/`, `skills/`, `.claude-plugin/`, `certal.schema.json` |
+| 6 | Show on running code that the kernel laws hold | `core/tests/` |
+| 7 | Prove the kernel laws and check that the model matches the code | `formal/` |
+| 8 | Stop a change that breaks any of the above | `tools/`, `.github/` |
+| 9 | Explain the design and its evidence | `docs/`, `README.md` files |
 
-| FR \ DP | kernel | runtime | adapters | tests | formal | tools | docs |
-|---|---|---|---|---|---|---|---|
-| 1 Decide | X | 0 | 0 | 0 | 0 | 0 | 0 |
-| 2 Persist and deliver | X | X | 0 | 0 | 0 | 0 | 0 |
-| 3 Connect | X | X | X | 0 | 0 | 0 | 0 |
-| 4 Demonstrate | X | X | X | X | 0 | 0 | 0 |
-| 5 Prove | X | 0 | 0 | X | X | 0 | 0 |
-| 6 Gate | X | X | X | X | X | X | 0 |
-| 7 Explain | X | X | X | X | X | X | X |
+| FR \ DP | kernel | runtime | adapters | mcp | cli | tests | formal | tools | docs |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 Decide | X | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| 2 Persist and deliver | X | X | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| 3 Connect | X | X | X | 0 | 0 | 0 | 0 | 0 | 0 |
+| 4 Agent gate | X | X | X | X | 0 | 0 | 0 | 0 | 0 |
+| 5 Operate | X | X | X | X | X | 0 | 0 | 0 | 0 |
+| 6 Demonstrate | X | X | X | X | X | X | 0 | 0 | 0 |
+| 7 Prove | X | 0 | 0 | 0 | 0 | X | X | 0 | 0 |
+| 8 Gate | X | X | X | X | X | X | X | X | 0 |
+| 9 Explain | X | X | X | X | X | X | X | X | X |
 
-Row 5 has zeros under `runtime` and `adapters`. The Lean model mirrors only the kernel, and the conformance vectors call only the kernel. A change in storage or in the SDK cannot invalidate a proof.
+Row 7 has zeros under `runtime`, `adapters`, `mcp` and `cli`. The Lean model mirrors only the kernel, and the conformance vectors call only the kernel. A change in storage, in the SDK or in the command line cannot invalidate a proof.
+
+The agent gate and the command line add no decision of their own. They translate a manifest and a call into kernel events, and every refusal that an agent sees is a kernel decision or a check that the kernel would repeat.
 
 Each zero is a claim that a test can refute.
 
@@ -62,8 +68,9 @@ Each zero is a claim that a test can refute.
 | 1 / runtime | The kernel needs to know which store is in use, or reads the clock itself. |
 | 1 / adapters | A kernel decision depends on which agent or witness implementation produced the input. |
 | 2 / adapters | The log format or replay changes when a domain adapter is replaced. |
-| 5 / runtime | A theorem or a conformance vector needs SQLite or the outbox to be stated. |
-| 6 / docs | A gate passes or fails because of prose, apart from the matrices in this file. |
+| 4 / cli | The MCP server needs a CLI command to answer an agent. |
+| 7 / runtime | A theorem or a conformance vector needs SQLite or the outbox to be stated. |
+| 8 / docs | A gate passes or fails because of prose, apart from the matrices in this file. |
 
 ## Level 2: kernel
 

@@ -10,6 +10,8 @@
   "include": [
     "core/kernel/**/*.ts",
     "core/runtime/**/*.ts",
-    "core/adapters/**/*.ts"
+    "core/adapters/**/*.ts",
+    "core/mcp/**/*.ts",
+    "core/cli/**/*.ts"
   ]
 }

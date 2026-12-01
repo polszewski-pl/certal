@@ -1,0 +1,34 @@
+{
+  "version": 1,
+  "profile": "vibeops",
+  "policy": {
+    "requiredWitnessStages": ["L0", "L1", "L2"],
+    "enforceApprovalSignature": true,
+    "maxAttempts": 40
+  },
+  "scopes": [
+    { "id": "frontend", "classId": "file", "paths": ["src/**", "app/**", "public/**"] },
+    { "id": "database", "classId": "migration", "paths": ["migrations/**", "supabase/migrations/**"] },
+    { "id": "access", "classId": "rls", "paths": ["policies/**", "supabase/policies/**"] }
+  ],
+  "pins": [
+    { "id": "rls-human-only", "kind": "H", "scopeId": "access", "classId": "*", "rule": "row level security policies are changed by a human" },
+    { "id": "destructive-migrations", "kind": "H", "scopeId": "database", "classId": "destructive", "rule": "DROP and TRUNCATE migrations are written by a human" }
+  ],
+  "tools": {
+    "edit": { "reversibility": "REVERSIBLE", "supportsCas": false },
+    "migrate": {
+      "reversibility": "IRREVERSIBLE",
+      "supportsCas": false,
+      "preflightCommand": ["node", "ops/migration-preflight.mjs"],
+      "deliverCommand": ["node", "ops/apply-migration.mjs"],
+      "reconcileCommand": ["node", "ops/migration-status.mjs"]
+    }
+  },
+  "witness": {
+    "L0": { "command": ["npm", "run", "typecheck", "--silent"], "budgetCpuMs": 120000, "requireNearMiss": false },
+    "L1": { "command": ["npx", "--no-install", "playwright", "test", "--reporter=line"], "budgetCpuMs": 600000, "requireNearMiss": false },
+    "L2": { "command": ["node", "ops/check-accessibility-and-copy.mjs"], "budgetCpuMs": 120000, "requireNearMiss": true, "nearMissProbeCommand": ["node", "ops/check-accessibility-probe.mjs"] }
+  },
+  "watch": true
+}

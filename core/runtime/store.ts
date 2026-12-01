@@ -1011,13 +1011,14 @@ export class SQLiteStore implements UnifiedStore {
 export function replayFromStore(
   store: EventStore,
   hooks?: DeterministicHooks,
+  options?: { /** Ignore checkpoints and replay every entry from the first one. */ readonly fromGenesis?: boolean },
 ): {
   readonly state: KernelState;
   readonly stateHash: string;
   readonly lastEntryHash: string;
   readonly replayedEntries: number;
 } {
-  const checkpoint = store.loadLatestCheckpoint();
+  const checkpoint = options?.fromGenesis ? null : store.loadLatestCheckpoint();
   let state = checkpoint ? checkpoint.state : createInitialState();
 
   const seenOps = new Map<string, OpIndexRecord>();

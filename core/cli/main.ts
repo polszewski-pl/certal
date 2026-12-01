@@ -1,0 +1,339 @@
+import { randomBytes } from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { createKeyringSignatureVerifier } from '../kernel/index.ts';
+import type { CompensationPolicy, UndoReport } from '../kernel/index.ts';
+import { SQLiteStore, replayFromStore } from '../runtime/index.ts';
+import { MANIFEST_FILE, ManifestError, loadManifest } from '../adapters/manifest.ts';
+import { ensureOperatorKey, loadOperatorKey, operatorKeyPath, signApprovalToken, signOperatorCommand } from '../adapters/operator-auth.ts';
+import { CertalHost, DB_FILE, readRuntimeInfo, readStatus, readStoredOperatorKeys } from '../mcp/host.ts';
+import type { HostStatus, OperatorReply } from '../mcp/host.ts';
+import { AGENT_ID_PATTERN, McpGateway, packageVersion, serveHttp, serveStdio } from '../mcp/server.ts';
+
+/**
+ * The `certal` command line. Operator commands (`approve`, `undo`, `halt`, `reset`, `resume`)
+ * go to the running server as requests signed with the operator key, or run in this process
+ * when no server owns the state directory. With `--agent` every command prints one JSON line.
+ */
+
+const PRESETS: Readonly<Record<string, string>> = { sdk: 'sdk.json', exchange: 'exchange-firewall.json', vibeops: 'vibeops.json', solver: 'solver.json' };
+const UNDO_POLICIES: Readonly<Record<string, CompensationPolicy>> = { abort: 'ABORT_ON_CONFLICT', 'all-reverted': 'COMPENSATE_ONLY_IF_ALL_REVERTED', force: 'FORCE_COMPENSATE' };
+const TOKEN_FILE = 'mcp-token';
+
+const HELP = `certal ${packageVersion()}
+
+  certal init [--preset sdk|exchange|vibeops|solver] [--force]
+  certal mcp [--transport stdio|http] [--listen 127.0.0.1:7391] [--agent-id <id>] [--watch]
+  certal status
+  certal approve <attemptId> [--ttl 300s]
+  certal undo <batchId> [--policy abort|all-reverted|force] [--reason "..."]
+  certal halt <scopeId> --reason "..."
+  certal reset <scopeId> --reason "..."
+  certal resume <scopeId>
+  certal stop
+  certal verify --offline <dbPath>
+
+Options for every command: --agent (one JSON line per answer), --cwd <dir>, --help`;
+
+interface Parsed {
+  readonly command: string;
+  readonly positional: readonly string[];
+  readonly flags: Readonly<Record<string, string | true>>;
+}
+
+const BOOLEAN_FLAGS = new Set(['agent', 'force', 'watch', 'help']);
+
+function parseArgs(argv: readonly string[]): Parsed {
+  const positional: string[] = [];
+  const flags: Record<string, string | true> = {};
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i] as string;
+    if (!arg.startsWith('--')) { positional.push(arg); continue; }
+    const eq = arg.indexOf('=');
+    const name = eq > 0 ? arg.slice(2, eq) : arg.slice(2);
+    if (eq > 0) flags[name] = arg.slice(eq + 1);
+    else if (BOOLEAN_FLAGS.has(name) || i + 1 >= argv.length) flags[name] = true;
+    else { flags[name] = argv[i + 1] as string; i += 1; }
+  }
+  return { command: positional[0] ?? '', positional: positional.slice(1), flags };
+}
+
+class UsageError extends Error {}
+
+function parseDuration(text: string): number {
+  const match = /^(\d+)(ms|s|m|h)?$/.exec(text);
+  if (!match) throw new UsageError(`bad duration: ${text} (use 300s, 5m, 1h or milliseconds)`);
+  const unit = { ms: 1, s: 1000, m: 60_000, h: 3_600_000 }[match[2] ?? 's'] as number;
+  return Number(match[1]) * unit;
+}
+
+interface Output {
+  readonly agent: boolean;
+  line(text: string): void;
+  json(value: unknown): void;
+}
+
+/** Sends one operator command: signed to the running server, or in this process when none runs. */
+async function operatorCall(cwd: string, command: string, args: Record<string, unknown>): Promise<OperatorReply> {
+  const manifest = loadManifest(cwd);
+  const live = readRuntimeInfo(manifest.stateDir);
+  if (!live) {
+    const host = await CertalHost.open({ cwd, serveOperator: false, watch: false });
+    try {
+      return await host.operatorCommand(command, args);
+    } finally {
+      host.close();
+    }
+  }
+  const key = loadOperatorKey();
+  if (!key) throw new UsageError(`no operator key at ${operatorKeyPath()}. Run \`certal init\` as the operator.`);
+  const response = await fetch(`http://127.0.0.1:${live.operatorPort}/operator`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(signOperatorCommand(key, command, args, Date.now())),
+  });
+  return (await response.json()) as OperatorReply;
+}
+
+function agentLine(reply: OperatorReply, scopeId: string, scopeEpoch: number, onAllow: string): Record<string, unknown> {
+  const decision = reply.decision ?? (reply.ok ? 'ALLOW' : 'REJECT');
+  return {
+    decision,
+    reason: reply.reason ?? (reply.ok ? 'OK' : 'FAILED'),
+    scopeId,
+    scopeEpoch,
+    nextLegalAction: decision === 'ALLOW' ? onAllow : decision === 'PAUSE' ? 'wait_for_operator' : 'stop',
+    retryable: decision === 'PAUSE',
+  };
+}
+
+function printReply(out: Output, reply: OperatorReply, cwd: string, scopeId: string, onAllow: string, extra: Record<string, unknown> = {}): number {
+  if (out.agent) {
+    const epochs = readStatus(cwd).status.scopeEpochs;
+    out.json({ ...agentLine(reply, scopeId, epochs[scopeId] ?? 0, onAllow), ...extra });
+  } else {
+    out.line(`${reply.decision ?? (reply.ok ? 'OK' : 'FAILED')}${reply.reason ? `: ${reply.reason}` : ''}`);
+    for (const [key, value] of Object.entries(extra)) out.line(`${key}: ${typeof value === 'string' ? value : JSON.stringify(value)}`);
+  }
+  return reply.ok ? 0 : 1;
+}
+
+function cmdInit(cwd: string, flags: Parsed['flags'], out: Output): number {
+  const preset = typeof flags.preset === 'string' ? flags.preset : 'sdk';
+  const presetFile = PRESETS[preset];
+  if (!presetFile) throw new UsageError(`unknown preset: ${preset} (use ${Object.keys(PRESETS).join(', ')})`);
+  const target = path.join(cwd, MANIFEST_FILE);
+  if (fs.existsSync(target) && flags.force !== true) throw new UsageError(`${MANIFEST_FILE} already exists. Use --force to replace it.`);
+  const packageRoot = path.join(import.meta.dirname, '..', '..');
+  const manifest = JSON.parse(fs.readFileSync(path.join(packageRoot, 'presets', presetFile), 'utf8')) as Record<string, unknown>;
+  const { key, created } = ensureOperatorKey();
+  manifest.operator = { humanId: os.userInfo().username || 'operator', publicKeys: { [key.keyId]: key.publicKeyPem } };
+  fs.writeFileSync(target, `${JSON.stringify({ $schema: 'https://raw.githubusercontent.com/polszewski-pl/certal/main/certal.schema.json', ...manifest }, null, 2)}\n`);
+  const mcpFile = path.join(cwd, '.mcp.json');
+  const wroteMcp = !fs.existsSync(mcpFile);
+  if (wroteMcp) fs.writeFileSync(mcpFile, `${JSON.stringify({ mcpServers: { certal: { command: 'npx', args: ['--no-install', 'certal', 'mcp'] } } }, null, 2)}\n`);
+  if (out.agent) out.json({ decision: 'ALLOW', reason: 'INITIALISED', preset, operatorKeyId: key.keyId, keyCreated: created, mcpConfigWritten: wroteMcp });
+  else {
+    out.line(`Wrote ${MANIFEST_FILE} (preset ${preset}).`);
+    out.line(created ? `Created the operator key ${key.keyId} at ${operatorKeyPath()}. Keep this file out of every repository.` : `Using the operator key ${key.keyId}.`);
+    out.line(wroteMcp ? 'Wrote .mcp.json.' : '.mcp.json exists and was left as it is.');
+    out.line('Add .certal/ to .gitignore. Commands in the preset are templates: point them at your own checks.');
+  }
+  return 0;
+}
+
+async function cmdMcp(cwd: string, flags: Parsed['flags']): Promise<number> {
+  const transport = typeof flags.transport === 'string' ? flags.transport : 'stdio';
+  if (transport !== 'stdio' && transport !== 'http') throw new UsageError('--transport must be stdio or http');
+  const agentId = typeof flags['agent-id'] === 'string' ? flags['agent-id'] : `agent-${process.pid}`;
+  if (!AGENT_ID_PATTERN.test(agentId)) throw new UsageError('--agent-id may hold letters, digits, dot, dash and underscore (64 at most)');
+  const host = await CertalHost.open({ cwd, ...(flags.watch === true ? { watch: true } : {}) });
+  const gateway = new McpGateway(host);
+  const log = (text: string): void => void process.stderr.write(`${text}\n`);
+
+  if (transport === 'stdio') {
+    const stop = (): void => { host.close(); process.exit(0); };
+    host.onShutdown = stop;
+    process.on('SIGINT', stop);
+    process.on('SIGTERM', stop);
+    log(`certal mcp: stdio, agent ${agentId}, state ${host.manifest.stateDir}`);
+    await serveStdio(gateway, agentId, process.stdin, process.stdout);
+    host.close();
+    return 0;
+  }
+
+  const listen = typeof flags.listen === 'string' ? flags.listen : '127.0.0.1:7391';
+  const split = listen.lastIndexOf(':');
+  const listenHost = listen.slice(0, split);
+  const listenPort = Number(listen.slice(split + 1));
+  if (split < 1 || !Number.isInteger(listenPort)) throw new UsageError('--listen must look like 127.0.0.1:7391');
+  if (listenHost !== '127.0.0.1' && listenHost !== 'localhost' && listenHost !== '::1') throw new UsageError('--listen accepts a loopback address only');
+  const served = await serveHttp(gateway, listenHost, listenPort);
+  const tokenFile = path.join(host.manifest.stateDir, TOKEN_FILE);
+  fs.writeFileSync(tokenFile, served.token, { mode: 0o600 });
+  log(`certal mcp: http://${listenHost}:${served.port}/mcp`);
+  log(`certal mcp: the bearer token is in ${tokenFile}`);
+  await new Promise<void>((resolve) => {
+    const stop = (): void => {
+      served.server.close();
+      served.server.closeAllConnections();
+      fs.rmSync(tokenFile, { force: true });
+      host.close();
+      resolve();
+    };
+    host.onShutdown = stop;
+    process.on('SIGINT', stop);
+    process.on('SIGTERM', stop);
+  });
+  return 0;
+}
+
+function cmdStatus(cwd: string, out: Output): number {
+  const { status, live } = readStatus(cwd);
+  if (out.agent) {
+    const decision = status.taskStatus === 'ACTIVE' ? 'ALLOW' : status.taskStatus === 'PAUSED' ? 'PAUSE' : 'HALT';
+    out.json({
+      decision,
+      reason: status.pauseReason ?? status.haltReason ?? 'ACTIVE',
+      scopeId: '*',
+      scopeEpoch: status.scopeEpochs['*'] ?? 0,
+      nextLegalAction: decision === 'ALLOW' ? 'certal_lease_acquire' : decision === 'PAUSE' ? 'wait_for_operator' : 'stop',
+      retryable: decision === 'PAUSE',
+      scopeEpochs: status.scopeEpochs,
+      leases: status.leases.map((l) => `${l.scopeId}/${l.classId}:${l.ownerId}`),
+      pendingApprovals: status.pendingApprovals.map((p) => p.attemptId),
+    });
+    return 0;
+  }
+  printStatus(status, live, out);
+  return 0;
+}
+
+function printStatus(status: HostStatus, live: boolean, out: Output): void {
+  out.line(`task        ${status.taskStatus}${status.pauseReason ? ` (${status.pauseReason})` : ''}${status.haltReason ? ` (${status.haltReason})` : ''}`);
+  out.line(`server      ${live ? 'running' : 'not running'}, log entries ${status.serverSeq}`);
+  const epochs = Object.entries(status.scopeEpochs);
+  out.line(`epochs      ${epochs.length === 0 ? 'none yet' : epochs.map(([scope, n]) => `${scope}=${n}`).join('  ')}`);
+  out.line(`leases      ${status.leases.length === 0 ? 'none' : ''}`);
+  for (const l of status.leases) out.line(`  ${l.scopeId}/${l.classId}  owner ${l.ownerId}  attempt ${l.attemptId}  epoch ${l.leaseEpoch}  expires in ${Math.ceil(l.expiresInMs / 1000)} s`);
+  out.line(`autonomy    ${status.autonomy.length === 0 ? 'no tools' : ''}`);
+  for (const a of status.autonomy) out.line(`  ${a.toolId}  ${a.tier}  to APPROVAL ${a.toApproval}  to AUTO ${a.toAuto}  violations ${a.violations}`);
+  out.line(`approvals   ${status.pendingApprovals.length === 0 ? 'none waiting' : ''}`);
+  for (const p of status.pendingApprovals) out.line(`  ${p.attemptId}  scope ${p.scopeId}  tool ${p.toolId}  ${p.reason ?? 'APPROVAL_REQUIRED'}  [${p.diffSummary.join(', ')}]`);
+}
+
+async function cmdApprove(cwd: string, parsed: Parsed, out: Output): Promise<number> {
+  const attemptId = parsed.positional[0];
+  if (!attemptId) throw new UsageError('usage: certal approve <attemptId> [--ttl 300s]');
+  const ttlMs = parseDuration(typeof parsed.flags.ttl === 'string' ? parsed.flags.ttl : '300s');
+  const key = loadOperatorKey();
+  if (!key) throw new UsageError(`no operator key at ${operatorKeyPath()}. Run \`certal init\` as the operator.`);
+  const manifest = loadManifest(cwd);
+  const state = await operatorCall(cwd, 'status', {});
+  if (!state.ok || !state.data) return printReply(out, { ok: false, decision: 'REJECT', reason: state.reason ?? 'STATUS_UNAVAILABLE' }, cwd, '*', '');
+  const pending = (state.data as HostStatus).pendingApprovals.find((p) => p.attemptId === attemptId);
+  if (!pending) return printReply(out, { ok: false, decision: 'REJECT', reason: 'NO_PENDING_APPROVAL' }, cwd, '*', '');
+  const token = signApprovalToken(key, {
+    approvalId: `appr-${attemptId}-${randomBytes(4).toString('hex')}`,
+    humanId: manifest.operator?.humanId ?? 'operator',
+    attemptId,
+    binding: pending.binding,
+    expiresAtMs: Date.now() + ttlMs,
+  });
+  const reply = await operatorCall(cwd, 'grant', { token });
+  return printReply(out, reply, cwd, pending.scopeId, 'certal_finalize_batch', { attemptId, approvalId: token.approvalId });
+}
+
+async function cmdUndo(cwd: string, parsed: Parsed, out: Output): Promise<number> {
+  const batchId = parsed.positional[0];
+  if (!batchId) throw new UsageError('usage: certal undo <batchId> [--policy abort|all-reverted|force]');
+  const policyName = typeof parsed.flags.policy === 'string' ? parsed.flags.policy : 'all-reverted';
+  const compensationPolicy = UNDO_POLICIES[policyName];
+  if (!compensationPolicy) throw new UsageError(`unknown undo policy: ${policyName} (use ${Object.keys(UNDO_POLICIES).join(', ')})`);
+  const reply = await operatorCall(cwd, 'undo', { batchId, compensationPolicy, reason: typeof parsed.flags.reason === 'string' ? parsed.flags.reason : '' });
+  const report = (reply.data ?? null) as UndoReport | null;
+  return printReply(out, reply, cwd, '*', 'done', report
+    ? { appliedFields: report.appliedFields.map((f) => `${f.objectId}.${f.field}`), skippedConflicts: report.skippedConflicts, compensationMode: report.compensationMode }
+    : {});
+}
+
+async function cmdScope(cwd: string, command: 'halt' | 'reset' | 'resume', parsed: Parsed, out: Output): Promise<number> {
+  const scopeId = parsed.positional[0];
+  const reason = typeof parsed.flags.reason === 'string' ? parsed.flags.reason : '';
+  if (!scopeId || (command !== 'resume' && !reason)) throw new UsageError(`usage: certal ${command} <scopeId>${command === 'resume' ? '' : ' --reason "..."'}`);
+  return printReply(out, await operatorCall(cwd, command, { scopeId, reason }), cwd, scopeId, 'done');
+}
+
+/**
+ * Audits a database file on its own: the hash chain of the log and a full replay from the first
+ * entry. It reads a private copy, so the audited file is not touched, and it needs no manifest:
+ * the operator public keys come from the database.
+ */
+function cmdVerify(parsed: Parsed, out: Output): number {
+  const dbPath = typeof parsed.flags.offline === 'string' ? parsed.flags.offline : parsed.positional[0];
+  if (!dbPath) throw new UsageError('usage: certal verify --offline <dbPath>');
+  if (!fs.existsSync(dbPath)) throw new UsageError(`no such file: ${dbPath}`);
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), 'certal-verify-'));
+  try {
+    const copy = path.join(work, DB_FILE);
+    for (const suffix of ['', '-wal', '-shm']) {
+      if (fs.existsSync(dbPath + suffix)) fs.copyFileSync(dbPath + suffix, copy + suffix);
+    }
+    const keys = readStoredOperatorKeys(copy);
+    const store = new SQLiteStore(copy);
+    try {
+      const replayed = replayFromStore(store, { signatureVerifier: createKeyringSignatureVerifier({ ed25519PublicKeysPem: keys }) }, { fromGenesis: true });
+      const report = { entries: replayed.replayedEntries, lastEntryHash: replayed.lastEntryHash, stateHash: replayed.stateHash, taskStatus: replayed.state.taskStatus, operatorKeys: Object.keys(keys) };
+      if (out.agent) out.json({ decision: 'ALLOW', reason: 'LOG_VERIFIED', ...report });
+      else {
+        out.line(`OK: ${report.entries} log entries, hash chain intact, replay matches every entry hash.`);
+        out.line(`last entry hash  ${report.lastEntryHash}`);
+        out.line(`state hash       ${report.stateHash}`);
+        out.line(`task status      ${report.taskStatus}`);
+        out.line(`operator keys    ${report.operatorKeys.join(', ') || 'none'}`);
+        out.line('Compare the last entry hash and the key ids with values you hold elsewhere: a file rewritten from scratch is consistent with itself.');
+      }
+      return 0;
+    } catch (err) {
+      const reason = String((err as Error).message ?? err);
+      if (out.agent) out.json({ decision: 'REJECT', reason: reason.split(/[ :]/)[0], detail: reason });
+      else out.line(`FAILED: ${reason}`);
+      return 1;
+    } finally {
+      store.close();
+    }
+  } finally {
+    fs.rmSync(work, { recursive: true, force: true });
+  }
+}
+
+export async function main(argv: readonly string[]): Promise<number> {
+  const parsed = parseArgs(argv);
+  const agent = parsed.flags.agent === true;
+  const out: Output = {
+    agent,
+    line: (text) => void process.stdout.write(`${text}\n`),
+    json: (value) => void process.stdout.write(`${JSON.stringify(value)}\n`),
+  };
+  const cwd = path.resolve(typeof parsed.flags.cwd === 'string' ? parsed.flags.cwd : process.cwd());
+  try {
+    if (parsed.flags.help === true || parsed.command === '' || parsed.command === 'help') { out.line(HELP); return 0; }
+    switch (parsed.command) {
+      case 'init': return cmdInit(cwd, parsed.flags, out);
+      case 'mcp': return await cmdMcp(cwd, parsed.flags);
+      case 'status': return cmdStatus(cwd, out);
+      case 'approve': return await cmdApprove(cwd, parsed, out);
+      case 'undo': return await cmdUndo(cwd, parsed, out);
+      case 'halt': case 'reset': case 'resume': return await cmdScope(cwd, parsed.command, parsed, out);
+      case 'stop': return printReply(out, await operatorCall(cwd, 'shutdown', {}), cwd, '*', 'done');
+      case 'verify': return cmdVerify(parsed, out);
+      default: throw new UsageError(`unknown command: ${parsed.command}\n\n${HELP}`);
+    }
+  } catch (err) {
+    const message = err instanceof UsageError || err instanceof ManifestError ? err.message : String((err as Error).stack ?? err);
+    if (agent) out.json({ decision: 'REJECT', reason: err instanceof ManifestError ? 'MANIFEST_INVALID' : err instanceof UsageError ? 'USAGE' : 'ERROR', scopeId: '*', scopeEpoch: 0, nextLegalAction: 'stop', retryable: false, detail: message.split('\n')[0] });
+    else process.stderr.write(`${message}\n`);
+    return 1;
+  }
+}

@@ -7,6 +7,9 @@
   "engines": {
     "node": ">=24.0.0"
   },
+  "bin": {
+    "certal": "bin/certal.mjs"
+  },
   "exports": {
     "./kernel": {
       "types": "./dist/kernel/index.d.ts",
@@ -20,10 +23,20 @@
       "types": "./dist/adapters/index.d.ts",
       "default": "./dist/adapters/index.js"
     },
+    "./mcp": {
+      "types": "./dist/mcp/index.d.ts",
+      "default": "./dist/mcp/index.js"
+    },
+    "./certal.schema.json": "./certal.schema.json",
     "./package.json": "./package.json"
   },
   "files": [
     "dist",
+    "bin",
+    "presets",
+    "skills",
+    ".claude-plugin",
+    "certal.schema.json",
     "README.md",
     "LICENSE"
   ],
@@ -37,18 +50,22 @@
     "sqlite",
     "outbox",
     "undo",
-    "guardrails"
+    "guardrails",
+    "mcp",
+    "cli"
   ],
   "scripts": {
     "build": "node tools/build.mjs",
     "typecheck": "node tools/typecheck.mjs",
-    "test": "node --test core/tests/kernel.laws.test.ts core/tests/interleavings.bfs.test.ts core/tests/sqlite.replay.test.ts core/tests/e2e.sdk.test.ts",
+    "test": "node --test core/tests/kernel.laws.test.ts core/tests/interleavings.bfs.test.ts core/tests/sqlite.replay.test.ts core/tests/e2e.sdk.test.ts core/tests/manifest.federation.test.ts core/tests/e2e.cli-mcp.test.ts",
     "test:laws": "node --test core/tests/kernel.laws.test.ts",
     "test:bfs": "node --test core/tests/interleavings.bfs.test.ts",
     "test:replay": "node --test core/tests/sqlite.replay.test.ts",
     "test:e2e": "node --test core/tests/e2e.sdk.test.ts",
+    "test:cli": "node --test core/tests/manifest.federation.test.ts core/tests/e2e.cli-mcp.test.ts",
     "test:mutations": "node core/tests/probe.mutations.ts",
     "test:bench": "node core/tests/bench.human-lane.ts",
+    "test:bench:cli": "node core/tests/bench.cli.ts",
     "conformance:export": "node core/tests/export.conformance.ts .tmp-formal/vectors.jsonl",
     "check:structure": "node tools/check-structure.mjs",
     "check:formal": "node tools/check-formal.mjs",

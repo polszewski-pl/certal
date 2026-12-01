@@ -1,0 +1,113 @@
+import { createHash } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import type { ManifestScope } from './manifest.ts';
+
+/**
+ * Optional watcher that turns a manual file save into a human edit.
+ *
+ * The slot of a file is `(scope, class, relative path, "sha256")` and holds the hash of the file
+ * content. An agent declares the new hash in its batch before it writes the file, so a write that
+ * matches the slot is the agent's own. Any other change is reported as a human edit, which raises
+ * the scope epoch and evicts a colliding agent lease.
+ *
+ * Limit: the watcher cannot tell who wrote a file. A process that writes a file without a batch
+ * is treated as the human. Use the watcher only where agents write through the gate.
+ */
+
+export const FILE_FIELD = 'sha256';
+
+/** Converts a glob pattern with `**`, `*` and `?` to a regular expression over `/`-separated paths. */
+export function globToRegExp(glob: string): RegExp {
+  let out = '';
+  for (let i = 0; i < glob.length; i += 1) {
+    const ch = glob[i] as string;
+    if (ch === '*') {
+      if (glob[i + 1] === '*') {
+        i += 1;
+        if (glob[i + 1] === '/') { i += 1; out += '(?:.*/)?'; } else out += '.*';
+      } else out += '[^/]*';
+    } else if (ch === '?') out += '[^/]';
+    else out += ch.replace(/[.+^${}()|[\]\\]/g, '\\$&');
+  }
+  return new RegExp(`^${out}$`);
+}
+
+/** The first declared scope whose patterns match the relative path, or null. */
+export function scopeOfPath(scopes: readonly ManifestScope[], relativePath: string): ManifestScope | null {
+  const normalized = relativePath.split(path.sep).join('/');
+  for (const scope of scopes) {
+    if (scope.paths.some((pattern) => globToRegExp(pattern).test(normalized))) return scope;
+  }
+  return null;
+}
+
+export function hashFile(file: string): string | null {
+  try {
+    return createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+  } catch {
+    return null;
+  }
+}
+
+export interface FileEditSink {
+  /** Current value of the slot of a file, or undefined when the slot does not exist. */
+  currentHash(scope: ManifestScope, relativePath: string): unknown;
+  humanEdit(scope: ManifestScope, relativePath: string, hash: string): Promise<void>;
+}
+
+export class HumanFileWatcher {
+  private readonly baseDir: string;
+  private readonly scopes: readonly ManifestScope[];
+  private readonly sink: FileEditSink;
+  private readonly ignore: readonly string[];
+  private readonly debounceMs: number;
+  private readonly timers = new Map<string, NodeJS.Timeout>();
+  private watcher: fs.FSWatcher | null = null;
+  private chain: Promise<void> = Promise.resolve();
+
+  constructor(options: { readonly baseDir: string; readonly scopes: readonly ManifestScope[]; readonly sink: FileEditSink; readonly ignore?: readonly string[]; readonly debounceMs?: number }) {
+    this.baseDir = options.baseDir;
+    this.scopes = options.scopes;
+    this.sink = options.sink;
+    this.ignore = options.ignore ?? ['.git', 'node_modules', '.certal'];
+    this.debounceMs = options.debounceMs ?? 50;
+  }
+
+  start(): void {
+    if (this.watcher) return;
+    this.watcher = fs.watch(this.baseDir, { recursive: true }, (_event, filename) => {
+      if (typeof filename !== 'string') return;
+      const relativePath = filename.split(path.sep).join('/');
+      if (this.ignore.some((dir) => relativePath === dir || relativePath.startsWith(`${dir}/`))) return;
+      const pending = this.timers.get(relativePath);
+      if (pending) clearTimeout(pending);
+      this.timers.set(relativePath, setTimeout(() => {
+        this.timers.delete(relativePath);
+        this.chain = this.chain.then(() => this.inspect(relativePath)).catch(() => {});
+      }, this.debounceMs));
+    });
+  }
+
+  /** Compares one file with its slot and reports a human edit when they differ. */
+  async inspect(relativePath: string): Promise<void> {
+    const scope = scopeOfPath(this.scopes, relativePath);
+    if (!scope) return;
+    const hash = hashFile(path.join(this.baseDir, relativePath));
+    if (hash === null || this.sink.currentHash(scope, relativePath) === hash) return;
+    await this.sink.humanEdit(scope, relativePath, hash);
+  }
+
+  /** Resolves when every change seen so far has been handled. */
+  async settled(): Promise<void> {
+    while (this.timers.size > 0) await new Promise((resolve) => setTimeout(resolve, this.debounceMs));
+    await this.chain;
+  }
+
+  stop(): void {
+    this.watcher?.close();
+    this.watcher = null;
+    for (const timer of this.timers.values()) clearTimeout(timer);
+    this.timers.clear();
+  }
+}

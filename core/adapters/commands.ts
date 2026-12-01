@@ -1,0 +1,168 @@
+import { spawn, spawnSync } from 'node:child_process';
+import type { Binding, KernelState, StateOp, WitnessStage } from '../kernel/index.ts';
+import type { DeliveryAdapterOutcome, OutboxPreflightCheck, OutboxRecord, OutboxTransport } from '../runtime/index.ts';
+import type { WitnessStageExecution } from './contracts.ts';
+import type { Command, ManifestTool, ManifestWitnessStage } from './manifest.ts';
+
+/**
+ * Runs the commands that a manifest declares: witness stages and the deliver, reconcile,
+ * compensate and preflight steps of a tool. A command is a list of strings and runs without
+ * a shell. It reads one JSON document on stdin and answers with its exit code.
+ */
+
+export interface CommandResult {
+  readonly exitCode: number | null;
+  readonly timedOut: boolean;
+  readonly wallMs: number;
+  readonly stdout: string;
+  readonly stderr: string;
+}
+
+const OUTPUT_LIMIT = 64 * 1024;
+const DEFAULT_TIMEOUT_MS = 60_000;
+
+/** Runs one command with a hard wall-clock limit. The process is killed when the limit passes. */
+export function runCommand(command: Command, input: unknown, cwd: string, timeoutMs: number): Promise<CommandResult> {
+  return new Promise((resolve) => {
+    const started = performance.now();
+    let stdout = '';
+    let stderr = '';
+    let timedOut = false;
+    let settled = false;
+    const finish = (exitCode: number | null): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({ exitCode, timedOut, wallMs: Math.round(performance.now() - started), stdout, stderr });
+    };
+    const child = spawn(command[0] as string, command.slice(1), { cwd, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+    const timer = setTimeout(() => {
+      timedOut = true;
+      child.kill('SIGKILL');
+    }, Math.max(1, timeoutMs));
+    child.stdout.on('data', (chunk: Buffer) => { if (stdout.length < OUTPUT_LIMIT) stdout += chunk.toString('utf8'); });
+    child.stderr.on('data', (chunk: Buffer) => { if (stderr.length < OUTPUT_LIMIT) stderr += chunk.toString('utf8'); });
+    child.on('error', (err) => { stderr += String(err); finish(null); });
+    child.on('close', (code) => finish(code));
+    child.stdin.on('error', () => {});
+    child.stdin.end(JSON.stringify(input));
+  });
+}
+
+export interface WitnessContext {
+  readonly verifyId: string;
+  readonly attemptId: string;
+  readonly stage: WitnessStage;
+  readonly binding: Binding;
+  readonly scopeId: string;
+  readonly classId: string;
+  readonly toolId: string;
+  readonly ops: readonly StateOp[];
+}
+
+/**
+ * Runs a declared witness stage in a child process. The CPU budget is enforced as a wall-clock
+ * limit, which is never looser than the CPU time. Exit code 0 is PASS, 1 is FAIL. A timeout,
+ * a crash or any other exit code is UNKNOWN, which the kernel does not accept as proof.
+ */
+export class CommandWitness {
+  private readonly stages: Partial<Readonly<Record<WitnessStage, ManifestWitnessStage>>>;
+  private readonly cwd: string;
+
+  constructor(stages: Partial<Readonly<Record<WitnessStage, ManifestWitnessStage>>>, cwd: string) {
+    this.stages = stages;
+    this.cwd = cwd;
+  }
+
+  /** The largest budget and the strictest near-miss setting over the declared stages. */
+  submitLimits(): { readonly budgetCpuMs: number; readonly requireNearMiss: boolean } {
+    const declared = Object.values(this.stages);
+    return {
+      budgetCpuMs: declared.reduce((max, s) => Math.max(max, s.budgetCpuMs), 0),
+      requireNearMiss: declared.some((s) => s.requireNearMiss),
+    };
+  }
+
+  async runStage(ctx: WitnessContext): Promise<WitnessStageExecution> {
+    const cfg = this.stages[ctx.stage];
+    if (cfg === undefined) return { verifyId: ctx.verifyId, stage: ctx.stage, verdict: 'UNKNOWN', cpuMs: 0, nearMissPassed: false };
+    if (cfg.command === undefined) return { verifyId: ctx.verifyId, stage: ctx.stage, verdict: 'PASS', cpuMs: 0, nearMissPassed: !cfg.requireNearMiss };
+    const budget = cfg.budgetCpuMs;
+    const main = await runCommand(cfg.command, { ...ctx, budgetCpuMs: budget }, this.cwd, budget);
+    const verdict = main.timedOut ? 'UNKNOWN' : main.exitCode === 0 ? 'PASS' : main.exitCode === 1 ? 'FAIL' : 'UNKNOWN';
+    let spent = Math.min(main.wallMs, budget);
+    let nearMissPassed = !cfg.requireNearMiss;
+    if (verdict === 'PASS' && cfg.requireNearMiss && cfg.nearMissProbeCommand !== undefined && spent < budget) {
+      const probe = await runCommand(cfg.nearMissProbeCommand, { ...ctx, budgetCpuMs: budget - spent }, this.cwd, budget - spent);
+      nearMissPassed = !probe.timedOut && probe.exitCode === 0;
+      spent = Math.min(budget, spent + probe.wallMs);
+    }
+    return { verifyId: ctx.verifyId, stage: ctx.stage, verdict, cpuMs: spent, nearMissPassed };
+  }
+}
+
+function outcomeOf(result: CommandResult): DeliveryAdapterOutcome {
+  if (result.timedOut || result.exitCode === null) return { status: 'UNKNOWN', reason: result.timedOut ? 'COMMAND_TIMEOUT' : 'COMMAND_NOT_STARTED' };
+  if (result.exitCode === 0) return { status: 'APPLIED' };
+  if (result.exitCode === 2) return { status: 'REFUSED', reason: result.stderr.trim().slice(0, 200) || 'REFUSED_BY_COMMAND' };
+  return { status: 'UNKNOWN', reason: `EXIT_${result.exitCode}` };
+}
+
+function recordInput(record: OutboxRecord): unknown {
+  let payload: unknown = null;
+  try { payload = JSON.parse(record.payloadJson); } catch { payload = record.payloadJson; }
+  return { effectId: record.effectId, effectKind: record.effectKind, batchId: record.batchId, scopeId: record.scopeId, classId: record.classId, toolId: record.recipientId, payload };
+}
+
+/**
+ * Outbox transport backed by the commands of the declared tools. The recipient of an effect is
+ * the tool id. Exit code 0 means applied, 2 means refused, anything else means unknown, and an
+ * unknown outcome can only be reconciled. A tool without a command for a step answers unknown.
+ */
+export class CommandTransport implements OutboxTransport {
+  private readonly tools: Readonly<Record<string, ManifestTool>>;
+  private readonly cwd: string;
+  private readonly timeoutMs: number;
+
+  constructor(tools: Readonly<Record<string, ManifestTool>>, cwd: string, timeoutMs = DEFAULT_TIMEOUT_MS) {
+    this.tools = tools;
+    this.cwd = cwd;
+    this.timeoutMs = timeoutMs;
+  }
+
+  private async run(record: OutboxRecord, pick: (tool: ManifestTool) => Command | undefined, step: string): Promise<DeliveryAdapterOutcome> {
+    const tool = this.tools[record.recipientId];
+    const command = tool ? pick(tool) : undefined;
+    if (command === undefined) return { status: 'UNKNOWN', reason: `NO_${step}_COMMAND` };
+    return outcomeOf(await runCommand(command, recordInput(record), this.cwd, this.timeoutMs));
+  }
+
+  deliver(record: OutboxRecord): Promise<DeliveryAdapterOutcome> {
+    return this.run(record, (t) => t.deliverCommand, 'DELIVER');
+  }
+
+  reconcile(record: OutboxRecord): Promise<DeliveryAdapterOutcome> {
+    return this.run(record, (t) => t.reconcileCommand, 'RECONCILE');
+  }
+
+  compensate(record: OutboxRecord): Promise<DeliveryAdapterOutcome> {
+    return this.run(record, (t) => t.compensateCommand, 'COMPENSATE');
+  }
+}
+
+/** Preflight check of the outbox: runs the tool's `preflightCommand` right before a send. Exit code 0 lets the send go. */
+export function createCommandPreflight(tools: Readonly<Record<string, ManifestTool>>, cwd: string, timeoutMs = 10_000): OutboxPreflightCheck {
+  return (record: OutboxRecord, _state: KernelState, nowMs: number) => {
+    const command = tools[record.recipientId]?.preflightCommand;
+    if (command === undefined) return { ok: true };
+    const result = spawnSync(command[0] as string, command.slice(1), {
+      cwd,
+      input: JSON.stringify({ ...(recordInput(record) as object), nowMs }),
+      timeout: timeoutMs,
+      windowsHide: true,
+      encoding: 'utf8',
+    });
+    if (result.status === 0) return { ok: true };
+    return { ok: false, reason: (result.stderr ?? '').trim().slice(0, 200) || `PREFLIGHT_EXIT_${String(result.status)}` };
+  };
+}

@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "profile": "solver",
+  "policy": {
+    "requiredWitnessStages": ["L0", "L1"],
+    "minImprovementMicroUnits": 1,
+    "maxAttempts": 50
+  },
+  "scopes": [
+    { "id": "plan", "classId": "assignment", "paths": ["plans/**"] }
+  ],
+  "pins": [
+    { "id": "frozen-constraints", "kind": "H", "scopeId": "plan", "classId": "constraint", "rule": "hard constraints of the model are set by a human" }
+  ],
+  "tools": {
+    "solver": { "reversibility": "REVERSIBLE", "supportsCas": false }
+  },
+  "witness": {
+    "L0": { "command": ["node", "checks/feasible.mjs"], "budgetCpuMs": 5000, "requireNearMiss": false },
+    "L1": { "command": ["node", "checks/objective.mjs"], "budgetCpuMs": 20000, "requireNearMiss": true, "nearMissProbeCommand": ["node", "checks/objective-probe.mjs"] }
+  }
+}
