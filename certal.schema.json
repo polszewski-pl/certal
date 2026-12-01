@@ -29,15 +29,15 @@
       "additionalProperties": false,
       "description": "Overrides of the default policy. The policy is recorded in the log as the first entry.",
       "properties": {
-        "maxAttempts": { "$ref": "#/$defs/count" },
-        "maxFailStreak": { "$ref": "#/$defs/count" },
-        "maxConflictStreak": { "$ref": "#/$defs/count" },
-        "maxCpuMs": { "$ref": "#/$defs/count" },
+        "maxAttempts": { "$ref": "#/$defs/positive" },
+        "maxFailStreak": { "$ref": "#/$defs/positive" },
+        "maxConflictStreak": { "$ref": "#/$defs/positive" },
+        "maxCpuMs": { "$ref": "#/$defs/positive" },
         "maxCostMicroUnits": { "$ref": "#/$defs/count" },
-        "maxReconcileAttempts": { "$ref": "#/$defs/count" },
-        "defaultLeaseTtlMs": { "$ref": "#/$defs/count" },
-        "maxConcurrentPerScope": { "$ref": "#/$defs/count" },
-        "maxEventBytes": { "$ref": "#/$defs/count" },
+        "maxReconcileAttempts": { "$ref": "#/$defs/positive" },
+        "defaultLeaseTtlMs": { "$ref": "#/$defs/positive" },
+        "maxConcurrentPerScope": { "$ref": "#/$defs/positive" },
+        "maxEventBytes": { "type": "integer", "minimum": 1024 },
         "minImprovementMicroUnits": { "$ref": "#/$defs/count" },
         "undoWindowTtlMs": { "$ref": "#/$defs/count" },
         "escalatePartialToC2": { "type": "boolean" },
@@ -126,10 +126,12 @@
         "url": { "type": "string", "minLength": 1 }
       }
     },
-    "watch": { "type": "boolean", "description": "Report manual file saves in declared scopes as human edits." }
+    "watch": { "type": "boolean", "description": "Report manual file saves in declared scopes as human edits." },
+    "allowSubdirectoryTools": { "type": "boolean", "description": "Outermost manifest only. Lets a subdirectory declare tools of its own. Default: false." }
   },
   "$defs": {
     "count": { "type": "integer", "minimum": 0 },
+    "positive": { "type": "integer", "minimum": 1 },
     "stage": { "enum": ["L0", "L1", "L2", "L3"] },
     "command": {
       "type": "array",

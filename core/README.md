@@ -73,6 +73,7 @@ The kernel takes time from `envelope.nowMs` and reaches storage only through `De
 | [sqlite.replay.test.ts](tests/sqlite.replay.test.ts) | Restart, replay from a checkpoint, crash window between outbox and kernel |
 | [e2e.sdk.test.ts](tests/e2e.sdk.test.ts) | Full flows through the SDK, including the trust boundary |
 | [manifest.federation.test.ts](tests/manifest.federation.test.ts) | Manifest shape, presets against the schema, and the rule that a subdirectory cannot relax its parents |
+| [host.hardening.test.ts](tests/host.hardening.test.ts) | Host start in a halted task, operation ids, the directory owner, pinned operator keys, witness budgets, the asynchronous preflight, file deletion |
 | [e2e.cli-mcp.test.ts](tests/e2e.cli-mcp.test.ts) | The `certal` processes end to end: MCP over HTTP and stdio, a human cut-in, a signed approval, undo, the offline audit, the webhook channel |
 | [probe.mutations.ts](tests/probe.mutations.ts) | Mutants. Each one breaks a rule in a copy of the sources, and the test suite must fail. |
 | [bench.human-lane.ts](tests/bench.human-lane.ts) | Latency of human edits under agent load |

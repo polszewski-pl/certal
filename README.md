@@ -157,9 +157,9 @@ certal reset <scopeId> --reason "..."
 certal verify --offline .certal/certal.db
 ```
 
-**Manifest.** `certal.json` declares the policy, scopes, hard pins, tools and witness stages. It is plain JSON with a schema, [`certal.schema.json`](certal.schema.json). Certal merges the manifests it finds from the working directory up to the filesystem root. A subdirectory may add pins and lower budgets. It cannot remove a pin, raise a limit, switch off a check, change a declared command or add an approver. A merge that would relax anything fails and lists every violation. Four presets are in [`presets/`](presets): `sdk`, `solver`, `exchange-firewall` and `vibeops`. Their commands are templates that you point at your own checks.
+**Manifest.** `certal.json` declares the policy, scopes, hard pins, tools and witness stages. It is plain JSON with a schema, [`certal.schema.json`](certal.schema.json). Certal merges the manifests it finds from the working directory up to the filesystem root. A subdirectory may add pins and lower budgets. It cannot remove a pin, raise a limit, switch off a check, change a declared command, add an approver or bring a tool of its own (unless the outermost manifest sets `allowSubdirectoryTools`). A merge that would relax anything fails and lists every violation. Four presets are in [`presets/`](presets): `sdk`, `solver`, `exchange-firewall` and `vibeops`. Their commands are templates that you point at your own checks.
 
-**What an agent can call.** Five MCP tools: `certal_lease_acquire`, `certal_lease_release`, `certal_propose_batch`, `certal_finalize_batch` and `certal_status`. There is no tool to approve, undo, halt, reset or change a pin. Witness stages run as child processes with a hard time limit. External effects go through the outbox to the commands of the declared tool.
+**What an agent can call.** Five MCP tools: `certal_lease_acquire`, `certal_lease_release`, `certal_propose_batch`, `certal_finalize_batch` and `certal_status`. There is no tool to approve, undo, halt, reset or change a pin. Witness stages run as child processes. The time limit of a stage is the smaller of the manifest budget and the budget that the kernel grants. External effects go through the outbox to the commands of the declared tool, and a preflight command runs without holding the write loop, so a human event never waits behind it.
 
 **What an agent reads.** Every answer has the same six fields, so the agent knows whether to go on, wait or stop:
 
@@ -169,17 +169,18 @@ certal verify --offline .certal/certal.db
 
 `--agent` makes every CLI command print the same one-line form.
 
-**The operator.** `certal init` creates an Ed25519 key in `~/.certal/operator.key` and writes the public key to the manifest. `certal approve` signs an approval token for the exact content of one attempt. Every operator command that reaches a running server is signed with the same key, carries a timestamp and a nonce, and is refused without a valid signature. The HTTP transport listens on a loopback address only and needs the bearer token that the server creates at start.
+**The operator.** `certal init` creates an Ed25519 key in `~/.certal/operator.key` and writes the public key to the manifest. `certal approve` signs an approval token for the exact content of one attempt. Every operator command that reaches a running server is signed with the same key, carries a timestamp and a nonce, and is refused without a valid signature. The HTTP transport listens on a loopback address only and needs the bearer token that the server creates at start. The operator keys are fixed by the first start of a log: a later manifest edit cannot add an approver.
 
 **Approval channels.** The default channel waits for `certal approve`. The webhook channel posts the binding hash, a summary of the change and the expiry to a URL, and accepts back only a token with a valid operator signature over the same binding.
 
-**File watcher.** With `"watch": true`, a manual save of a file in a declared scope becomes a human edit: it raises the epoch of that scope and evicts a colliding agent lease. Other scopes are not touched.
+**File watcher.** With `"watch": true`, a manual save of a file in a declared scope becomes a human edit: it raises the epoch of that scope and evicts a colliding agent lease. A deleted file counts too. Other scopes are not touched.
 
 **Offline audit.** `certal verify --offline <db>` replays a copy of the database from the first entry and checks every entry hash and the chain between entries. It needs no manifest: the operator public keys are stored in the database.
 
 Limits of this layer:
 
 - One process owns a state directory. A second server on the same directory is refused. Several agents share one server over HTTP.
+- A manifest that changes after the log has started may only tighten it. A looser policy or a new operator key stops the start, and the way out is a new state directory. A pin declared while the task is halted is set right after the reset.
 - The watcher cannot tell who wrote a file. A process that writes a file without a batch is treated as the human. Use the watcher where agents write through the gate.
 - An attempt that waits for approval after its witness verdict pauses the whole task, not one scope. Other agents continue after the approval or a `certal resume`.
 - The key file gets mode `0600`. On Windows the mode has no effect, and the profile directory protects the file.
@@ -243,7 +244,7 @@ More limits are listed in [formal/README.md](formal/README.md).
 ## Checks
 
 ```bash
-npm run check          # structure, typecheck, 41 tests, 47 mutants
+npm run check          # structure, typecheck, 49 tests, 47 mutants
 npm run check:formal   # token scan, clean lake build, axiom audit, 5,005 vectors, 3 model mutations
 npm run check:all      # both
 npm run test:bench     # latency of the human lane under agent load

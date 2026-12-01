@@ -1,4 +1,4 @@
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import type { Binding, KernelState, StateOp, WitnessStage } from '../kernel/index.ts';
 import type { DeliveryAdapterOutcome, OutboxPreflightCheck, OutboxRecord, OutboxTransport } from '../runtime/index.ts';
 import type { WitnessStageExecution } from './contracts.ts';
@@ -58,12 +58,20 @@ export interface WitnessContext {
   readonly classId: string;
   readonly toolId: string;
   readonly ops: readonly StateOp[];
+  /** Budget that the kernel grants to this stage. */
+  readonly budgetCpuMs: number;
+  /** True when the kernel itself requires a near-miss proof for this stage. */
+  readonly requireNearMiss: boolean;
 }
 
 /**
- * Runs a declared witness stage in a child process. The CPU budget is enforced as a wall-clock
- * limit, which is never looser than the CPU time. Exit code 0 is PASS, 1 is FAIL. A timeout,
- * a crash or any other exit code is UNKNOWN, which the kernel does not accept as proof.
+ * Runs a declared witness stage in a child process. The budget of a stage is the smaller of the
+ * manifest budget and the budget that the kernel grants, enforced as a wall-clock limit, which is
+ * never looser than the CPU time. Exit code 0 is PASS, 1 is FAIL. A timeout, a crash or any other
+ * exit code is UNKNOWN, which the kernel does not accept as proof.
+ *
+ * A near-miss proof is needed when the manifest or the kernel asks for it. Without a passing
+ * probe the stage reports FAIL, also where only the manifest asked.
  */
 export class CommandWitness {
   private readonly stages: Partial<Readonly<Record<WitnessStage, ManifestWitnessStage>>>;
@@ -74,28 +82,32 @@ export class CommandWitness {
     this.cwd = cwd;
   }
 
-  /** The largest budget and the strictest near-miss setting over the declared stages. */
-  submitLimits(): { readonly budgetCpuMs: number; readonly requireNearMiss: boolean } {
-    const declared = Object.values(this.stages);
-    return {
-      budgetCpuMs: declared.reduce((max, s) => Math.max(max, s.budgetCpuMs), 0),
-      requireNearMiss: declared.some((s) => s.requireNearMiss),
-    };
+  /** True when the manifest asks for a near-miss proof at this stage. */
+  requiresNearMiss(stage: WitnessStage): boolean {
+    return this.stages[stage]?.requireNearMiss === true;
   }
 
   async runStage(ctx: WitnessContext): Promise<WitnessStageExecution> {
     const cfg = this.stages[ctx.stage];
     if (cfg === undefined) return { verifyId: ctx.verifyId, stage: ctx.stage, verdict: 'UNKNOWN', cpuMs: 0, nearMissPassed: false };
-    if (cfg.command === undefined) return { verifyId: ctx.verifyId, stage: ctx.stage, verdict: 'PASS', cpuMs: 0, nearMissPassed: !cfg.requireNearMiss };
-    const budget = cfg.budgetCpuMs;
+    const needsNearMiss = cfg.requireNearMiss || ctx.requireNearMiss;
+    if (cfg.command === undefined) {
+      // `accept` has no check, so it cannot show a near miss.
+      return { verifyId: ctx.verifyId, stage: ctx.stage, verdict: needsNearMiss ? 'FAIL' : 'PASS', cpuMs: 0, nearMissPassed: false };
+    }
+    const budget = Math.min(cfg.budgetCpuMs, ctx.budgetCpuMs);
+    if (budget <= 0) return { verifyId: ctx.verifyId, stage: ctx.stage, verdict: 'UNKNOWN', cpuMs: 0, nearMissPassed: false };
     const main = await runCommand(cfg.command, { ...ctx, budgetCpuMs: budget }, this.cwd, budget);
-    const verdict = main.timedOut ? 'UNKNOWN' : main.exitCode === 0 ? 'PASS' : main.exitCode === 1 ? 'FAIL' : 'UNKNOWN';
+    let verdict: WitnessStageExecution['verdict'] = main.timedOut ? 'UNKNOWN' : main.exitCode === 0 ? 'PASS' : main.exitCode === 1 ? 'FAIL' : 'UNKNOWN';
     let spent = Math.min(main.wallMs, budget);
-    let nearMissPassed = !cfg.requireNearMiss;
-    if (verdict === 'PASS' && cfg.requireNearMiss && cfg.nearMissProbeCommand !== undefined && spent < budget) {
-      const probe = await runCommand(cfg.nearMissProbeCommand, { ...ctx, budgetCpuMs: budget - spent }, this.cwd, budget - spent);
-      nearMissPassed = !probe.timedOut && probe.exitCode === 0;
-      spent = Math.min(budget, spent + probe.wallMs);
+    let nearMissPassed = false;
+    if (verdict === 'PASS' && needsNearMiss) {
+      if (cfg.nearMissProbeCommand !== undefined && spent < budget) {
+        const probe = await runCommand(cfg.nearMissProbeCommand, { ...ctx, budgetCpuMs: budget - spent }, this.cwd, budget - spent);
+        nearMissPassed = !probe.timedOut && probe.exitCode === 0;
+        spent = Math.min(budget, spent + probe.wallMs);
+      }
+      if (!nearMissPassed) verdict = 'FAIL';
     }
     return { verifyId: ctx.verifyId, stage: ctx.stage, verdict, cpuMs: spent, nearMissPassed };
   }
@@ -150,19 +162,16 @@ export class CommandTransport implements OutboxTransport {
   }
 }
 
-/** Preflight check of the outbox: runs the tool's `preflightCommand` right before a send. Exit code 0 lets the send go. */
+/**
+ * Preflight check of the outbox: runs the tool's `preflightCommand` right before a send.
+ * Exit code 0 lets the send go. The command runs asynchronously, so a human event is never held behind it.
+ */
 export function createCommandPreflight(tools: Readonly<Record<string, ManifestTool>>, cwd: string, timeoutMs = 10_000): OutboxPreflightCheck {
-  return (record: OutboxRecord, _state: KernelState, nowMs: number) => {
+  return async (record: OutboxRecord, _state: KernelState, nowMs: number) => {
     const command = tools[record.recipientId]?.preflightCommand;
     if (command === undefined) return { ok: true };
-    const result = spawnSync(command[0] as string, command.slice(1), {
-      cwd,
-      input: JSON.stringify({ ...(recordInput(record) as object), nowMs }),
-      timeout: timeoutMs,
-      windowsHide: true,
-      encoding: 'utf8',
-    });
-    if (result.status === 0) return { ok: true };
-    return { ok: false, reason: (result.stderr ?? '').trim().slice(0, 200) || `PREFLIGHT_EXIT_${String(result.status)}` };
+    const result = await runCommand(command, { ...(recordInput(record) as object), nowMs }, cwd, timeoutMs);
+    if (!result.timedOut && result.exitCode === 0) return { ok: true };
+    return { ok: false, reason: result.timedOut ? 'PREFLIGHT_TIMEOUT' : result.stderr.trim().slice(0, 200) || `PREFLIGHT_EXIT_${String(result.exitCode)}` };
   };
 }

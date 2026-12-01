@@ -101,6 +101,22 @@ export function readRuntimeInfo(stateDir: string): RuntimeInfo | null {
   return null;
 }
 
+/**
+ * Takes ownership of the state directory. The file is created exclusively, so of two processes
+ * that start at the same moment only one gets through.
+ */
+function claimDirectory(stateDir: string): void {
+  const owner = readRuntimeInfo(stateDir);
+  if (owner) throw new HostBusyError(owner);
+  const info: RuntimeInfo = { pid: process.pid, operatorPort: 0, startedAtMs: Date.now() };
+  try {
+    fs.writeFileSync(path.join(stateDir, RUNTIME_FILE), JSON.stringify(info), { mode: 0o600, flag: 'wx' });
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+    throw new HostBusyError(readRuntimeInfo(stateDir) ?? info);
+  }
+}
+
 function hooksFor(publicKeys: Readonly<Record<string, string>>): DeterministicHooks {
   return { signatureVerifier: createKeyringSignatureVerifier({ ed25519PublicKeysPem: publicKeys }) };
 }
@@ -121,10 +137,20 @@ export function readStoredOperatorKeys(dbPath: string): Record<string, string> {
   }
 }
 
-function storeOperatorKeys(dbPath: string, publicKeys: Readonly<Record<string, string>>): void {
+/**
+ * Records the operator keys on the first start. Later starts must not bring a key that the
+ * database does not know: a manifest edit cannot add an approver to a running log.
+ */
+function pinOperatorKeys(dbPath: string, publicKeys: Readonly<Record<string, string>>): void {
+  const known = fs.existsSync(dbPath) ? readStoredOperatorKeys(dbPath) : {};
   const db = new DatabaseSync(dbPath);
   try {
     db.exec('CREATE TABLE IF NOT EXISTS operator_keys (key_id TEXT PRIMARY KEY, public_key_pem TEXT NOT NULL)');
+    const pinned = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'log_entries'").get() !== undefined || Object.keys(known).length > 0;
+    const added = Object.entries(publicKeys).filter(([keyId, pem]) => known[keyId] !== pem).map(([keyId]) => keyId);
+    if (pinned && added.length > 0) {
+      throw new Error(`The manifest names an operator key that this log did not start with: ${added.join(', ')}. A manifest edit cannot add an approver. Use a new state directory to change the operator keys.`);
+    }
     const insert = db.prepare('INSERT OR IGNORE INTO operator_keys (key_id, public_key_pem) VALUES (?, ?)');
     for (const [keyId, pem] of Object.entries(publicKeys)) insert.run(keyId, pem);
   } finally {
@@ -222,6 +248,9 @@ export class CertalHost {
   private ownsDirectory = false;
   private closed = false;
   private checkpointSeq = 0;
+  private humanOpCounter = 0;
+  /** Declared pins that the kernel refused while the task was halted. They are set after a reset. */
+  private deferredPins: string[] = [];
   /** Called after the operator asks the host to stop. */
   onShutdown: (() => void) | null = null;
 
@@ -247,24 +276,30 @@ export class CertalHost {
   static async open(options: HostOptions): Promise<CertalHost> {
     const manifest = loadManifest(options.cwd);
     fs.mkdirSync(manifest.stateDir, { recursive: true });
-    const owner = readRuntimeInfo(manifest.stateDir);
-    if (owner) throw new HostBusyError(owner);
+    claimDirectory(manifest.stateDir);
+    const release = (): void => fs.rmSync(path.join(manifest.stateDir, RUNTIME_FILE), { force: true });
 
     const dbPath = path.join(manifest.stateDir, DB_FILE);
     const keys = manifest.operator?.publicKeys ?? {};
-    storeOperatorKeys(dbPath, keys);
-    const store = new SQLiteStore(dbPath);
-    const fresh = store.getLastServerSeq() === 0;
     let runtime: CertalRuntime;
     try {
-      runtime = new CertalRuntime({ store, hooks: hooksFor(keys), ...(fresh ? { policyOverrides: manifest.policy } : {}) });
+      pinOperatorKeys(dbPath, keys);
+      const store = new SQLiteStore(dbPath);
+      try {
+        const fresh = store.getLastServerSeq() === 0;
+        runtime = new CertalRuntime({ store, hooks: hooksFor(keys), ...(fresh ? { policyOverrides: manifest.policy } : {}) });
+      } catch (err) {
+        store.close();
+        throw err;
+      }
     } catch (err) {
-      store.close();
+      release();
       throw err;
     }
     const host = new CertalHost(manifest, runtime);
+    host.ownsDirectory = true;
     try {
-      if (!fresh) await host.applyPolicyDrift();
+      await host.applyPolicyDrift();
       await host.applyPins();
       await host.outbox.recoverInFlight();
       await host.drainOutbox();
@@ -294,16 +329,22 @@ export class CertalHost {
     if (relaxed.length > 0) {
       throw new Error(`The manifest relaxes the policy that this log records:\n- ${relaxed.join('\n- ')}\nA manifest edit cannot do that. Use a new state directory to start with a looser policy.`);
     }
-    const res = await this.systemPort.submit(
+    // The manifest is the operator's declaration. The kernel takes a policy update in PAUSED and HALTED only from a human.
+    const res = await this.humanPort.submit(
       `manifest:policy:${hashCanonical('manifest_policy', 1, diff)}:${this.runtime.getState().serverSeq}`,
-      { origin: { kind: 'System', actorId: 'certal-manifest' }, roles: ['system'], authMethod: 'internal' },
+      { ...this.humanAuth(), authMethod: 'manifest' },
       { kind: 'PolicyUpdated', policy: diff },
     );
-    if (res.decision.code !== 'ALLOW') throw new Error(`The stricter manifest policy was not applied: ${res.decision.reason}`);
+    if (!res.logEntry?.applied) throw new Error(`The stricter manifest policy was not applied: ${res.decision.reason}`);
   }
 
-  /** Sets every declared pin that the state does not hold yet. Pins are never removed from here. */
+  /**
+   * Sets every declared pin that the state does not hold yet. Pins are never removed from here.
+   * A halted task takes no pin, so such pins are kept aside and set right after the reset.
+   * Any other refusal stops the start: the host does not run without a declared pin.
+   */
   private async applyPins(): Promise<void> {
+    this.deferredPins = [];
     for (const pin of this.manifest.pins) {
       const wanted = {
         pinId: pin.id,
@@ -316,7 +357,14 @@ export class CertalHost {
       };
       const held = this.runtime.getState().pins.find((p) => p.pinId === pin.id);
       if (held && hashCanonical('pin', 1, held) === hashCanonical('pin', 1, wanted)) continue;
-      await this.humanPort.submit(`manifest:pin:${hashCanonical('pin', 1, wanted)}:${this.runtime.getState().serverSeq}`, this.humanAuth(), { kind: 'SetPin', pin: wanted });
+      const res = await this.humanPort.submit(`manifest:pin:${hashCanonical('pin', 1, wanted)}:${this.runtime.getState().serverSeq}`, { ...this.humanAuth(), authMethod: 'manifest' }, { kind: 'SetPin', pin: wanted });
+      const set = this.runtime.getState().pins.some((p) => p.pinId === pin.id && hashCanonical('pin', 1, p) === hashCanonical('pin', 1, wanted));
+      if (set) continue;
+      if (this.runtime.getState().taskStatus === 'HALTED') this.deferredPins.push(pin.id);
+      else throw new Error(`The declared pin "${pin.id}" was not set: ${res.decision.reason}`);
+    }
+    if (this.deferredPins.length > 0) {
+      process.stderr.write(`certal: the task is halted, so these declared pins wait for the reset: ${this.deferredPins.join(', ')}\n`);
     }
   }
 
@@ -363,7 +411,9 @@ export class CertalHost {
   }
 
   private humanOp(prefix: string): string {
-    return `${prefix}:${this.runtime.getState().serverSeq}:${this.runtime.getNowMs()}`;
+    // The counter keeps two events of the same millisecond apart. The process id keeps two runs apart.
+    this.humanOpCounter += 1;
+    return `${prefix}:${this.runtime.getState().serverSeq}:${this.runtime.getNowMs()}:${process.pid}-${this.humanOpCounter}`;
   }
 
   /** Runs one operator command. The caller has already established that a human issued it. */
@@ -399,8 +449,12 @@ export class CertalHost {
       }
       case 'halt':
         return reply(await this.humanPort.submit(this.humanOp('halt'), this.humanAuth(), { kind: 'HumanHalt', scopeId: text('scopeId'), reason: text('reason') }));
-      case 'reset':
-        return reply(await this.humanPort.submit(this.humanOp('reset'), this.humanAuth(), { kind: 'HumanReset', scopeId: text('scopeId'), reason: text('reason') }));
+      case 'reset': {
+        const res = await this.humanPort.submit(this.humanOp('reset'), this.humanAuth(), { kind: 'HumanReset', scopeId: text('scopeId'), reason: text('reason') });
+        // Pins that a halted task refused are set before any agent gets a turn.
+        if (res.logEntry?.applied && this.deferredPins.length > 0) await this.applyPins();
+        return reply(res);
+      }
       case 'resume':
         return reply(await this.humanPort.submit(this.humanOp('resume'), this.humanAuth(), { kind: 'HumanResume', scopeId: text('scopeId') }));
       case 'shutdown':
@@ -420,7 +474,7 @@ export class CertalHost {
       sink: {
         currentHash: (scope, relativePath) =>
           this.runtime.getState().slots[slotKey(scope.id, classOf.get(scope.id) ?? scope.classId, relativePath, FILE_FIELD)]?.value,
-        humanEdit: async (scope, relativePath, hash) => {
+        humanEdit: async (scope, relativePath, hash: string | null) => {
           await this.humanPort.submit(this.humanOp(`watch:${relativePath}`), this.humanAuth(), {
             kind: 'HumanEdit',
             scopeId: scope.id,
@@ -488,7 +542,6 @@ export class CertalHost {
         const info: RuntimeInfo = { pid: process.pid, operatorPort: port, startedAtMs: Date.now() };
         fs.writeFileSync(path.join(this.manifest.stateDir, RUNTIME_FILE), JSON.stringify(info), { mode: 0o600 });
         this.operatorServer = server;
-        this.ownsDirectory = true;
         resolve();
       });
     });

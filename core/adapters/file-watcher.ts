@@ -9,7 +9,7 @@ import type { ManifestScope } from './manifest.ts';
  * The slot of a file is `(scope, class, relative path, "sha256")` and holds the hash of the file
  * content. An agent declares the new hash in its batch before it writes the file, so a write that
  * matches the slot is the agent's own. Any other change is reported as a human edit, which raises
- * the scope epoch and evicts a colliding agent lease.
+ * the scope epoch and evicts a colliding agent lease. A deleted file is reported with the value null.
  *
  * Limit: the watcher cannot tell who wrote a file. A process that writes a file without a batch
  * is treated as the human. Use the watcher only where agents write through the gate.
@@ -53,7 +53,8 @@ export function hashFile(file: string): string | null {
 export interface FileEditSink {
   /** Current value of the slot of a file, or undefined when the slot does not exist. */
   currentHash(scope: ManifestScope, relativePath: string): unknown;
-  humanEdit(scope: ManifestScope, relativePath: string, hash: string): Promise<void>;
+  /** `hash` is null when the file was deleted. */
+  humanEdit(scope: ManifestScope, relativePath: string, hash: string | null): Promise<void>;
 }
 
 export class HumanFileWatcher {
@@ -93,8 +94,16 @@ export class HumanFileWatcher {
   async inspect(relativePath: string): Promise<void> {
     const scope = scopeOfPath(this.scopes, relativePath);
     if (!scope) return;
-    const hash = hashFile(path.join(this.baseDir, relativePath));
-    if (hash === null || this.sink.currentHash(scope, relativePath) === hash) return;
+    const file = path.join(this.baseDir, relativePath);
+    const hash = hashFile(file);
+    const known = this.sink.currentHash(scope, relativePath);
+    if (hash === null) {
+      // A directory or an unreadable file is not a change. A file that is gone is one, when its slot holds a hash.
+      if (fs.existsSync(file) || known === undefined || known === null) return;
+      await this.sink.humanEdit(scope, relativePath, null);
+      return;
+    }
+    if (known === hash) return;
     await this.sink.humanEdit(scope, relativePath, hash);
   }
 

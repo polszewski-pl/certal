@@ -77,7 +77,13 @@ interface Output {
 /** Sends one operator command: signed to the running server, or in this process when none runs. */
 async function operatorCall(cwd: string, command: string, args: Record<string, unknown>): Promise<OperatorReply> {
   const manifest = loadManifest(cwd);
-  const live = readRuntimeInfo(manifest.stateDir);
+  let live = readRuntimeInfo(manifest.stateDir);
+  // Port 0 means that the owner has no operator endpoint yet: a server that is starting, or another CLI command.
+  for (let waited = 0; live && live.operatorPort === 0 && waited < 50; waited += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    live = readRuntimeInfo(manifest.stateDir);
+  }
+  if (live && live.operatorPort === 0) throw new UsageError(`another certal process (pid ${live.pid}) holds the state directory. Try again.`);
   if (!live) {
     const host = await CertalHost.open({ cwd, serveOperator: false, watch: false });
     try {

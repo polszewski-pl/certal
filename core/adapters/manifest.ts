@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { DEFAULT_POLICY } from '../kernel/index.ts';
+import { DEFAULT_POLICY, validatePolicyBounds } from '../kernel/index.ts';
 import type { PinKind, PolicyConfig, Reversibility, WitnessStage } from '../kernel/index.ts';
 
 /**
@@ -75,6 +75,8 @@ export interface CertalManifest {
   readonly witness?: Partial<Readonly<Record<WitnessStage, ManifestWitnessStage>>>;
   readonly approvals?: ManifestApprovals;
   readonly watch?: boolean;
+  /** Set in the outermost manifest to let subdirectories declare tools of their own. Default: false. */
+  readonly allowSubdirectoryTools?: boolean;
 }
 
 export interface ResolvedManifest {
@@ -92,6 +94,7 @@ export interface ResolvedManifest {
   readonly witness: Partial<Readonly<Record<WitnessStage, ManifestWitnessStage>>>;
   readonly approvals: ManifestApprovals;
   readonly watch: boolean;
+  readonly allowSubdirectoryTools: boolean;
 }
 
 export class ManifestError extends Error {
@@ -106,7 +109,7 @@ export class ManifestError extends Error {
 const PROFILES: readonly ManifestProfile[] = ['sdk', 'exchange', 'vibeops', 'solver', 'custom'];
 const STAGES: readonly WitnessStage[] = ['L0', 'L1', 'L2', 'L3'];
 const REVERSIBILITY_RANK: Readonly<Record<Reversibility, number>> = { REVERSIBLE: 0, COMPENSABLE: 1, IRREVERSIBLE: 2 };
-const TOP_LEVEL_KEYS = ['$schema', 'version', 'profile', 'stateDir', 'operator', 'policy', 'scopes', 'pins', 'tools', 'witness', 'approvals', 'watch'];
+const TOP_LEVEL_KEYS = ['$schema', 'version', 'profile', 'stateDir', 'operator', 'policy', 'scopes', 'pins', 'tools', 'witness', 'approvals', 'watch', 'allowSubdirectoryTools'];
 
 /** Policy fields by the direction in which a subdirectory may change them. */
 const LOWER_ONLY = ['maxAttempts', 'maxFailStreak', 'maxConflictStreak', 'maxCpuMs', 'maxCostMicroUnits', 'maxReconcileAttempts', 'defaultLeaseTtlMs', 'maxConcurrentPerScope', 'maxEventBytes'] as const;
@@ -132,6 +135,7 @@ export function validateManifest(raw: unknown, label = MANIFEST_FILE): string[] 
   if (!PROFILES.includes(raw.profile as ManifestProfile)) bad(`"profile" must be one of: ${PROFILES.join(', ')}`);
   if (raw.stateDir !== undefined && !isText(raw.stateDir)) bad('"stateDir" must be a non-empty string');
   if (raw.watch !== undefined && typeof raw.watch !== 'boolean') bad('"watch" must be a boolean');
+  if (raw.allowSubdirectoryTools !== undefined && typeof raw.allowSubdirectoryTools !== 'boolean') bad('"allowSubdirectoryTools" must be a boolean');
 
   if (raw.operator !== undefined) {
     const op = raw.operator;
@@ -158,6 +162,10 @@ export function validateManifest(raw: unknown, label = MANIFEST_FILE): string[] 
         if (!Array.isArray(stages) || stages.length === 0 || !stages.every((s) => STAGES.includes(s as WitnessStage))) {
           bad(`policy.requiredWitnessStages must be a non-empty list of: ${STAGES.join(', ')}`);
         }
+      }
+      // The kernel has lower bounds of its own (most limits are at least 1). Report them here, before a log starts.
+      if (problems.length === 0 && validatePolicyBounds(p) !== null) {
+        bad('policy: a value is below the bound that the kernel accepts (limits and TTLs are at least 1, maxEventBytes at least 1024)');
       }
     }
   }
@@ -236,7 +244,7 @@ export function validateManifest(raw: unknown, label = MANIFEST_FILE): string[] 
 type Layer = Omit<ResolvedManifest, 'baseDir' | 'stateDir' | 'sources'> & { readonly stateDirRaw: string | null };
 
 function emptyLayer(): Layer {
-  return { profile: 'custom', stateDirRaw: null, operator: null, policy: {}, scopes: [], pins: [], tools: {}, witness: {}, approvals: { channel: 'local-cli' }, watch: false };
+  return { profile: 'custom', stateDirRaw: null, operator: null, policy: {}, scopes: [], pins: [], tools: {}, witness: {}, approvals: { channel: 'local-cli' }, watch: false, allowSubdirectoryTools: false };
 }
 
 /**
@@ -311,7 +319,12 @@ function mergeLayer(parent: Layer, child: CertalManifest, label: string, violati
   const tools: Record<string, ManifestTool> = { ...parent.tools };
   for (const [id, tool] of Object.entries(child.tools ?? {})) {
     const existing = tools[id];
-    if (!existing) { tools[id] = tool; continue; }
+    if (!existing) {
+      // A new tool brings commands of its own, so a subdirectory needs the outermost manifest's consent.
+      if (!isOutermost && !parent.allowSubdirectoryTools) no(`tool "${id}" is new in a subdirectory. Declare it in the outermost manifest or set "allowSubdirectoryTools" there`);
+      else tools[id] = tool;
+      continue;
+    }
     const { reversibility: parentRev, ...parentRest } = existing;
     const { reversibility: childRev, ...childRest } = tool;
     if (!same(parentRest, childRest)) no(`tool "${id}" is declared by a parent and only its reversibility may become stricter`);
@@ -336,6 +349,10 @@ function mergeLayer(parent: Layer, child: CertalManifest, label: string, violati
     else if (!same(operator, child.operator)) no('"operator" is declared by a parent and cannot change: a subdirectory cannot add an approver');
   }
 
+  if (!isOutermost && child.allowSubdirectoryTools !== undefined && child.allowSubdirectoryTools !== parent.allowSubdirectoryTools) {
+    no('"allowSubdirectoryTools" is decided by the outermost manifest');
+  }
+
   let approvals = parent.approvals;
   if (child.approvals !== undefined) {
     if (isOutermost || same(approvals, child.approvals)) approvals = child.approvals;
@@ -353,6 +370,7 @@ function mergeLayer(parent: Layer, child: CertalManifest, label: string, violati
     witness,
     approvals,
     watch: parent.watch || child.watch === true,
+    allowSubdirectoryTools: isOutermost ? child.allowSubdirectoryTools === true : parent.allowSubdirectoryTools,
   };
 }
 

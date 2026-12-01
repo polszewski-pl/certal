@@ -20,11 +20,14 @@ export interface OutboxDispatchSink {
   dispatch(envelope: EventEnvelope): Promise<{ readonly decision: Decision }>;
 }
 
+export type OutboxPreflightResult = { readonly ok: true } | { readonly ok: false; readonly reason: string };
+
+/** Runs right before a send. It may be asynchronous, so a slow check does not hold the write loop. */
 export type OutboxPreflightCheck = (
   record: OutboxRecord,
   state: KernelState,
   nowMs: number,
-) => { readonly ok: true } | { readonly ok: false; readonly reason: string };
+) => OutboxPreflightResult | Promise<OutboxPreflightResult>;
 
 export interface OutboxWorkerOptions {
   readonly baseBackoffMs?: number;
@@ -178,7 +181,7 @@ export class OutboxWorker {
           }
         }
         if (abortReason === null && this.preflightCheck !== undefined) {
-          const check = this.preflightCheck(item, this.sink.getState(), currentNow);
+          const check = await this.preflightCheck(item, this.sink.getState(), currentNow);
           if (!check.ok) {
             abortReason = `PREFLIGHT_REJECTED:${check.reason}`;
           }

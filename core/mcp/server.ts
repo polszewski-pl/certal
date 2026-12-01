@@ -223,7 +223,8 @@ export class McpGateway {
           : {}),
       };
     });
-    const limits = this.host.witness.submitLimits();
+    // The kernel takes the near-miss flag of a submit for the first stage only.
+    const firstStage = this.state.policy.requiredWitnessStages[0] ?? 'L0';
     const submitted = await this.host.agentPort.submit(`${attemptId}:submit`, auth, {
       kind: 'SubmitBatch',
       attemptId,
@@ -239,8 +240,7 @@ export class McpGateway {
         capturedAtMs: this.host.runtime.getNowMs(),
         confidence: 'exact',
       },
-      ...(limits.budgetCpuMs > 0 ? { budgetCpuMs: limits.budgetCpuMs } : {}),
-      ...(limits.requireNearMiss ? { requireNearMiss: true } : {}),
+      ...(this.host.witness.requiresNearMiss(firstStage) ? { requireNearMiss: true } : {}),
     });
     if (submitted.decision.code !== 'ALLOW') return this.fromStep(submitted, scopeId, '', { attemptId });
 
@@ -248,7 +248,7 @@ export class McpGateway {
     for (let guard = 0; guard < 8; guard += 1) {
       const verify = last.intents.find((i) => i.kind === 'Verify');
       if (!verify || verify.kind !== 'Verify') break;
-      const run = await this.host.witness.runStage({ verifyId: verify.verifyId, attemptId, stage: verify.stage, binding: verify.binding, scopeId, classId, toolId, ops });
+      const run = await this.host.witness.runStage({ verifyId: verify.verifyId, attemptId, stage: verify.stage, binding: verify.binding, scopeId, classId, toolId, ops, budgetCpuMs: verify.budgetCpuMs, requireNearMiss: verify.requireNearMiss });
       last = await this.host.systemPort.submit(
         `${attemptId}:witness:${verify.stage}`,
         { origin: { kind: 'System', actorId: 'certal-witness' }, roles: ['witness'], authMethod: 'internal' },
