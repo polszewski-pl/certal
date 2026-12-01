@@ -55,16 +55,38 @@ function cli(project: Project, args: readonly string[]): { readonly status: numb
   return { status: res.status, out, raw };
 }
 
+/** Everything a server has written to stderr so far. One collector per process, attached on first use. */
+const stderrOf = new WeakMap<ChildProcessWithoutNullStreams, { text: string }>();
+
+function collectStderr(child: ChildProcessWithoutNullStreams): { text: string } {
+  let seen = stderrOf.get(child);
+  if (!seen) {
+    const fresh = { text: '' };
+    child.stderr.on('data', (chunk: Buffer) => { fresh.text += chunk.toString('utf8'); });
+    stderrOf.set(child, fresh);
+    seen = fresh;
+  }
+  return seen;
+}
+
+/** Waits for a stderr line. It also finds a line that arrived before the call, so two waits in a row cannot miss one. */
 function waitForLine(child: ChildProcessWithoutNullStreams, pattern: RegExp, timeoutMs = 20_000): Promise<RegExpExecArray> {
+  const seen = collectStderr(child);
   return new Promise((resolve, reject) => {
-    let seen = '';
-    const timer = setTimeout(() => reject(new Error(`no line matching ${String(pattern)} in:\n${seen}`)), timeoutMs);
-    child.stderr.on('data', (chunk: Buffer) => {
-      seen += chunk.toString('utf8');
-      const match = pattern.exec(seen);
-      if (match) { clearTimeout(timer); resolve(match); }
-    });
-    child.on('exit', (code) => { clearTimeout(timer); reject(new Error(`the server exited with ${String(code)}:\n${seen}`)); });
+    const cleanup = (): void => {
+      clearTimeout(timer);
+      child.stderr.off('data', check);
+      child.off('exit', onExit);
+    };
+    const check = (): void => {
+      const match = pattern.exec(seen.text);
+      if (match) { cleanup(); resolve(match); }
+    };
+    const onExit = (code: number | null): void => { cleanup(); reject(new Error(`the server exited with ${String(code)}:\n${seen.text}`)); };
+    const timer = setTimeout(() => { cleanup(); reject(new Error(`no line matching ${String(pattern)} in:\n${seen.text}`)); }, timeoutMs);
+    child.stderr.on('data', check);
+    child.on('exit', onExit);
+    check();
   });
 }
 
@@ -81,6 +103,7 @@ function unwrap(answer: { result?: { content?: { text: string }[] }; error?: unk
 test('certal mcp over HTTP: two agents, a human cut-in, a signed approval, undo and an offline audit', async () => {
   const project = makeProject();
   const server = spawn(process.execPath, [CLI, 'mcp', '--transport', 'http', '--listen', '127.0.0.1:0', '--cwd', project.dir], { env: project.env });
+  collectStderr(server);
   try {
     const url = (await waitForLine(server, /certal mcp: (http:\/\/\S+)/))[1] as string;
     await waitForLine(server, /bearer token is in/);
@@ -254,6 +277,7 @@ test('certal mcp over HTTP: two agents, a human cut-in, a signed approval, undo 
 test('certal mcp over stdio: one agent runs a full cycle and a second server on the same state is refused', async () => {
   const project = makeProject();
   const server = spawn(process.execPath, [CLI, 'mcp', '--agent-id', 'solo', '--cwd', project.dir], { env: project.env });
+  collectStderr(server);
   try {
     await waitForLine(server, /certal mcp: stdio, agent solo/);
     const answers = readline.createInterface({ input: server.stdout });
