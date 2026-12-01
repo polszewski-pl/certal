@@ -1,7 +1,9 @@
-import { computeScopeHash, hashBinding, hashCanonical, pendingVerifyEpoch } from '../kernel/index.ts';
+import { computeScopeHash, hashBinding, hashCanonical, pendingVerifyEpoch, signApprovalEd25519 } from '../kernel/index.ts';
 import type {
   ApprovalToken,
   AuthContext,
+  CompensationPolicy,
+  PinPolicy,
   Binding,
   Grade,
   Intent,
@@ -19,7 +21,7 @@ import type { InMemoryReferenceAdapter } from './in-memory.ts';
  * Trust boundary. The agent is untrusted, so the SDK has three parts,
  * and each one gets its own runtime port that accepts only its origin kind:
  *
- * - `AgentToolSdk`     port `Agent`:  lease, attempt, batch, finalize. It cannot issue a human event.
+ * - `AgentGateway`     port `Agent`:  lease, attempt, batch, finalize. It cannot issue a human event.
  * - `WitnessService`   port `System`: witness verdicts.
  * - `OperatorConsole`  port `Human`:  edits, approvals, undo. Only this part holds the approval signing key.
  *
@@ -31,7 +33,7 @@ export interface ToolCallRequest {
   readonly attemptId: string;
   readonly taskId: string;
   readonly toolId: string;
-  /** Identyfikator domenowy wyznaczany w Strefie B (np. orderId / prId). */
+  /** Domain identifier assigned on the trusted side, for example an order id or a pull request id. */
   readonly domainObjectId: string;
   readonly executorId: string;
   readonly scopeId: string;
@@ -81,6 +83,15 @@ export type ApprovalSigner = (payload: {
   readonly expiresAtMs: number;
   readonly singleUse: true;
 }) => NonNullable<ApprovalToken['signature']>;
+
+/** Builds a signer that signs approvals with the operator's Ed25519 private key (PEM). */
+export function createEd25519ApprovalSigner(privateKeyPem: string, keyId: string): ApprovalSigner {
+  return (payload) => ({
+    algorithm: 'Ed25519',
+    keyId,
+    value: signApprovalEd25519(privateKeyPem, payload),
+  });
+}
 
 function failed(res: StepResult, attemptId: string): ToolCallOutcome {
   return {
@@ -205,6 +216,27 @@ export class OperatorConsole {
     return this.port.submit(opId, this.auth(decision.humanId, 'approver'), { kind: 'GrantApproval', approval: token });
   }
 
+  setPin(humanId: string, pin: PinPolicy): Promise<StepResult> {
+    return this.port.submit(this.nextId('pin'), this.auth(humanId, 'operator'), { kind: 'SetPin', pin });
+  }
+
+  removePin(humanId: string, pinId: string, scopeId: string, reason: string): Promise<StepResult> {
+    return this.port.submit(this.nextId('unpin'), this.auth(humanId, 'operator'), {
+      kind: 'RemovePin',
+      pinId,
+      scopeId,
+      reason,
+    });
+  }
+
+  halt(humanId: string, scopeId: string, reason: string): Promise<StepResult> {
+    return this.port.submit(this.nextId('halt'), this.auth(humanId, 'operator'), { kind: 'HumanHalt', scopeId, reason });
+  }
+
+  reset(humanId: string, scopeId: string, reason: string): Promise<StepResult> {
+    return this.port.submit(this.nextId('reset'), this.auth(humanId, 'operator'), { kind: 'HumanReset', scopeId, reason });
+  }
+
   cancelAttempt(humanId: string, attemptId: string, reason: string): Promise<StepResult> {
     return this.port.submit(this.nextId('cancel'), this.auth(humanId, 'operator'), {
       kind: 'CancelAttempt',
@@ -217,12 +249,19 @@ export class OperatorConsole {
     return this.port.submit(this.nextId('resume'), this.auth(humanId, 'operator'), { kind: 'HumanResume', scopeId });
   }
 
-  originUndo(humanId: string, batchId: string, scopeId: string, reason: string): Promise<StepResult> {
+  originUndo(
+    humanId: string,
+    batchId: string,
+    scopeId: string,
+    reason: string,
+    compensationPolicy?: CompensationPolicy,
+  ): Promise<StepResult> {
     return this.port.submit(this.nextId('undo'), this.auth(humanId, 'operator'), {
       kind: 'OriginUndo',
       batchId,
       scopeId,
       reason,
+      ...(compensationPolicy !== undefined ? { compensationPolicy } : {}),
     });
   }
 }
@@ -231,7 +270,7 @@ export class OperatorConsole {
  * Agent side of the SDK. It holds an `Agent` port, the witness and the approval request channel.
  * It has no access to the human port or to the signing key.
  */
-export class AgentToolSdk {
+export class AgentGateway {
   private readonly port: RuntimePort;
   private readonly adapter: InMemoryReferenceAdapter;
   private readonly witness: WitnessRunner;
@@ -356,11 +395,11 @@ export class EmbeddedToolSdk {
   public readonly runtime: CertalRuntime;
   public readonly adapter: InMemoryReferenceAdapter;
   public readonly outbox: OutboxWorker;
-  public readonly agent: AgentToolSdk;
+  public readonly agent: AgentGateway;
   public readonly operator: OperatorConsole;
   public readonly witness: WitnessService;
-  private pendingApproval: { readonly opId: string; readonly decision: OperatorApproval } | null = null;
-  private lastApprovalResult: StepResult | null = null;
+  private readonly pendingApprovals = new Map<string, { readonly opId: string; readonly decision: OperatorApproval }>();
+  private readonly approvalResults = new Map<string, StepResult>();
 
   constructor(runtime: CertalRuntime, adapter: InMemoryReferenceAdapter, options?: EmbeddedToolSdkOptions | OutboxWorkerOptions) {
     const opts: EmbeddedToolSdkOptions =
@@ -381,25 +420,26 @@ export class EmbeddedToolSdk {
     );
     this.operator = new OperatorConsole(runtime.createPort(['Human']), opts.approvalSigner);
     this.witness = new WitnessService(runtime.createPort(['System']), adapter);
-    this.agent = new AgentToolSdk({
+    this.agent = new AgentGateway({
       agentPort: runtime.createPort(['Agent']),
       adapter,
       witness: this.witness,
       approvals: {
         requestApproval: async (request) => {
-          const pending = this.pendingApproval;
+          const pending = this.pendingApprovals.get(request.attemptId);
           if (!pending) return null;
-          this.lastApprovalResult = await this.operator.grantApproval(`${pending.opId}:grant`, request.attemptId, pending.decision);
-          return this.lastApprovalResult.decision.code === 'ALLOW' ? pending.decision.approvalId : null;
+          const granted = await this.operator.grantApproval(`${pending.opId}:grant`, request.attemptId, pending.decision);
+          this.approvalResults.set(request.attemptId, granted);
+          return granted.decision.code === 'ALLOW' ? pending.decision.approvalId : null;
         },
       },
       drainOutbox: () => this.drainOutbox(),
     });
   }
 
-  private takeApprovalResult(): StepResult | null {
-    const result = this.lastApprovalResult;
-    this.lastApprovalResult = null;
+  private takeApprovalResult(attemptId: string): StepResult | null {
+    const result = this.approvalResults.get(attemptId) ?? null;
+    this.approvalResults.delete(attemptId);
     return result;
   }
 
@@ -432,17 +472,17 @@ export class EmbeddedToolSdk {
    * by the host. When the attempt needs approval, the operator console issues and signs it.
    */
   async executeToolCall(req: ToolCallRequest, operatorApproval?: OperatorApproval): Promise<ToolCallOutcome> {
-    this.pendingApproval = operatorApproval ? { opId: req.opId, decision: operatorApproval } : null;
-    this.lastApprovalResult = null;
+    if (operatorApproval) this.pendingApprovals.set(req.attemptId, { opId: req.opId, decision: operatorApproval });
     try {
       const outcome = await this.agent.executeToolCall(req);
-      const grant = this.takeApprovalResult();
+      const grant = this.takeApprovalResult(req.attemptId);
       if (!outcome.finalized && grant !== null && grant.decision.code !== 'ALLOW') {
         return failed(grant, req.attemptId);
       }
       return outcome;
     } finally {
-      this.pendingApproval = null;
+      this.pendingApprovals.delete(req.attemptId);
+      this.approvalResults.delete(req.attemptId);
     }
   }
 
@@ -451,8 +491,9 @@ export class EmbeddedToolSdk {
     batchId: string,
     scopeId: string,
     reason: string,
+    compensationPolicy?: CompensationPolicy,
   ): Promise<{ readonly result: StepResult; readonly report?: UndoReport }> {
-    const res = await this.operator.originUndo(humanId, batchId, scopeId, reason);
+    const res = await this.operator.originUndo(humanId, batchId, scopeId, reason, compensationPolicy);
     await this.drainOutbox();
     return {
       result: res,

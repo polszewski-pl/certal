@@ -9,7 +9,7 @@ Certal sits between untrusted agents and real state. An agent never writes state
 | | |
 |---|---|
 | Runtime dependencies | None. Node.js 24 built-ins only, including `node:sqlite` and `node:crypto`. |
-| Machine-checked core | 29 theorems in Lean 4.34.0, no Mathlib, no `sorry`. The model is checked against the TypeScript kernel on 1,622 conformance vectors. |
+| Machine-checked core | 34 theorems in Lean 4.34.0, no Mathlib, no `sorry`. The model is checked against the TypeScript kernel on 5,005 conformance vectors. |
 | Hostile agents | Origin-restricted ports stop agent code from forging human edits, witness verdicts or approvals. |
 | License | MIT |
 
@@ -52,10 +52,11 @@ Prompt guardrails stop working when an agent meets a real production edge case.
 | Human priority | A human edit bypasses the agent queue, evicts colliding leases and invalidates stale work in its scope. Other scopes are untouched. |
 | Signed consent | An approval binds `diffHash`, `scopeHash` and `inputSnapshotHash`. It is single-use, time-bounded and signature-checked by default. |
 | Autonomy ladder | A new tool starts in `SHADOW`: external effects are blocked and every batch needs a signed approval. Clean history raises the tier, a violation drops it. |
-| Pins | A hard pin blocks agent writes. A timed pin blocks them until it expires. A soft pin adds cost or escalates to approval. |
+| Pins | A hard pin blocks agent writes. A timed pin blocks them until it expires. A soft pin adds cost or escalates to approval. An agent manages only its own soft pins and cannot replace or remove a pin of another owner. |
 | Hard budgets | Attempt, CPU and cost limits pause the task. A fail streak moves it to `HALTED`, which only a human `HumanReset` clears. |
 | Crash-safe effects | Every external call goes through the write-ahead outbox. An unknown outcome can only be reconciled. |
-| Undo by origin | A human reverts an agent batch field by field. Later human edits stay. Conflicting compensations go to the operator. |
+| Undo by origin | A human reverts an agent batch field by field. Later human edits stay. The operator chooses what happens on a field conflict: abort the undo, pause for a decision (the default), or compensate anyway. |
+| Policy in the log | The starting policy is the first log entry, and every later change is a logged event. A replay needs only the log. |
 
 ## Quick start
 
@@ -146,11 +147,11 @@ The SDK has three parts. Each one holds a runtime port that accepts a single ori
 
 | Part | Port | Can do |
 |---|---|---|
-| `AgentToolSdk` | `Agent` | Acquire a lease, open an attempt, submit and finalize a batch. It cannot issue human or witness events. |
+| `AgentGateway` | `Agent` | Acquire a lease, open an attempt, submit and finalize a batch. It cannot issue human or witness events. |
 | `WitnessService` | `System` | Run verification stages and submit verdicts. |
-| `OperatorConsole` | `Human` | Edit, approve and sign, cancel an attempt, resume, undo. |
+| `OperatorConsole` | `Human` | Edit, set and remove pins, approve and sign, cancel an attempt, halt, reset, resume, undo. |
 
-`EmbeddedToolSdk` wires all three in one process for local runs and tests. The separation is between objects, not processes. In production give agent code only an `AgentToolSdk`, and run the operator and witness ports in a separate process with its own authentication.
+`EmbeddedToolSdk` wires all three in one process for local runs and tests. The separation is between objects, not processes. In production give agent code only an `AgentGateway`, and run the operator and witness ports in a separate process with its own authentication.
 
 ## Architecture
 
@@ -176,25 +177,27 @@ The model in [`formal/CertalKernel/`](formal/README.md) uses Lean 4.34.0 without
 | `T03`, `T04` | A repeated `opId` with the same payload is an idempotent replay. With another payload it ends in `REJECT` or `HALT`, and nothing is applied. |
 | `T05`, `T06` | Finalizing a batch requires a verified attempt, a fresh scope epoch and a matching scope hash. A verdict that does not match the pending verification is rejected. |
 | `T16`, `T23`, `T24` | An accepted human edit leaves no colliding lease, raises the epoch of its own scope by one and does not change the epoch of any other scope. |
+| `T12` | An agent cannot set, replace or remove a hard or timed pin. Every such pin is still in place after the step. |
+| `I01`–`I05` | The same guarantees at every step of a trace of any length: fresh proof at each finalize, single-use approvals, no agent mutation and no delivery in `HALTED`, no re-delivery from an effect transition, and undo that keeps slots written by a human. |
 | `V01`–`V04` | Non-vacuity: the assumptions of the theorems can be satisfied. |
 
-Exact statements of all 29 are in [`Challenge.lean`](formal/CertalKernel/Challenge.lean).
+Exact statements of all 34 are in [`Challenge.lean`](formal/CertalKernel/Challenge.lean) and [`Inductive.lean`](formal/CertalKernel/Inductive.lean).
 
 ### Proof boundaries
 
 Read these before you rely on the formal claims.
 
 - Hashes, identifiers and signature checks enter the Lean model through an oracle. The theorems hold for any oracle. SHA-256, canonical JSON and signature verification are tested in TypeScript, not proven.
-- `R01` is the only theorem over arbitrary event sequences. `T01`–`T24` describe a single step. General trace invariants are not proven.
-- The model and the TypeScript kernel are compared on 1,622 deterministic vectors that cover all 20 event kinds. That is a test. The TypeScript code is not extracted from the model.
+- `T01`–`T24` describe a single step. `R01` and `I01`–`I05` hold along traces of any length under one fixed oracle. The kernel keeps a bounded window of spent approvals, so beyond that window single use of an approval depends on the durable store, which the model sees as the oracle.
+- The model and the TypeScript kernel are compared on 5,005 deterministic vectors that cover all 20 event kinds. That is a test. The TypeScript code is not extracted from the model.
 
 More limits are listed in [formal/README.md](formal/README.md).
 
 ## Checks
 
 ```bash
-npm run check          # structure, typecheck, 29 tests, 43 mutants
-npm run check:formal   # token scan, clean lake build, axiom audit, 1,622 vectors, 3 model mutations
+npm run check          # structure, typecheck, 32 tests, 47 mutants
+npm run check:formal   # token scan, clean lake build, axiom audit, 5,005 vectors, 3 model mutations
 npm run check:all      # both
 npm run test:bench     # latency of the human lane under agent load
 ```

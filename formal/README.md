@@ -11,7 +11,8 @@ Lean 4 model of the decision kernel in [`core/kernel/`](../core/kernel/index.ts)
 | [Common.lean](CertalKernel/Common.lean), [Validation.lean](CertalKernel/Validation.lean), [Leases.lean](CertalKernel/Leases.lean), [Witness.lean](CertalKernel/Witness.lean), [Effects.lean](CertalKernel/Effects.lean), [Undo.lean](CertalKernel/Undo.lean) | Counterparts of the kernel modules with the same names |
 | [Step.lean](CertalKernel/Step.lean) | Transition function `step state envelope oracle` |
 | [Challenge.lean](CertalKernel/Challenge.lean) | Statements of `T01`–`T24`, `R01` and `V01`–`V04`. Read this file to see exactly what is proven. |
-| [Proofs.lean](CertalKernel/Proofs.lean) | Proofs of all 29 statements |
+| [Proofs.lean](CertalKernel/Proofs.lean) | Proofs of the 29 statements in `Challenge.lean` |
+| [Inductive.lean](CertalKernel/Inductive.lean) | `Reachable`, `ghostTrace` and the trace theorems `I01`–`I05` with their proofs |
 | [PrintAxioms.lean](CertalKernel/PrintAxioms.lean) | Axiom audit of every theorem |
 | [ConformanceMain.lean](CertalKernel/ConformanceMain.lean) | `certal_conformance`: reads JSONL vectors and compares the model's `step` with the TypeScript result |
 
@@ -30,6 +31,11 @@ Every theorem depends only on `propext`, `Classical.choice` and `Quot.sound`. Th
 | `T16` | An accepted human edit is allowed, raises the global epoch by one, and leaves no lease that matches the edited scope and class. |
 | `T23`, `T24` | An accepted human edit does not change the epoch of another scope and raises the epoch of its own scope by one. |
 | `R01` | `HALTED` holds along any sequence of events without a human `HumanReset`. |
+| `I01` | Every finalize that a trace allows had a verified attempt, opened in the current epoch of its scope and bound to the current scope hash. |
+| `I02` | Every allowed finalize with an irreversible operation had a valid, unspent approval and recorded it as spent. The approval does not pass again in the next step. At a later step it does not pass while it is in the kernel window or the oracle reports it as spent. With the autonomy ladder on, a finalize in tier `SHADOW` or `APPROVAL` without an approval does not pass. |
+| `I03` | In a trace that starts in `HALTED` and holds no human `HumanReset`, every state is `HALTED`. Every lease, attempt, batch and pin event, and a policy update from a non-human, is logged as not applied, emits no intent and changes no slot. An `EffectTransition` emits no `Deliver`. |
+| `I04` | No `EffectTransition` in a trace emits a `Deliver` intent, so an effect in `UNKNOWN` is not delivered again on that path. |
+| `I05` | No applied `OriginUndo` in a trace changes a slot that the undone batch does not own. A slot written by a human edit carries no batch id, so it stays. |
 | `V01`–`V04` | Non-vacuity: the assumptions of the theorems can be satisfied. |
 
 The remaining theorems (`T07`–`T15`, `T17`–`T22`) are stated in [Challenge.lean](CertalKernel/Challenge.lean).
@@ -44,21 +50,22 @@ These limits decide what the proofs and the conformance check actually cover.
 4. Natural numbers. `Nat` fields cannot be negative. The kernel rejects a negative `extraAttempts`, `extraCpuMs`, `extraCostMicroUnits`, `budgetCpuMs` or `costEstimateMicroUnits` as `SCHEMA_INVALID`, and a vector with such a value carries `hasValidEnvelopeShape = false`.
 5. Records and lists. `slots`, `scopeEpochs` and `toolClusterStats` are records in TypeScript and lists of pairs in Lean. The conformance check compares them after sorting by key. Every other list is compared in order.
 6. One constant differs. `EMPTY_SNAPSHOT_HASH` is the string `empty_snapshot_v1` in Lean and a SHA-256 hash in TypeScript. The exporter substitutes this one value in `logEntry.inputSnapshotHash`.
-7. One step at a time. All theorems except `R01` describe a single step. There is no proof of invariants over arbitrary traces, such as monotonic `serverSeq`.
+7. Traces use one oracle. `T01`–`T24` describe a single step. `R01` and `I01`–`I05` hold along traces of any length, but the oracle is one fixed value for the whole trace. The kernel keeps a bounded window of spent approvals, so `I02` needs the oracle to report older approvals as spent. `I04` covers `EffectTransition` only: `FinalizeBatch` and `OriginUndo` emit `Deliver` for effect ids that the oracle issues, and the model does not prove that these ids are new. `I03` leaves out the events that the kernel still processes in `HALTED` from a human or the system: `HumanReset`, `OriginUndo`, `ExpireUndoWindow`, `EffectTransition` and a human `PolicyUpdated`. There is no proof of monotonic `serverSeq`.
 8. No theorem covers the undo conflict rule (compensation goes to the operator when a field was skipped). Tests and conformance vectors check it.
 
 ## Conformance check
 
 [export.conformance.ts](../core/tests/export.conformance.ts) runs the real TypeScript `step()` and writes, for each step, the input state, the envelope, the oracle answers and the expected result. `certal_conformance` runs the same step in Lean and compares the decision, the intents, the log entry, the undo report and all 26 state fields.
 
-The vector set is deterministic and has four parts.
+The vector set is deterministic and has five parts.
 
 | Part | Contents |
 |---|---|
 | Edge cases | Envelope shape, empty fields for every event kind, policy bounds, `opId` deduplication, clock regression, and each of the 20 event kinds in `ACTIVE`, `PAUSED` and `HALTED` |
-| Scripted flows | 45 scenarios from lease to undo: approvals and signatures, external effects with reconciliation and compensation, optimization, the autonomy ladder, human edits in other scopes, undo with field conflicts |
-| Retention | 5 states with 128 batches and 256 effects, where finalizing one more batch exceeds the limits |
-| Random walk | 650 steps in 6 episodes, `mulberry32` seeded with `0x5A0D2026` |
+| Scripted flows | Scenarios from lease to undo: approvals and signatures, external effects with reconciliation and compensation, optimization, the autonomy ladder, human edits in other scopes, undo with field conflicts |
+| Retention | 5 states with 128 batches and 256 effects, where finalizing one more batch exceeds the limits, and 4 states above the limits, up to 150 batches and 300 effects |
+| Time boundaries | One millisecond before, at and after an expiry for leases, timed pins, approvals and the undo window, and the largest safe integer in compared fields |
+| Random walk | 3,790 steps in 14 episodes over two or three scopes, `mulberry32` seeded with `0x5A0D2026` |
 
 Agreement on vectors is a test, not a proof that the model and the code are equivalent.
 
@@ -76,8 +83,8 @@ The script uses a local `lake` when it finds one. Otherwise it runs Docker with 
 |---|---|---|
 | 1 | Forbidden tokens in `.lean` files, after comments and strings are removed: `sorry`, `admit`, `sorryAx`, `native_decide`, `axiom`, `unsafe`, `partial`, `implemented_by`, `extern`, `opaque` | Any token is found |
 | 2 | `lake clean` and `lake build`, timed | The build does not succeed |
-| 3 | `PrintAxioms.lean` for 29 theorems | A theorem is missing, or it uses an axiom outside the three allowed |
-| 4 | Vector export and `certal_conformance` | `failed` is not 0, there are fewer than 550 vectors, or an event kind has no vector |
+| 3 | `PrintAxioms.lean` for 34 theorems | A theorem is missing, or it uses an axiom outside the three allowed |
+| 4 | Vector export and `certal_conformance` | `failed` is not 0, there are fewer than 5,000 vectors, or an event kind has no vector |
 | 5 | A vector with a deliberately changed expected `failStreak` | The binary does not report exactly one mismatch |
 | 6 | Three model mutations in a working copy: another reason for a clock regression, `PAUSED` in place of `HALTED` in `recordFailStreak`, and a human edit that does not raise its scope epoch | The proofs still build |
 

@@ -112,6 +112,11 @@ def activePinsAt (pins : List PinPolicy) (nowMs : Int) : List PinPolicy :=
     | none => true
     | some exp => nowMs < exp)
 
+/-- True when a pin with this id exists that the actor may not replace or remove:
+a hard pin, a timed pin, or a soft pin owned by someone else. -/
+def touchesForeignPin (pins : List PinPolicy) (pinId actorId : String) : Bool :=
+  pins.any (fun p => p.pinId == pinId && (p.kind != .N || p.ownerId != actorId))
+
 def pauseUnlessHalted : TaskStatus → TaskStatus
   | .HALTED => .HALTED
   | _ => .PAUSED

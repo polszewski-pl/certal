@@ -2,7 +2,6 @@ import { DatabaseSync } from 'node:sqlite';
 import type { StatementSync } from 'node:sqlite';
 import {
   HASH_ALG,
-  computePolicyHash,
   computeStateHash,
   createInitialState,
   hashCanonical,
@@ -20,7 +19,6 @@ import type {
   KernelState,
   LogEntry,
   OpIndexRecord,
-  PolicyConfig,
   UndoReport,
 } from '../kernel/index.ts';
 
@@ -90,11 +88,7 @@ export interface EventStore {
   readLogFrom(fromSeqExclusive: number): readonly StoredLogRow[];
   saveCheckpoint(snapshot: CheckpointSnapshot): void;
   loadLatestCheckpoint(): CheckpointSnapshot | null;
-  /** Policy the log starts from. Written once, on the first start. */
-  loadGenesisPolicy(): PolicyConfig | null;
-  saveGenesisPolicy(policy: PolicyConfig): void;
   replay(
-    policyOverrides?: Partial<PolicyConfig>,
     hooks?: DeterministicHooks,
   ): {
     readonly state: KernelState;
@@ -240,7 +234,6 @@ export class InMemoryStore implements UnifiedStore {
   >();
   private readonly outbox = new Map<string, OutboxRecord>();
   private readonly checkpoints: CheckpointSnapshot[] = [];
-  private genesisPolicyJson: string | null = null;
   private readonly blobs = new Map<string, string>();
 
   getLastPersistedNowMs(): number {
@@ -452,17 +445,7 @@ export class InMemoryStore implements UnifiedStore {
     return raw !== undefined ? JSON.parse(raw) : null;
   }
 
-  loadGenesisPolicy(): PolicyConfig | null {
-    return this.genesisPolicyJson !== null ? (JSON.parse(this.genesisPolicyJson) as PolicyConfig) : null;
-  }
-
-  saveGenesisPolicy(policy: PolicyConfig): void {
-    if (this.genesisPolicyJson !== null) throw new Error('GENESIS_POLICY_ALREADY_SET');
-    this.genesisPolicyJson = jcs(policy);
-  }
-
   replay(
-    policyOverrides?: Partial<PolicyConfig>,
     hooks?: DeterministicHooks,
   ): {
     readonly state: KernelState;
@@ -470,7 +453,7 @@ export class InMemoryStore implements UnifiedStore {
     readonly lastEntryHash: string;
     readonly replayedEntries: number;
   } {
-    return replayFromStore(this, policyOverrides, hooks);
+    return replayFromStore(this, hooks);
   }
 
   close(): void {
@@ -479,8 +462,8 @@ export class InMemoryStore implements UnifiedStore {
 }
 
 /**
- * Implementacja EventStore + OutboxStore + BlobStore na wbudowanym `node:sqlite` w trybie WAL.
- * Skompilowane instrukcje StatementSync w konstruktorze i jeden pisarz z PRAGMA busy_timeout = 5000.
+ * EventStore + OutboxStore + BlobStore on the built-in `node:sqlite` in WAL mode.
+ * Statements are prepared once in the constructor. One writer, PRAGMA busy_timeout = 5000.
  */
 export class SQLiteStore implements UnifiedStore {
   private readonly db: DatabaseSync;
@@ -997,22 +980,7 @@ export class SQLiteStore implements UnifiedStore {
     return row ? JSON.parse(row.payload_json) : null;
   }
 
-  loadGenesisPolicy(): PolicyConfig | null {
-    const row = this.db.prepare("SELECT value FROM meta WHERE key = 'genesis_policy_json'").get() as
-      | { value: string }
-      | undefined;
-    return row ? (JSON.parse(row.value) as PolicyConfig) : null;
-  }
-
-  saveGenesisPolicy(policy: PolicyConfig): void {
-    const res = this.db
-      .prepare("INSERT OR IGNORE INTO meta (key, value) VALUES ('genesis_policy_json', ?)")
-      .run(jcs(policy));
-    if (Number(res.changes) !== 1) throw new Error('GENESIS_POLICY_ALREADY_SET');
-  }
-
   replay(
-    policyOverrides?: Partial<PolicyConfig>,
     hooks?: DeterministicHooks,
   ): {
     readonly state: KernelState;
@@ -1020,7 +988,7 @@ export class SQLiteStore implements UnifiedStore {
     readonly lastEntryHash: string;
     readonly replayedEntries: number;
   } {
-    return replayFromStore(this, policyOverrides, hooks);
+    return replayFromStore(this, hooks);
   }
 
   close(): void {
@@ -1029,7 +997,7 @@ export class SQLiteStore implements UnifiedStore {
       try {
         this.db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
       } catch {
-        // Ignoruj przy zamykaniu
+        // Best effort while closing
       }
       this.db.close();
     }
@@ -1037,31 +1005,11 @@ export class SQLiteStore implements UnifiedStore {
 }
 
 /**
- * Resolves the genesis policy of the log. The first start writes it to the store.
- * Later starts read it from the store, so a replay does not need the overrides again.
- * Overrides that differ from the stored policy stop the start with GENESIS_POLICY_MISMATCH.
+ * Rebuilds the kernel state from the store alone. The log starts from the default policy, and any
+ * other starting policy is the first log entry (see CertalRuntime), so a replay needs no configuration.
  */
-function resolveGenesisPolicy(store: EventStore, policyOverrides?: Partial<PolicyConfig>): PolicyConfig {
-  const stored = store.loadGenesisPolicy();
-  if (stored === null) {
-    const policy = createInitialState(policyOverrides).policy;
-    store.saveGenesisPolicy(policy);
-    return policy;
-  }
-  if (policyOverrides !== undefined) {
-    const requested = createInitialState(policyOverrides).policy;
-    if (computePolicyHash(requested) !== computePolicyHash(stored)) {
-      throw new Error(
-        `GENESIS_POLICY_MISMATCH: store has genesis policy ${computePolicyHash(stored)}, got ${computePolicyHash(requested)}`,
-      );
-    }
-  }
-  return stored;
-}
-
 export function replayFromStore(
   store: EventStore,
-  policyOverrides?: Partial<PolicyConfig>,
   hooks?: DeterministicHooks,
 ): {
   readonly state: KernelState;
@@ -1069,9 +1017,8 @@ export function replayFromStore(
   readonly lastEntryHash: string;
   readonly replayedEntries: number;
 } {
-  const genesisPolicy = resolveGenesisPolicy(store, policyOverrides);
   const checkpoint = store.loadLatestCheckpoint();
-  let state = checkpoint ? checkpoint.state : createInitialState(genesisPolicy);
+  let state = checkpoint ? checkpoint.state : createInitialState();
 
   const seenOps = new Map<string, OpIndexRecord>();
   const spentSet = new Set<string>();

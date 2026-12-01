@@ -3,7 +3,7 @@
 // Steps:
 //   1. scan formal/**/*.lean for forbidden tokens (comments and string literals removed first),
 //   2. clean, timed build (`lake clean && lake build`),
-//   3. axiom audit (`PrintAxioms.lean`) of T01–T24, R01 and V01–V04,
+//   3. axiom audit (`PrintAxioms.lean`) of T01–T24, R01, I01–I05 and V01–V04,
 //   4. differential conformance: export vectors from TypeScript, run `certal_conformance` (failed == 0),
 //   5. negative control: a corrupted vector must be detected,
 //   6. three model mutations in .tmp-formal/mut1, mut2 and mut3: the proof build must fail.
@@ -23,11 +23,12 @@ const IMAGE = process.env.CERTAL_LEAN_IMAGE ?? 'certal-lean:4.34.0';
 const EXPECTED_THEOREMS = [
   ...Array.from({ length: 24 }, (_, i) => `CertalKernel.T${String(i + 1).padStart(2, '0')}`),
   'CertalKernel.R01',
+  ...Array.from({ length: 5 }, (_, i) => `CertalKernel.I${String(i + 1).padStart(2, '0')}`),
   ...Array.from({ length: 4 }, (_, i) => `CertalKernel.V${String(i + 1).padStart(2, '0')}`),
 ];
 const ALLOWED_AXIOMS = new Set(['propext', 'Classical.choice', 'Quot.sound']);
 const FORBIDDEN_TOKENS = ['sorry', 'admit', 'sorryAx', 'native_decide', 'axiom', 'unsafe', 'partial', 'implemented_by', 'extern', 'opaque'];
-const MIN_VECTORS = 550;
+const MIN_VECTORS = 5000;
 
 class GateError extends Error {}
 

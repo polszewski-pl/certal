@@ -161,7 +161,7 @@ export function markClusterViolation(
 
 /**
  * Computes the autonomy tier of a tool: Shadow -> n=59 Approval -> n=299 Auto
- * z natychmiastowym auto-downgrade do SHADOW przy wykrytym naruszeniu.
+ * with an immediate downgrade to SHADOW when a violation is found.
  */
 export function computeToolAutonomy(state: KernelState, toolId: string): ToolAutonomyStatus {
   const stats = state.toolClusterStats[toolId];

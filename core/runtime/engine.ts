@@ -2,6 +2,7 @@ import {
   HASH_ALG,
   computeStateHash,
   createInitialState,
+  hashCanonical,
   slotKey,
   step,
 } from '../kernel/index.ts';
@@ -32,6 +33,9 @@ export interface CertalRuntimeOptions {
  * Runtime port restricted to selected origin kinds.
  * A component that holds an `Agent` port cannot send a human or system event through it.
  */
+/** opId of the log entry that records the starting policy. */
+export const GENESIS_POLICY_OP_ID = 'genesis:policy';
+
 export interface RuntimePort {
   readonly allowedOrigins: readonly Origin['kind'][];
   submit(opId: string, auth: EventEnvelope['auth'], event: KernelEvent): Promise<StepResult>;
@@ -97,12 +101,50 @@ export class CertalRuntime {
     this.fieldOffloadThresholdBytes = options.fieldOffloadThresholdBytes ?? 4_096;
     this.haltRejectionAggThreshold = options.haltRejectionAggThreshold ?? 10;
 
-    const replayed = this.store.replay(options.policyOverrides, options.hooks);
+    const replayed = this.store.replay(options.hooks);
     this.state = replayed.state;
     this.lastPersistedNowMs = Math.max(
       this.store.getLastPersistedNowMs(),
       this.state.lastNowMs,
     );
+    this.applyGenesisPolicy(options.policyOverrides);
+  }
+
+  /**
+   * Makes the log self-contained. On an empty store, policy overrides become the first log entry:
+   * a PolicyUpdated event from the system. On a store that already has a log, the overrides must
+   * match that first entry, otherwise the start fails with GENESIS_POLICY_MISMATCH.
+   */
+  private applyGenesisPolicy(overrides: Partial<PolicyConfig> | undefined): void {
+    if (overrides === undefined || Object.keys(overrides).length === 0) return;
+    const policy: Partial<PolicyConfig> = {
+      ...overrides,
+      ...(overrides.resourcePoolCapacity !== undefined
+        ? { resourcePoolCapacity: { ...this.state.policy.resourcePoolCapacity, ...overrides.resourcePoolCapacity } }
+        : {}),
+    };
+    const event: KernelEvent = { kind: 'PolicyUpdated', policy };
+    const payloadHash = hashCanonical('event_payload', 1, event);
+    if (this.store.getLastServerSeq() > 0) {
+      const genesis = this.store.lookupOpId(GENESIS_POLICY_OP_ID);
+      if (!genesis || genesis.payloadHash !== payloadHash) {
+        throw new Error('GENESIS_POLICY_MISMATCH: the policy overrides differ from the policy this log started with');
+      }
+      return;
+    }
+    const nowMs = this.getNowMs();
+    const envelope: EventEnvelope = {
+      opId: GENESIS_POLICY_OP_ID,
+      nowMs,
+      auth: { origin: { kind: 'System', actorId: 'certal-runtime' }, roles: ['system'], authMethod: 'internal' },
+      event,
+    };
+    const result = step(this.state, envelope, this.hooks);
+    if (result.logEntry === null || !result.logEntry.applied) {
+      throw new Error(`GENESIS_POLICY_REJECTED: ${result.decision.reason}`);
+    }
+    this.store.commitStep(result.logEntry, envelope, result.intents, nowMs);
+    this.state = result.state;
   }
 
   getState(): KernelState {

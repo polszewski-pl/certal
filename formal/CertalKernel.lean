@@ -9,3 +9,4 @@ import CertalKernel.Undo
 import CertalKernel.Step
 import CertalKernel.Challenge
 import CertalKernel.Proofs
+import CertalKernel.Inductive

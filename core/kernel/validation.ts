@@ -18,6 +18,32 @@ function isOptionalNonNegSafeInt(v: unknown): boolean {
   return v === undefined || isNonNegSafeInt(v);
 }
 
+function isOptionalNonEmptyString(v: unknown): boolean {
+  return v === undefined || isNonEmptyString(v);
+}
+
+/** Shape of one operation in a batch. A malformed operation must not reach the log. */
+function isValidStateOp(op: unknown): boolean {
+  if (op === null || typeof op !== 'object') return false;
+  const o = op as Record<string, unknown>;
+  if (
+    !isNonNegSafeInt(o['opIndex']) ||
+    !isNonEmptyString(o['objectId']) ||
+    !isNonEmptyString(o['classId']) ||
+    !isNonEmptyString(o['field']) ||
+    !isNonNegSafeInt(o['expectedBeforeRev']) ||
+    !(o['reversibility'] === 'REVERSIBLE' || o['reversibility'] === 'COMPENSABLE' || o['reversibility'] === 'IRREVERSIBLE') ||
+    !isOptionalNonEmptyString(o['parentObjectId'])
+  ) {
+    return false;
+  }
+  const effect = o['externalEffect'];
+  if (effect === undefined) return true;
+  if (effect === null || typeof effect !== 'object') return false;
+  const e = effect as Record<string, unknown>;
+  return isNonEmptyString(e['effectKey']) && isNonEmptyString(e['recipientId']) && typeof e['supportsCas'] === 'boolean';
+}
+
 const VALID_STAGES: ReadonlySet<WitnessStage> = new Set(['L0', 'L1', 'L2', 'L3']);
 
 /**
@@ -66,7 +92,9 @@ export function validateEnvelopeShape(envelope: EventEnvelope): string | null {
       return isNonEmptyString(ev.scopeId) &&
         isNonEmptyString(ev.classId) &&
         isNonEmptyString(ev.objectId) &&
-        isNonEmptyString(ev.field)
+        isNonEmptyString(ev.field) &&
+        isOptionalNonEmptyString(ev.parentObjectId) &&
+        isOptionalNonNegSafeInt(ev.autoPinTtlMs)
         ? null
         : 'SCHEMA_INVALID';
     case 'SetPin':
@@ -76,7 +104,10 @@ export function validateEnvelopeShape(envelope: EventEnvelope): string | null {
         isNonEmptyString(ev.pin.scopeId) &&
         isNonEmptyString(ev.pin.classId) &&
         isNonEmptyString(ev.pin.ruleId) &&
-        isNonEmptyString(ev.pin.ownerId)
+        isNonEmptyString(ev.pin.ownerId) &&
+        isOptionalNonNegSafeInt(ev.pin.expiresAtMs) &&
+        isOptionalNonNegSafeInt(ev.pin.contractVersion) &&
+        isOptionalNonNegSafeInt(ev.pin.costPenaltyMicroUnits)
         ? null
         : 'SCHEMA_INVALID';
     case 'RemovePin':
@@ -100,6 +131,7 @@ export function validateEnvelopeShape(envelope: EventEnvelope): string | null {
         isNonEmptyString(ev.scopeId) &&
         isNonEmptyString(ev.classId) &&
         isNonEmptyString(ev.attemptId) &&
+        isOptionalNonNegSafeInt(ev.ttlMs) &&
         ev.units &&
         isNonNegSafeInt(ev.units.inferenceSlots) &&
         isNonNegSafeInt(ev.units.witnessSlots) &&
@@ -107,6 +139,9 @@ export function validateEnvelopeShape(envelope: EventEnvelope): string | null {
         ? null
         : 'SCHEMA_INVALID';
     case 'RenewLease':
+      return isNonEmptyString(ev.leaseId) && isNonNegSafeInt(ev.leaseEpoch) && isOptionalNonNegSafeInt(ev.ttlMs)
+        ? null
+        : 'SCHEMA_INVALID';
     case 'ReleaseLease':
       return isNonEmptyString(ev.leaseId) && isNonNegSafeInt(ev.leaseEpoch) ? null : 'SCHEMA_INVALID';
     case 'OpenAttempt':
@@ -128,6 +163,7 @@ export function validateEnvelopeShape(envelope: EventEnvelope): string | null {
         isNonEmptyString(ev.expectedScopeHash) &&
         Array.isArray(ev.ops) &&
         ev.ops.length > 0 &&
+        ev.ops.every(isValidStateOp) &&
         ev.snapshot &&
         isNonEmptyString(ev.snapshot.hash) &&
         isOptionalNonNegSafeInt(ev.budgetCpuMs) &&
@@ -168,7 +204,13 @@ export function validateEnvelopeShape(envelope: EventEnvelope): string | null {
     case 'EffectTransition':
       return isNonEmptyString(ev.effectId) && isNonEmptyString(ev.outcome) ? null : 'SCHEMA_INVALID';
     case 'OriginUndo':
-      return isNonEmptyString(ev.batchId) && isNonEmptyString(ev.scopeId) && isNonEmptyString(ev.reason)
+      return isNonEmptyString(ev.batchId) &&
+        isNonEmptyString(ev.scopeId) &&
+        isNonEmptyString(ev.reason) &&
+        (ev.compensationPolicy === undefined ||
+          ev.compensationPolicy === 'ABORT_ON_CONFLICT' ||
+          ev.compensationPolicy === 'COMPENSATE_ONLY_IF_ALL_REVERTED' ||
+          ev.compensationPolicy === 'FORCE_COMPENSATE')
         ? null
         : 'SCHEMA_INVALID';
     case 'RuntimeBudgetReported':

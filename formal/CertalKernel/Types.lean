@@ -100,6 +100,12 @@ inductive CompensationMode where
   | MANUAL_REQUIRED
   deriving Repr, BEq, DecidableEq
 
+inductive CompensationPolicy where
+  | ABORT_ON_CONFLICT
+  | COMPENSATE_ONLY_IF_ALL_REVERTED
+  | FORCE_COMPENSATE
+  deriving Repr, BEq, DecidableEq
+
 inductive Origin where
   | Human (actorId : String)
   | Agent (actorId : String) (taskId : String) (attemptId : String)
@@ -539,7 +545,7 @@ inductive KernelEvent where
       (outcome : EffectOutcome)
       (recoveredFromCrash : Bool := false)
       (reason : Option String := none)
-  | OriginUndo (batchId : String) (scopeId : String) (reason : String)
+  | OriginUndo (batchId : String) (scopeId : String) (reason : String) (policy : CompensationPolicy)
   | ExpireUndoWindow (scopeId : String)
   | RuntimeBudgetReported (scopeId : String) (cpuMs : Nat) (costMicroUnits : Nat)
   deriving Repr, BEq, DecidableEq
@@ -566,7 +572,7 @@ def KernelEvent.kindName : KernelEvent → String
   | .FinalizeBatch _ _ => "FinalizeBatch"
   | .CancelAttempt _ _ => "CancelAttempt"
   | .EffectTransition _ _ _ _ => "EffectTransition"
-  | .OriginUndo _ _ _ => "OriginUndo"
+  | .OriginUndo _ _ _ _ => "OriginUndo"
   | .ExpireUndoWindow _ => "ExpireUndoWindow"
   | .RuntimeBudgetReported _ _ _ => "RuntimeBudgetReported"
 

@@ -23,7 +23,8 @@ import { SQLiteStore, CertalRuntime } from '../runtime/index.ts';
 const HUMAN_OPS = Number(process.env['CERTAL_BENCH_HUMAN_OPS'] ?? 500);
 const AGENT_COUNT = 4;
 const WORKER_COUNT = 4;
-const THRESHOLD_MS = 50;
+const THRESHOLD_P95_MS = 15;
+const THRESHOLD_P99_MS = 50;
 
 function percentile(sorted: readonly number[], p: number): number {
   if (sorted.length === 0) return 0;
@@ -282,14 +283,14 @@ async function runBenchmark(): Promise<void> {
       p95Ms: Number(p95.toFixed(2)),
       p99Ms: Number(p99.toFixed(2)),
       maxMs: Number(maxMs.toFixed(2)),
-      thresholdP95Ms: THRESHOLD_MS,
-      thresholdP99Ms: THRESHOLD_MS,
+      thresholdP95Ms: THRESHOLD_P95_MS,
+      thresholdP99Ms: THRESHOLD_P99_MS,
     };
 
     console.log(JSON.stringify(report, null, 2));
     assert.ok(agentEvents > HUMAN_OPS, 'agent background load is too weak for a meaningful measurement');
-    assert.ok(p95 <= THRESHOLD_MS, `p95 above the ${THRESHOLD_MS} ms threshold: measured ${p95.toFixed(2)} ms`);
-    assert.ok(p99 <= THRESHOLD_MS, `p99 above the ${THRESHOLD_MS} ms threshold: measured ${p99.toFixed(2)} ms`);
+    assert.ok(p95 <= THRESHOLD_P95_MS, `p95 above the ${THRESHOLD_P95_MS} ms threshold: measured ${p95.toFixed(2)} ms`);
+    assert.ok(p99 <= THRESHOLD_P99_MS, `p99 above the ${THRESHOLD_P99_MS} ms threshold: measured ${p99.toFixed(2)} ms`);
   } finally {
     Atomics.store(stopView, 0, 1);
     runtime.close();

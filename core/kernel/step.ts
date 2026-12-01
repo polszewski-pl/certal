@@ -416,8 +416,7 @@ export function step(
       ev.kind === 'HumanHalt' ||
       ev.kind === 'HumanReset' ||
       ev.kind === 'HumanEdit' ||
-      ev.kind === 'SetPin' ||
-      ev.kind === 'RemovePin' ||
+      ((ev.kind === 'SetPin' || ev.kind === 'RemovePin') && isHuman) ||
       ev.kind === 'GrantApproval' ||
       ev.kind === 'CancelAttempt' ||
       ev.kind === 'OriginUndo' ||
@@ -520,7 +519,12 @@ export function step(
     }
 
     case 'SetPin': {
-      if (!isHuman && ev.pin.kind !== 'N') {
+      // A non-human origin may set only a soft pin that it owns, and may not replace a pin
+      // that is hard, timed or owned by someone else.
+      const replacesForeignPin = state.pins.some(
+        (p) => p.pinId === ev.pin.pinId && (p.kind !== 'N' || p.ownerId !== origin.actorId),
+      );
+      if (!isHuman && (ev.pin.kind !== 'N' || ev.pin.ownerId !== origin.actorId || replacesForeignPin)) {
         const { nextState, decision } = recordFailStreak(stateAfterRedact, 'FORBIDDEN_PIN_OP');
         return commitEntry(state, nextState, envelope, payloadHash, false, decision, [], scopeId, classId, null, EMPTY_SNAPSHOT_HASH);
       }
@@ -545,7 +549,10 @@ export function step(
       if (!target) {
         return commitEntry(state, stateAfterRedact, envelope, payloadHash, false, { code: 'REJECT', reason: 'PIN_NOT_FOUND' }, [], ev.scopeId, '*', null, EMPTY_SNAPSHOT_HASH);
       }
-      if (!isHuman && (target.kind === 'H' || target.kind === 'T')) {
+      const removesForeignPin = state.pins.some(
+        (p) => p.pinId === ev.pinId && (p.kind !== 'N' || p.ownerId !== origin.actorId),
+      );
+      if (!isHuman && removesForeignPin) {
         const { nextState, decision } = recordFailStreak(stateAfterRedact, 'FORBIDDEN_PIN_OP');
         return commitEntry(state, nextState, envelope, payloadHash, false, decision, [], ev.scopeId, target.classId, null, EMPTY_SNAPSHOT_HASH);
       }

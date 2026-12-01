@@ -25,6 +25,7 @@ import type {
   EventEnvelope,
   InputSnapshot,
   KernelState,
+  PinPolicy,
   StateOp,
   StepResult,
 } from '../kernel/index.ts';
@@ -1092,7 +1093,7 @@ test('PolicyUpdated is logged; OriginUndo skips a field with a human dependency 
     checkUndoDependencies: (st, patch) => {
       for (const sl of Object.values(st.slots)) {
         if (sl.parentObjectId === patch.objectId && sl.owner.kind === 'Human') {
-          return { blocked: true, reason: `Dziecko ${sl.objectId}` };
+          return { blocked: true, reason: `child ${sl.objectId}` };
         }
       }
       return { blocked: false };
@@ -1131,7 +1132,7 @@ test('HALTED never degrades to PAUSED; only the owner may act on a lease, an att
   });
   assert.equal(hijackRelease.decision.reason, 'FORBIDDEN_LEASE_OWNER');
 
-  // 2. Autoryzacja origin w OpenAttempt, FinalizeBatch, CancelAttempt i GrantApproval
+  // 2. Origin authorization in OpenAttempt, FinalizeBatch, CancelAttempt and GrantApproval
   const sh = computeScopeHash(s0, 's1', 'style', 130);
   const badOpen = frozenStep(s0, {
     opId: 'bad-open', nowMs: 130, auth: agentAuth('impostor', 'a1'),
@@ -1157,7 +1158,7 @@ test('HALTED never degrades to PAUSED; only the owner may act on a lease, an att
     nowStart: 200,
   });
 
-  // GrantApproval z cudzym humanId -> FORBIDDEN_ORIGIN
+  // GrantApproval with another person's humanId -> FORBIDDEN_ORIGIN
   const attemptHalt = verified.activeAttempts[0]!;
   const badHumanGrant = frozenStep(verified, {
     opId: 'bad-grant-human', nowMs: nowMs + 5, auth: HUMAN_AUTH,
@@ -1569,7 +1570,7 @@ test('per-scope epoch: a human edit in another scope does not invalidate an agen
   }
 });
 
-test('OriginUndo with a field conflict does not queue compensation automatically', () => {
+test('OriginUndo with a field conflict follows the compensation policy: pause by default, abort, or force', () => {
   const effect = (key: string) => ({
     effectKey: key,
     recipientId: 'erp',
@@ -1599,8 +1600,17 @@ test('OriginUndo with a field conflict does not queue compensation automatically
     assert.equal(state.effects[0]!.status, 'APPLIED');
     return { state, nowMs: nowMs + 10 };
   };
-  const undo = (state: KernelState, nowMs: number): StepResult =>
-    frozenStep(state, { opId: 'rz15:undo', nowMs, auth: HUMAN_AUTH, event: { kind: 'OriginUndo', batchId: 'rz15', scopeId: 's1', reason: 'x' } });
+  const undo = (
+    state: KernelState,
+    nowMs: number,
+    compensationPolicy?: 'ABORT_ON_CONFLICT' | 'COMPENSATE_ONLY_IF_ALL_REVERTED' | 'FORCE_COMPENSATE',
+  ): StepResult =>
+    frozenStep(state, {
+      opId: `rz15:undo:${compensationPolicy ?? 'default'}`,
+      nowMs,
+      auth: HUMAN_AUTH,
+      event: { kind: 'OriginUndo', batchId: 'rz15', scopeId: 's1', reason: 'x', ...(compensationPolicy ? { compensationPolicy } : {}) },
+    });
   const overwrite = (state: KernelState, nowMs: number, field: string): KernelState =>
     frozenStep(state, {
       opId: `rz15:h:${field}`, nowMs, auth: HUMAN_AUTH,
@@ -1617,23 +1627,156 @@ test('OriginUndo with a field conflict does not queue compensation automatically
   // Partial conflict: the human overwrote one of the two fields.
   {
     const { state, nowMs } = build();
-    const res = undo(overwrite(state, nowMs, 'note'), nowMs + 1);
-    assert.equal(res.undoReport?.appliedFields.length, 1);
-    assert.equal(res.undoReport?.skippedConflicts.length, 1);
-    assert.equal(res.undoReport?.compensationMode, 'MANUAL_REQUIRED');
+    const edited = overwrite(state, nowMs, 'note');
+
+    // Default policy: nothing changes, the task pauses and the operator decides.
+    const res = undo(edited, nowMs + 1);
+    assert.deepEqual(res.decision, { code: 'PAUSE', reason: 'UNDO_PARTIAL_CONFLICT_APPROVAL' });
+    assert.equal(res.logEntry?.applied, false);
     assert.deepEqual(res.intents, []);
-    assert.deepEqual(res.decision, { code: 'PAUSE', reason: 'MANUAL_COMPENSATION_REQUIRED' });
-    assert.equal(res.state.effects.length, 1);
-    assert.equal(res.state.effects[0]!.status, 'MANUAL_COMPENSATION_REQUIRED');
-    assert.equal(res.state.slots['s1\0style\0order\0note']?.value, 'human');
+    assert.equal(res.undoReport?.appliedFields.length, 0);
+    assert.equal(res.undoReport?.skippedConflicts.length, 1);
+    assert.equal(res.state.taskStatus, 'PAUSED');
+    assert.equal(res.state.pauseReason, 'UNDO_PARTIAL_CONFLICT_APPROVAL');
+    assert.equal(res.state.batches[0]!.undone, false);
+    assert.deepEqual(res.state.slots, edited.slots);
+    assert.equal(res.state.effects[0]!.status, 'APPLIED');
+    assert.deepEqual(undo(edited, nowMs + 1, 'COMPENSATE_ONLY_IF_ALL_REVERTED').decision, res.decision);
+
+    // ABORT_ON_CONFLICT: rejected, nothing changes, the task keeps running.
+    const aborted = undo(edited, nowMs + 1, 'ABORT_ON_CONFLICT');
+    assert.deepEqual(aborted.decision, { code: 'REJECT', reason: 'UNDO_ABORTED_ON_CONFLICT' });
+    assert.equal(aborted.state.taskStatus, 'ACTIVE');
+    assert.deepEqual(aborted.state.slots, edited.slots);
+    assert.equal(aborted.state.batches[0]!.undone, false);
+
+    // FORCE_COMPENSATE, also after the pause: restore what is still the agent's and compensate.
+    const forced = undo(res.state, nowMs + 2, 'FORCE_COMPENSATE');
+    assert.equal(forced.decision.reason, 'ORIGIN_UNDO_APPLIED');
+    assert.equal(forced.undoReport?.appliedFields.length, 1);
+    assert.equal(forced.undoReport?.skippedConflicts.length, 1);
+    assert.equal(forced.undoReport?.compensationMode, 'QUEUED');
+    assert.equal(forced.intents.filter((i) => i.kind === 'Compensate').length, 1);
+    assert.equal(forced.state.slots['s1\0style\0order\0note']?.value, 'human');
+    assert.equal(forced.state.batches[0]!.undone, true);
   }
   // Full conflict: no local field was restored.
   {
     const { state, nowMs } = build();
     const res = undo(overwrite(overwrite(state, nowMs, 'note'), nowMs + 1, 'status'), nowMs + 2);
-    assert.equal(res.undoReport?.appliedFields.length, 0);
-    assert.equal(res.undoReport?.compensationMode, 'MANUAL_REQUIRED');
+    assert.deepEqual(res.decision, { code: 'PAUSE', reason: 'UNDO_PARTIAL_CONFLICT_APPROVAL' });
+    assert.equal(res.undoReport?.skippedConflicts.length, 2);
     assert.deepEqual(res.intents, []);
-    assert.equal(res.state.effects[0]!.status, 'MANUAL_COMPENSATION_REQUIRED');
+    assert.equal(res.state.effects[0]!.status, 'APPLIED');
   }
+  // A conflict in a batch without external effects does not need the operator: the rest is restored.
+  {
+    const s0 = createAutonomyBypassState({ requiredWitnessStages: ['L0'] });
+    const { state: verified, nowMs } = runAttemptThroughWitness(s0, {
+      attemptId: 'plain',
+      ops: [makeOp('doc', 'a', 1), makeOp('doc', 'b', 2, { opIndex: 1 })],
+      snapshot: makeSnapshot('plain'),
+    });
+    const fin = frozenStep(verified, { opId: 'plain:fin', nowMs: nowMs + 1, auth: agentAuth('exec-1', 'plain'), event: { kind: 'FinalizeBatch', attemptId: 'plain' } }).state;
+    const edited = frozenStep(fin, { opId: 'plain:h', nowMs: nowMs + 2, auth: HUMAN_AUTH, event: { kind: 'HumanEdit', scopeId: 's1', classId: 'style', objectId: 'doc', field: 'b', value: 'human', autoPinTtlMs: 1 } }).state;
+    const res = frozenStep(edited, { opId: 'plain:undo', nowMs: nowMs + 3, auth: HUMAN_AUTH, event: { kind: 'OriginUndo', batchId: 'plain', scopeId: 's1', reason: 'x' } });
+    assert.equal(res.decision.reason, 'ORIGIN_UNDO_APPLIED');
+    assert.equal(res.undoReport?.appliedFields.length, 1);
+    assert.equal(res.undoReport?.skippedConflicts.length, 1);
+  }
+});
+
+test('C3: an agent cannot replace or remove a hard or timed pin, and manages only its own soft pins', () => {
+  const s0 = createInitialState();
+  const agent = agentAuth('exec-1', 'att-pin');
+  const softPin = (pinId: string, ownerId: string) => ({ pinId, kind: 'N' as const, scopeId: 's1', classId: 'style', ruleId: 'r', ownerId });
+  const setPin = (state: KernelState, auth: AuthContext, pin: PinPolicy, nowMs: number): StepResult =>
+    frozenStep(state, { opId: `pin-${nowMs}`, nowMs, auth, event: { kind: 'SetPin', pin } });
+
+  const hard = setPin(s0, HUMAN_AUTH, { pinId: 'guard', kind: 'H', scopeId: 's1', classId: 'style', ruleId: 'r', ownerId: 'pawel' }, 10).state;
+  const edited = frozenStep(hard, { opId: 'edit', nowMs: 20, auth: HUMAN_AUTH, event: { kind: 'HumanEdit', scopeId: 's1', classId: 'layout', objectId: 'o', field: 'f', value: 1 } }).state;
+  const autoPinId = edited.pins.find((p) => p.kind === 'T')!.pinId;
+
+  // Same pinId, soft kind: the hard pin and the timed pin must survive.
+  for (const pinId of ['guard', autoPinId]) {
+    const res = setPin(edited, agent, softPin(pinId, 'exec-1'), 30);
+    assert.equal(res.decision.reason, 'FORBIDDEN_PIN_OP', pinId);
+    assert.equal(res.logEntry?.applied, false);
+    assert.deepEqual(res.state.pins, edited.pins);
+  }
+  // An agent's soft pin must name the agent as its owner.
+  assert.equal(setPin(edited, agent, softPin('mine', 'pawel'), 31).decision.reason, 'FORBIDDEN_PIN_OP');
+  const own = setPin(edited, agent, softPin('mine', 'exec-1'), 32);
+  assert.equal(own.decision.reason, 'PIN_SET');
+  // Another agent can neither replace nor remove it.
+  const other = agentAuth('exec-2', 'att-other');
+  assert.equal(setPin(own.state, other, softPin('mine', 'exec-2'), 33).decision.reason, 'FORBIDDEN_PIN_OP');
+  const removeByOther = frozenStep(own.state, { opId: 'rm-other', nowMs: 34, auth: other, event: { kind: 'RemovePin', pinId: 'mine', scopeId: 's1', reason: 'x' } });
+  assert.equal(removeByOther.decision.reason, 'FORBIDDEN_PIN_OP');
+  const removeByOwner = frozenStep(own.state, { opId: 'rm-own', nowMs: 35, auth: agent, event: { kind: 'RemovePin', pinId: 'mine', scopeId: 's1', reason: 'x' } });
+  assert.equal(removeByOwner.decision.reason, 'PIN_REMOVED');
+
+  // While the task is paused, only a human may touch pins.
+  const paused: KernelState = { ...own.state, taskStatus: 'PAUSED', pauseReason: 'BUDGET_EXHAUSTED' };
+  assert.equal(setPin(paused, agent, softPin('later', 'exec-1'), 40).decision.code, 'PAUSE');
+  const rmPaused = frozenStep(paused, { opId: 'rm-paused', nowMs: 41, auth: agent, event: { kind: 'RemovePin', pinId: 'mine', scopeId: 's1', reason: 'x' } });
+  assert.equal(rmPaused.decision.code, 'PAUSE');
+  assert.equal(setPin(paused, HUMAN_AUTH, { pinId: 'h2', kind: 'H', scopeId: 's1', classId: 'style', ruleId: 'r', ownerId: 'pawel' }, 42).decision.reason, 'PIN_SET');
+});
+
+test('C4: negative pin penalty, expiry and TTL fields are rejected before serverSeq', () => {
+  const s0 = createInitialState();
+  const agent = agentAuth('exec-1', 'att-neg');
+  const basePin = { pinId: 'p', kind: 'N' as const, scopeId: 's1', classId: 'style', ruleId: 'r', ownerId: 'exec-1' };
+  const cases: EventEnvelope['event'][] = [
+    { kind: 'SetPin', pin: { ...basePin, costPenaltyMicroUnits: -10_000_000 } },
+    { kind: 'SetPin', pin: { ...basePin, expiresAtMs: -1 } },
+    { kind: 'SetPin', pin: { ...basePin, contractVersion: -1 } },
+    { kind: 'AcquireLease', leaseId: 'l', scopeId: 's1', classId: 'style', attemptId: 'att-neg', ttlMs: -5, units: { inferenceSlots: 1, witnessSlots: 1, mutationSlots: 1 } },
+    { kind: 'RenewLease', leaseId: 'l', leaseEpoch: 1, ttlMs: -5 },
+    { kind: 'HumanEdit', scopeId: 's1', classId: 'style', objectId: 'o', field: 'f', value: 1, autoPinTtlMs: -1 },
+  ];
+  cases.forEach((event, i) => {
+    const res = frozenStep(s0, { opId: `neg-${i}`, nowMs: 10, auth: event.kind === 'HumanEdit' ? HUMAN_AUTH : agent, event });
+    assert.equal(res.schemaRejected, true, JSON.stringify(event));
+    assert.equal(res.decision.reason, 'SCHEMA_INVALID');
+    assert.equal(res.state.serverSeq, 0);
+  });
+  const ok = frozenStep(s0, { opId: 'pin-ok', nowMs: 10, auth: agent, event: { kind: 'SetPin', pin: { ...basePin, costPenaltyMicroUnits: 0, expiresAtMs: 0 } } });
+  assert.equal(ok.schemaRejected, false);
+});
+
+test('SubmitBatch rejects a malformed operation before serverSeq', () => {
+  const s0 = createInitialState();
+  const good = makeOp('btn', 'color', 'red');
+  const submit = (ops: unknown[]): StepResult =>
+    frozenStep(s0, {
+      opId: `ops-${JSON.stringify(ops).length}-${Math.abs(JSON.stringify(ops).split('').reduce((a, c) => (a * 31 + c.charCodeAt(0)) | 0, 7))}`,
+      nowMs: 10,
+      auth: agentAuth('exec-1', 'att-ops'),
+      event: { kind: 'SubmitBatch', attemptId: 'att-ops', executorId: 'exec-1', leaseId: 'l', leaseEpoch: 1, expectedScopeHash: 'h', ops: ops as StateOp[], snapshot: makeSnapshot('ops') },
+    });
+  const effect = { effectKey: 'k', recipientId: 'erp', supportsCas: true, actionPayload: {} };
+  const bad: unknown[] = [
+    { ...good, reversibility: 'WEIRD' },
+    { ...good, reversibility: undefined },
+    { ...good, objectId: '' },
+    { ...good, classId: 7 },
+    { ...good, field: '' },
+    { ...good, opIndex: -1 },
+    { ...good, expectedBeforeRev: -1 },
+    { ...good, parentObjectId: 5 },
+    { ...good, externalEffect: { ...effect, effectKey: '' } },
+    { ...good, externalEffect: { ...effect, recipientId: 9 } },
+    { ...good, externalEffect: { ...effect, supportsCas: 'yes' } },
+    { ...good, externalEffect: 'nope' },
+    null,
+    'op',
+  ];
+  for (const op of bad) {
+    const res = submit([good, op]);
+    assert.equal(res.schemaRejected, true, JSON.stringify(op));
+    assert.equal(res.decision.reason, 'SCHEMA_INVALID');
+  }
+  assert.equal(submit([good, { ...good, opIndex: 1, field: 'gap', externalEffect: effect }]).schemaRejected, false);
 });

@@ -97,6 +97,11 @@ def dUndoReason := enumOf "UndoConflictReason"
 def dCompMode := enumOf "CompensationMode"
   [("NONE", CompensationMode.NONE), ("QUEUED", CompensationMode.QUEUED), ("MANUAL_REQUIRED", CompensationMode.MANUAL_REQUIRED)]
 
+def dCompensationPolicy := enumOf "CompensationPolicy"
+  [("ABORT_ON_CONFLICT", CompensationPolicy.ABORT_ON_CONFLICT),
+   ("COMPENSATE_ONLY_IF_ALL_REVERTED", CompensationPolicy.COMPENSATE_ONLY_IF_ALL_REVERTED),
+   ("FORCE_COMPENSATE", CompensationPolicy.FORCE_COMPENSATE)]
+
 def enumFld {α : Type} (j : Json) (k : String) (f : Json → D α) : D α := do ctx k (f (← fld j k))
 
 def dOrigin (j : Json) : D Origin := do
@@ -499,7 +504,9 @@ def dEvent (j : Json) : D KernelEvent := do
       let recovered ← optBool j "recoveredFromCrash"
       pure (.EffectTransition (← str j "effectId") (← enumFld j "outcome" dEffectOutcome)
         (recovered.getD false) (← optStr j "reason"))
-  | "OriginUndo" => pure (.OriginUndo (← str j "batchId") (← str j "scopeId") (← str j "reason"))
+  | "OriginUndo" =>
+      pure (.OriginUndo (← str j "batchId") (← str j "scopeId") (← str j "reason")
+        (← enumFld j "compensationPolicy" dCompensationPolicy))
   | "ExpireUndoWindow" => pure (.ExpireUndoWindow (← str j "scopeId"))
   | "RuntimeBudgetReported" =>
       pure (.RuntimeBudgetReported (← str j "scopeId") (← nat j "cpuMs") (← nat j "costMicroUnits"))

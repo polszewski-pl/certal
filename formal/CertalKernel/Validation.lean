@@ -21,6 +21,21 @@ def approvalValid (a : ApprovalToken) : Bool :=
   nonEmpty a.binding.scopeHash &&
   nonEmpty a.binding.inputSnapshotHash
 
+def optNonNegInt : Option Int → Bool
+  | none => true
+  | some v => v ≥ 0
+
+def optNonEmpty : Option String → Bool
+  | none => true
+  | some v => nonEmpty v
+
+/-- Shape of one operation in a batch. Type errors are covered by `hasValidEnvelopeShape`. -/
+def opValid (op : StateOp) : Bool :=
+  nonEmpty op.objectId && nonEmpty op.classId && nonEmpty op.field && optNonEmpty op.parentObjectId &&
+  (match op.externalEffect with
+    | none => true
+    | some e => nonEmpty e.effectKey && nonEmpty e.recipientId)
+
 def validateEnvelopeShape (env : EventEnvelope) : Option String :=
   if !env.hasValidEnvelopeShape then some "SCHEMA_INVALID"
   else if !nonEmpty env.opId then some "SCHEMA_INVALID"
@@ -32,12 +47,13 @@ def validateEnvelopeShape (env : EventEnvelope) : Option String :=
     match env.event with
     | .PolicyUpdated patch _ =>
         if patch.hasValidShape then none else some "SCHEMA_INVALID"
-    | .HumanEdit scopeId classId objectId field _ _ _ =>
-        if nonEmpty scopeId && nonEmpty classId && nonEmpty objectId && nonEmpty field
+    | .HumanEdit scopeId classId objectId field _ parentOpt ttlOpt =>
+        if nonEmpty scopeId && nonEmpty classId && nonEmpty objectId && nonEmpty field &&
+           optNonEmpty parentOpt && optNonNegInt ttlOpt
         then none else some "SCHEMA_INVALID"
     | .SetPin pin =>
         if nonEmpty pin.pinId && nonEmpty pin.scopeId && nonEmpty pin.classId &&
-           nonEmpty pin.ruleId && nonEmpty pin.ownerId
+           nonEmpty pin.ruleId && nonEmpty pin.ownerId && optNonNegInt pin.expiresAtMs
         then none else some "SCHEMA_INVALID"
     | .RemovePin pinId scopeId reason =>
         if nonEmpty pinId && nonEmpty scopeId && nonEmpty reason then none else some "SCHEMA_INVALID"
@@ -49,11 +65,11 @@ def validateEnvelopeShape (env : EventEnvelope) : Option String :=
         if nonEmpty scopeId then none else some "SCHEMA_INVALID"
     | .ExpireUndoWindow scopeId =>
         if nonEmpty scopeId then none else some "SCHEMA_INVALID"
-    | .AcquireLease leaseId scopeId classId attemptId _ _ =>
-        if nonEmpty leaseId && nonEmpty scopeId && nonEmpty classId && nonEmpty attemptId
+    | .AcquireLease leaseId scopeId classId attemptId ttlOpt _ =>
+        if nonEmpty leaseId && nonEmpty scopeId && nonEmpty classId && nonEmpty attemptId && optNonNegInt ttlOpt
         then none else some "SCHEMA_INVALID"
-    | .RenewLease leaseId _ _ =>
-        if nonEmpty leaseId then none else some "SCHEMA_INVALID"
+    | .RenewLease leaseId _ ttlOpt =>
+        if nonEmpty leaseId && optNonNegInt ttlOpt then none else some "SCHEMA_INVALID"
     | .ReleaseLease leaseId _ =>
         if nonEmpty leaseId then none else some "SCHEMA_INVALID"
     | .OpenAttempt attemptId taskId toolId clusterId executorId scopeId classId expectedScopeHash _ =>
@@ -62,7 +78,7 @@ def validateEnvelopeShape (env : EventEnvelope) : Option String :=
         then none else some "SCHEMA_INVALID"
     | .SubmitBatch attemptId executorId leaseId _ expectedScopeHash ops snap _ _ _ _ _ =>
         if nonEmpty attemptId && nonEmpty executorId && nonEmpty leaseId &&
-           nonEmpty expectedScopeHash && !ops.isEmpty && nonEmpty snap.hash
+           nonEmpty expectedScopeHash && !ops.isEmpty && nonEmpty snap.hash && ops.all opValid
         then none else some "SCHEMA_INVALID"
     | .WitnessVerdict attemptId verifyId _ _ scopeHash inputSnapshotHash _ _ _ _ =>
         if nonEmpty attemptId && nonEmpty verifyId && nonEmpty scopeHash && nonEmpty inputSnapshotHash
@@ -75,7 +91,7 @@ def validateEnvelopeShape (env : EventEnvelope) : Option String :=
         if nonEmpty attemptId && nonEmpty reason then none else some "SCHEMA_INVALID"
     | .EffectTransition effectId _ _ _ =>
         if nonEmpty effectId then none else some "SCHEMA_INVALID"
-    | .OriginUndo batchId scopeId reason =>
+    | .OriginUndo batchId scopeId reason _ =>
         if nonEmpty batchId && nonEmpty scopeId && nonEmpty reason then none else some "SCHEMA_INVALID"
     | .RuntimeBudgetReported scopeId _ _ =>
         if nonEmpty scopeId then none else some "SCHEMA_INVALID"
@@ -127,7 +143,7 @@ def eventScopeAndClass (state : KernelState) : KernelEvent → (String × String
   | .HumanHalt scopeId _ => (scopeId, "*")
   | .HumanResume scopeId _ _ _ => (scopeId, "*")
   | .HumanReset scopeId _ => (scopeId, "*")
-  | .OriginUndo _ scopeId _ => (scopeId, "*")
+  | .OriginUndo _ scopeId _ _ => (scopeId, "*")
   | .ExpireUndoWindow scopeId => (scopeId, "*")
   | .RuntimeBudgetReported scopeId _ _ => (scopeId, "*")
   | .PolicyUpdated _ scopeOpt => (scopeOpt.getD "*", "*")

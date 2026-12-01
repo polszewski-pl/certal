@@ -122,7 +122,7 @@ Where each law is checked:
 
 | | Functional requirement | Design parameter |
 |---|---|---|
-| 1 | Store the log, the indexes, the blobs and the genesis policy | `runtime/store.ts` |
+| 1 | Store the log, the indexes and the blobs, and replay from them alone | `runtime/store.ts` |
 | 2 | Keep secrets and oversized payloads out of the log | `runtime/dp1.ts` |
 | 3 | Deliver each effect once and recover after a crash | `runtime/outbox.ts` |
 | 4 | Serialize writes and serve humans first | `runtime/engine.ts` |

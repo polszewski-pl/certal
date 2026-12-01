@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { AgentToolSdk, EmbeddedToolSdk, InMemoryReferenceAdapter, OperatorConsole } from '../adapters/index.ts';
+import { AgentGateway, EmbeddedToolSdk, InMemoryReferenceAdapter, OperatorConsole } from '../adapters/index.ts';
 import type { ApprovalSigner } from '../adapters/index.ts';
 import { createKeyringSignatureVerifier, signApprovalHmac } from '../kernel/index.ts';
 import { OutboxWorker, InMemoryStore, SQLiteStore, CertalRuntime } from '../runtime/index.ts';
@@ -99,12 +99,17 @@ test('SDK end to end: timeout -> UNKNOWN -> lookup without a second Deliver; Ori
     assert.equal(undoRes.report?.skippedConflicts.length, 2);
     const reasons = undoRes.report?.skippedConflicts.map((c) => c.reason).sort();
     assert.deepEqual(reasons, ['HUMAN_OVERWRITE', 'SKIPPED_DEPENDENT_REF']);
-    // No local field was restored, so compensation does not start automatically.
-    // The effect at the recipient waits for the operator.
-    assert.equal(undoRes.report?.compensationMode, 'MANUAL_REQUIRED');
+    // No local field can be restored, so the default policy changes nothing and pauses for the operator.
+    assert.deepEqual(undoRes.result.decision, { code: 'PAUSE', reason: 'UNDO_PARTIAL_CONFLICT_APPROVAL' });
     assert.equal(runtime.getState().effects.find((e) => e.compensating), undefined);
-    assert.equal(runtime.getState().effects[0]!.status, 'MANUAL_COMPENSATION_REQUIRED');
+    assert.equal(runtime.getState().effects[0]!.status, 'APPLIED');
     assert.equal(adapter.compensateCalls, 0);
+
+    // The operator decides to compensate anyway.
+    const forced = await sdk.originUndo('pawel', 'att-e2e-1', 'orders', 'compensate anyway', 'FORCE_COMPENSATE');
+    assert.equal(forced.report?.compensationMode, 'QUEUED');
+    assert.equal(adapter.compensateCalls, 1);
+    assert.equal(runtime.getState().effects.find((e) => e.compensating)?.status, 'COMPENSATED');
 
     runtime.close();
   } finally {
@@ -121,7 +126,7 @@ test('SDK end to end: timeout -> UNKNOWN -> lookup without a second Deliver; Ori
       try {
         fs.rmdirSync(tmpDir);
       } catch {
-        // Ignoruj
+        // Windows may still hold the file
       }
     }
   }
@@ -716,7 +721,7 @@ test('trust boundary: the agent port rejects human events, and approval needs th
 
   // 2. The agent side has no human methods and no access to the runtime.
   const sdk = new EmbeddedToolSdk(runtime, adapter, { approvalSigner: OPERATOR_SIGNER });
-  const agentApi = Object.getOwnPropertyNames(AgentToolSdk.prototype).filter((n) => n !== 'constructor');
+  const agentApi = Object.getOwnPropertyNames(AgentGateway.prototype).filter((n) => n !== 'constructor');
   assert.deepEqual(agentApi, ['executeToolCall']);
   assert.equal('runtime' in sdk.agent, false);
   assert.ok(sdk.operator instanceof OperatorConsole);

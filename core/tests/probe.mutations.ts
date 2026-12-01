@@ -267,10 +267,10 @@ const MUTATIONS: readonly MutationSpec[] = [
   },
   {
     id: 'M36',
-    file: 'runtime/store.ts',
-    name: 'replay ignores the stored genesis policy and takes constructor overrides',
-    before: '    }\n  }\n  return stored;\n}',
-    after: '    }\n  }\n  return createInitialState(policyOverrides).policy;\n}',
+    file: 'runtime/engine.ts',
+    name: 'starting policy is applied in memory but never written to the log',
+    before: '    this.store.commitStep(result.logEntry, envelope, result.intents, nowMs);\n    this.state = result.state;\n  }',
+    after: '    this.state = result.state;\n  }',
   },
   {
     id: 'M37',
@@ -304,8 +304,8 @@ const MUTATIONS: readonly MutationSpec[] = [
     id: 'M41',
     file: 'kernel/undo.ts',
     name: 'OriginUndo compensates automatically despite a field conflict',
-    before: 'if (!eff.supportsCas || conflictBlocksCompensation) {',
-    after: 'if (!eff.supportsCas) {',
+    before: "if (hasConflict && hasCompensableEffect && policy === 'COMPENSATE_ONLY_IF_ALL_REVERTED') {",
+    after: 'if (false) {',
   },
   {
     id: 'M42',
@@ -320,6 +320,34 @@ const MUTATIONS: readonly MutationSpec[] = [
     name: 'default policy does not require an approval signature',
     before: '  enforceApprovalSignature: true,',
     after: '  enforceApprovalSignature: false,',
+  },
+  {
+    id: 'M44',
+    file: 'kernel/step.ts',
+    name: 'an agent replaces a hard or timed pin with a soft pin of the same id',
+    before: "if (!isHuman && (ev.pin.kind !== 'N' || ev.pin.ownerId !== origin.actorId || replacesForeignPin)) {",
+    after: "if (!isHuman && ev.pin.kind !== 'N') {",
+  },
+  {
+    id: 'M45',
+    file: 'kernel/validation.ts',
+    name: 'negative costPenaltyMicroUnits on a pin lowers the spent budget',
+    before: '        isOptionalNonNegSafeInt(ev.pin.costPenaltyMicroUnits)\n',
+    after: '        true\n',
+  },
+  {
+    id: 'M46',
+    file: 'kernel/validation.ts',
+    name: 'operations in SubmitBatch are not validated',
+    before: '        ev.ops.every(isValidStateOp) &&\n',
+    after: '',
+  },
+  {
+    id: 'M47',
+    file: 'kernel/step.ts',
+    name: 'an agent changes pins while the task is paused',
+    before: "((ev.kind === 'SetPin' || ev.kind === 'RemovePin') && isHuman) ||",
+    after: "ev.kind === 'SetPin' ||\n      ev.kind === 'RemovePin' ||",
   },
 ];
 
@@ -373,6 +401,61 @@ const LAWS: Readonly<Record<string, readonly string[]>> = {
   M41: ['EFFECTS', 'UNDO'],
   M42: ['C2', 'TRUST'],
   M43: ['C2', 'TRUST'],
+  M44: ['C3'],
+  M45: ['C4'],
+  M46: ['C7', 'INGRESS'],
+  M47: ['C3'],
+};
+
+/** The law test that must fail for each mutant. Any other failing test does not count. */
+const EXPECTED_LAW_TEST: Readonly<Record<string, string>> = {
+  M01: 'none of the 6 interleavings of [WitnessVerdict, HumanEdit, FinalizeBatch] closes a stale state',
+  M02: 'C1 and C7: a scope change after WitnessVerdict blocks FinalizeBatch',
+  M03: 'C5 ORPHAN_VERDICT, C6_ACTOR_DRIFT, CN3 unknown and partial input, verifyId check',
+  M04: 'C5 ORPHAN_VERDICT, C6_ACTOR_DRIFT, CN3 unknown and partial input, verifyId check',
+  M05: 'C2: approvals signed with HMAC-SHA256 and Ed25519, single use, required for IRREVERSIBLE',
+  M06: 'C2: approvals signed with HMAC-SHA256 and Ed25519, single use, required for IRREVERSIBLE',
+  M07: 'C3: pins H/T/N, and leaseEpoch fencing in RenewLease',
+  M08: 'CLOCK_REGRESSION rejects a clock that goes back and leaves business state unchanged',
+  M09: 'C5 ORPHAN_VERDICT, C6_ACTOR_DRIFT, CN3 unknown and partial input, verifyId check',
+  M10: 'C5 ORPHAN_VERDICT, C6_ACTOR_DRIFT, CN3 unknown and partial input, verifyId check',
+  M11: 'opId deduplication: idempotent replay, and OP_ID_CONFLICT raises failStreak',
+  M12: 'BFS explorer with semantic symmetry reduction: no deadlock in UNKNOWN and correct lease fencing',
+  M13: 'optimization dominance: higher cost with fewer violations escalates to approval, a new violation fails',
+  M14: 'OriginUndo with a field conflict follows the compensation policy: pause by default, abort, or force',
+  M15: 'PolicyUpdated is logged; OriginUndo skips a field with a human dependency (SKIPPED_DEPENDENT_REF)',
+  M16: 'op.classId cannot bypass a 2D lease; origin checks and PolicyUpdated',
+  M17: 'op.classId cannot bypass a 2D lease; origin checks and PolicyUpdated',
+  M18: 'op.classId cannot bypass a 2D lease; origin checks and PolicyUpdated',
+  M19: 'op.classId cannot bypass a 2D lease; origin checks and PolicyUpdated',
+  M20: 'autonomy ladder Shadow -> n=59 Approval -> n=299 Auto with auto-downgrade; OriginUndo is blocked while an effect is active',
+  M21: 'C3: pins H/T/N, and leaseEpoch fencing in RenewLease',
+  M22: 'C4: separate counters, conflictStreak -> PAUSE and failStreak -> HALT',
+  M23: 'SDK end to end: Compensate -> UNKNOWN -> Reconcile keeps effectKind; expired approval, stale scopeHash, preflightCheck, budget halt and no CAS',
+  M24: 'SDK end to end: Compensate -> UNKNOWN -> Reconcile keeps effectKind; expired approval, stale scopeHash, preflightCheck, budget halt and no CAS',
+  M25: 'SDK end to end: timeout -> UNKNOWN -> lookup without a second Deliver; OriginUndo keeps human work',
+  M26: 'HALTED never degrades to PAUSED; only the owner may act on a lease, an attempt or an approval',
+  M27: 'SQLiteStore WAL: no secrets in envelope_json, buffered per-field offload, crash-window recovery and replay from a checkpoint',
+  M28: 'HALTED never degrades to PAUSED; only the owner may act on a lease, an attempt or an approval',
+  M29: 'step() enforces the autonomy ladder with the default enforceAutonomyLadder: true',
+  M30: 'SQLiteStore WAL: no secrets in envelope_json, buffered per-field offload, crash-window recovery and replay from a checkpoint',
+  M31: 'HALTED survives ExpireUndoWindow and UNDO_EXPIRED; ownerId checks in AcquireLease and SubmitBatch; bounded cluster retention',
+  M32: 'SDK end to end: RECONCILE_EXHAUSTED stops the outbox; OutboxWorker resolves __certalBlobRef before sending',
+  M33: 'SDK end to end: RECONCILE_EXHAUSTED stops the outbox; OutboxWorker resolves __certalBlobRef before sending',
+  M34: 'C4: negative budget fields in SubmitBatch and HumanResume are rejected before serverSeq',
+  M35: 'C4: negative budget fields in SubmitBatch and HumanResume are rejected before serverSeq',
+  M36: 'the starting policy is the first log entry, and a replay without overrides rebuilds the same state',
+  M37: 'per-scope epoch: a human edit in another scope does not invalidate an agent attempt',
+  M38: 'an agent operation overtaken by the human priority lane does not get CLOCK_REGRESSION',
+  M39: 'per-scope epoch: a human edit in another scope does not invalidate an agent attempt',
+  M40: 'per-scope epoch: a human edit in another scope does not invalidate an agent attempt',
+  M41: 'OriginUndo with a field conflict follows the compensation policy: pause by default, abort, or force',
+  M42: 'trust boundary: the agent port rejects human events, and approval needs the operator signature',
+  M43: 'trust boundary: the agent port rejects human events, and approval needs the operator signature',
+  M44: 'C3: an agent cannot replace or remove a hard or timed pin, and manages only its own soft pins',
+  M45: 'C4: negative pin penalty, expiry and TTL fields are rejected before serverSeq',
+  M46: 'SubmitBatch rejects a malformed operation before serverSeq',
+  M47: 'C3: an agent cannot replace or remove a hard or timed pin, and manages only its own soft pins',
 };
 
 const REQUIRED_LAWS: readonly string[] = ['C1', 'C2', 'C3', 'C4', 'C5', 'C6', 'C7', 'CN1', 'CN3', 'EFFECTS'];
@@ -396,6 +479,16 @@ function cleanupDir(dir: string): void {
   } catch {
     // Windows may release the temporary directory late
   }
+}
+
+/** Names of the tests that failed, read from the node:test report. */
+function failedTests(output: string): string[] {
+  const names = new Set<string>();
+  for (const line of output.split('\n')) {
+    const m = /^\s*✖ (.+?) \(\d+(?:\.\d+)?ms\)\s*$/.exec(line);
+    if (m && m[1]) names.add(m[1]);
+  }
+  return [...names];
 }
 
 async function runTestSuiteIn(workRoot: string): Promise<{ ok: boolean; output: string }> {
@@ -427,9 +520,9 @@ function createWorkspaceCopy(srcCore: string, tmpBase: string, tag: string): str
 }
 
 async function main(): Promise<number> {
-  const unmapped = MUTATIONS.filter((m) => (LAWS[m.id] ?? []).length === 0).map((m) => m.id);
+  const unmapped = MUTATIONS.filter((m) => (LAWS[m.id] ?? []).length === 0 || (!process.argv.includes('--discover') && !EXPECTED_LAW_TEST[m.id])).map((m) => m.id);
   if (unmapped.length > 0) {
-    console.error(`ERROR: mutants without an assigned law: ${unmapped.join(', ')}`);
+    console.error(`ERROR: mutants without an assigned law or expected test: ${unmapped.join(', ')}`);
     return 1;
   }
   const repoRoot = process.cwd();
@@ -448,7 +541,8 @@ async function main(): Promise<number> {
     }
     console.log(`Baseline is green. Running ${MUTATIONS.length} mutants...`);
 
-    const results = new Array<{ id: string; name: string; killed: boolean }>(MUTATIONS.length);
+    const discover = process.argv.includes('--discover');
+    const results = new Array<{ id: string; name: string; killed: boolean; failed: string[]; expected: string }>(MUTATIONS.length);
     let nextIdx = 0;
     const concurrency = 4;
 
@@ -471,7 +565,10 @@ async function main(): Promise<number> {
           }
           fs.writeFileSync(targetPath, original.replace(mut.before, mut.after), 'utf8');
           const res = await runTestSuiteIn(workRoot);
-          results[idx] = { id: mut.id, name: mut.name, killed: !res.ok };
+          const failed = res.ok ? [] : failedTests(res.output);
+          const expected = EXPECTED_LAW_TEST[mut.id] ?? '';
+          // A mutant counts as killed only when the test of the law it attacks fails.
+          results[idx] = { id: mut.id, name: mut.name, killed: failed.includes(expected), failed, expected };
         } finally {
           cleanupDir(workRoot);
         }
@@ -484,12 +581,13 @@ async function main(): Promise<number> {
     const killedPerLaw = new Map<string, number>();
     for (const r of results) {
       const laws = LAWS[r.id] ?? [];
+      if (discover) console.log(`${r.id} fails: ${JSON.stringify(r.failed)}`);
       if (r.killed) {
         killed += 1;
         for (const law of laws) killedPerLaw.set(law, (killedPerLaw.get(law) ?? 0) + 1);
         console.log(`${r.id} [${laws.join(', ')}] (${r.name}): killed`);
       } else {
-        console.error(`${r.id} [${laws.join(', ')}] (${r.name}): SURVIVED`);
+        console.error(`${r.id} [${laws.join(', ')}] (${r.name}): SURVIVED, expected failing test: ${JSON.stringify(r.expected)}, failed: ${JSON.stringify(r.failed)}`);
       }
     }
     const coverage = [...killedPerLaw.entries()]

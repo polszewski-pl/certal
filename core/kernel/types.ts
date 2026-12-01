@@ -253,6 +253,14 @@ export interface ToolAutonomyStatus {
   readonly downgraded: boolean;
 }
 
+/**
+ * Policy for an undo that meets a field conflict (a later overwrite or a human-owned dependency).
+ * - ABORT_ON_CONFLICT: change nothing and reject.
+ * - COMPENSATE_ONLY_IF_ALL_REVERTED: if the batch has applied external effects, change nothing and pause for the operator.
+ * - FORCE_COMPENSATE: restore what can be restored and compensate the external effects anyway.
+ */
+export type CompensationPolicy = 'ABORT_ON_CONFLICT' | 'COMPENSATE_ONLY_IF_ALL_REVERTED' | 'FORCE_COMPENSATE';
+
 export type UndoConflictReason = 'HUMAN_OVERWRITE' | 'AGENT_OVERWRITE' | 'SKIPPED_DEPENDENT_REF';
 
 export interface UndoConflict {
@@ -521,6 +529,8 @@ export type KernelEvent =
       readonly batchId: string;
       readonly scopeId: string;
       readonly reason: string;
+      /** What to do when some fields cannot be restored. Default: COMPENSATE_ONLY_IF_ALL_REVERTED. */
+      readonly compensationPolicy?: CompensationPolicy;
     }
   | {
       readonly kind: 'ExpireUndoWindow';

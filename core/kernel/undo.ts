@@ -178,6 +178,32 @@ export function handleOriginUndo(
     appliedFields.push({ objectId: op.objectId, field: op.field });
   }
 
+  // A field conflict means that local state and the recipient would disagree after an automatic
+  // compensation. The event's policy decides: abort, hand the case to the operator, or force it.
+  const policy = ev.compensationPolicy ?? 'COMPENSATE_ONLY_IF_ALL_REVERTED';
+  const hasConflict = skippedConflicts.length > 0;
+  const hasCompensableEffect =
+    batch.reversibility === 'COMPENSABLE' &&
+    prevState.effects.some((e) => e.batchId === batch.batchId && !e.compensating && e.status === 'APPLIED');
+  const conflictReport: UndoReport = {
+    batchId: batch.batchId,
+    appliedFields: [],
+    skippedConflicts: sortDeterministically(skippedConflicts, (c) => `${c.objectId}\0${c.field}\0${c.reason}`),
+    compensationMode: 'NONE',
+  };
+  if (hasConflict && policy === 'ABORT_ON_CONFLICT') {
+    return commitEntry(prevState, stateAfterRedact, cleanEnvelope, payloadHash, false, { code: 'REJECT', reason: 'UNDO_ABORTED_ON_CONFLICT' }, [], batch.scopeId, '*', null, EMPTY_SNAPSHOT_HASH, conflictReport);
+  }
+  if (hasConflict && hasCompensableEffect && policy === 'COMPENSATE_ONLY_IF_ALL_REVERTED') {
+    const pausedStatus = pauseUnlessHalted(prevState.taskStatus);
+    const pausedState: KernelState = {
+      ...stateAfterRedact,
+      taskStatus: pausedStatus,
+      pauseReason: pausedStatus === 'PAUSED' ? 'UNDO_PARTIAL_CONFLICT_APPROVAL' : prevState.pauseReason,
+    };
+    return commitEntry(prevState, pausedState, cleanEnvelope, payloadHash, false, { code: 'PAUSE', reason: 'UNDO_PARTIAL_CONFLICT_APPROVAL' }, [], batch.scopeId, '*', null, EMPTY_SNAPSHOT_HASH, conflictReport);
+  }
+
   let nextEffects = [...prevState.effects];
   const compIntents: Intent[] = [];
   let compMode: UndoReport['compensationMode'] = 'NONE';
@@ -187,18 +213,15 @@ export function handleOriginUndo(
     const batchEffects = prevState.effects
       .filter((e) => e.batchId === batch.batchId && !e.compensating && e.status === 'APPLIED')
       .sort((a, b) => b.orderIndex - a.orderIndex);
-    // If any local field was skipped (overwritten or blocked by a dependency), automatic compensation would
-    // leave local state and the recipient out of sync. The operator has to resolve it.
-    const conflictBlocksCompensation = skippedConflicts.length > 0;
     for (const eff of batchEffects) {
-      if (!eff.supportsCas || conflictBlocksCompensation) {
+      if (!eff.supportsCas) {
         needsManual = true;
         compMode = 'MANUAL_REQUIRED';
         nextEffects = nextEffects.map((x) =>
           x.effectId === eff.effectId ? { ...x, status: 'MANUAL_COMPENSATION_REQUIRED' as const } : x,
         );
       } else {
-        compMode = 'QUEUED';
+        if (!needsManual) compMode = 'QUEUED';
         const compId = hashCanonical('comp_effect', 1, { originalEffectId: eff.effectId });
         nextEffects.push({
           effectId: compId,

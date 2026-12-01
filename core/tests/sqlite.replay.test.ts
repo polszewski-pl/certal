@@ -312,7 +312,7 @@ test('SQLiteStore WAL: no secrets in envelope_json, buffered per-field offload, 
     assert.equal(joined.includes('ultra-secret-jwt-token'), false);
     assert.equal(joined.includes('designTokens'), true);
 
-    // 4. Twardy restart w osobnym procesie Node.js: replay + recoverInFlight() na oknie awarii #1 -> Reconcile
+    // 4. Hard restart in a separate Node.js process: replay plus recoverInFlight() on the crash window -> Reconcile
     const storeUrl = pathToFileURL(path.resolve('core/runtime/store.ts')).href;
     const outboxUrl = pathToFileURL(path.resolve('core/runtime/outbox.ts')).href;
     const engineUrl = pathToFileURL(path.resolve('core/runtime/engine.ts')).href;
@@ -326,7 +326,7 @@ test('SQLiteStore WAL: no secrets in envelope_json, buffered per-field offload, 
       import { InMemoryReferenceAdapter } from ${JSON.stringify(adapterUrl)};
 
       const store = new SQLiteStore(${JSON.stringify(dbPath)});
-      const rep = store.replay({ requiredWitnessStages: ['L0'], enforceAutonomyLadder: false });
+      const rep = store.replay();
       assert.equal(rep.stateHash, ${JSON.stringify(expectedStateHash)});
       assert.equal(rep.lastEntryHash, ${JSON.stringify(expectedLastHash)});
       assert.equal(rep.state.serverSeq, ${expectedSeq});
@@ -392,13 +392,13 @@ test('SQLiteStore WAL: no secrets in envelope_json, buffered per-field offload, 
       try {
         fs.rmdirSync(tmpDir);
       } catch {
-        // Ignoruj
+        // Windows may still hold the file
       }
     }
   }
 });
 
-test('the genesis policy is stored, and a replay without overrides rebuilds the same state', async () => {
+test('the starting policy is the first log entry, and a replay without overrides rebuilds the same state', async () => {
   const human = { origin: { kind: 'Human' as const, actorId: 'pawel' }, roles: ['operator'], authMethod: 'session' };
   const overrides = { maxFailStreak: 7, requiredWitnessStages: ['L0' as const], enforceAutonomyLadder: false };
   const edit = { kind: 'HumanEdit' as const, scopeId: 's1', classId: 'style', objectId: 'btn', field: 'color', value: 'red' };
@@ -413,8 +413,14 @@ test('the genesis policy is stored, and a replay without overrides rebuilds the 
     const hash1 = rt1.getStateHash();
     store1.close();
 
-    // Open the database file alone, without policy overrides.
+    // Open the database file alone, without policy overrides. The policy comes from the first log entry.
     const store2 = new SQLiteStore(dbPath);
+    const first = store2.readLogFrom(0)[0]!;
+    assert.equal(first.entry.serverSeq, 1);
+    assert.equal(first.entry.kind, 'PolicyUpdated');
+    assert.equal(first.entry.origin.kind, 'System');
+    assert.equal(first.entry.opId, 'genesis:policy');
+    assert.equal(store2.replay().state.policy.maxFailStreak, 7);
     const rt2 = new CertalRuntime({ store: store2, clock: () => 2000 });
     assert.equal(rt2.getState().policy.maxFailStreak, 7);
     assert.deepEqual(rt2.getState().policy.requiredWitnessStages, ['L0']);

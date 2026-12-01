@@ -57,7 +57,7 @@ for (const [index, layer] of LAYERS.entries()) {
 
 // Formal model: one Lean module per kernel concern, all proofs listed in the axiom audit.
 const formal = path.join(root, 'formal');
-const LEAN_LIBRARY = ['Types', 'Oracle', 'Common', 'Validation', 'Leases', 'Witness', 'Effects', 'Undo', 'Step', 'Challenge', 'Proofs'];
+const LEAN_LIBRARY = ['Types', 'Oracle', 'Common', 'Validation', 'Leases', 'Witness', 'Effects', 'Undo', 'Step', 'Challenge', 'Proofs', 'Inductive'];
 const LEAN_EXTRA = ['PrintAxioms', 'ConformanceMain'];
 for (const name of ['lakefile.toml', 'lean-toolchain', 'CertalKernel.lean', 'README.md']) {
   if (!fs.existsSync(path.join(formal, name))) fail(`missing formal/${name}`);
@@ -69,10 +69,10 @@ const rootImports = new Set([...fs.readFileSync(path.join(formal, 'CertalKernel.
 for (const name of LEAN_LIBRARY) {
   if (!rootImports.has(name)) fail(`formal/CertalKernel.lean does not import ${name}`);
 }
-const stated = new Set([...fs.readFileSync(path.join(formal, 'CertalKernel', 'Challenge.lean'), 'utf8').matchAll(/^abbrev ([TRV]\d\d)_stmt/gm)].map((m) => m[1]));
-const audited = new Set([...fs.readFileSync(path.join(formal, 'CertalKernel', 'PrintAxioms.lean'), 'utf8').matchAll(/^#print axioms CertalKernel\.([TRV]\d\d)/gm)].map((m) => m[1]));
+const stated = new Set(['Challenge', 'Inductive'].flatMap((name) => [...fs.readFileSync(path.join(formal, 'CertalKernel', `${name}.lean`), 'utf8').matchAll(/^abbrev ([TRIV]\d\d)_stmt/gm)].map((m) => m[1])));
+const audited = new Set([...fs.readFileSync(path.join(formal, 'CertalKernel', 'PrintAxioms.lean'), 'utf8').matchAll(/^#print axioms CertalKernel\.([TRIV]\d\d)/gm)].map((m) => m[1]));
 for (const name of stated) if (!audited.has(name)) fail(`theorem ${name} is stated but missing from the axiom audit`);
-for (const name of audited) if (!stated.has(name)) fail(`theorem ${name} is audited but has no statement in Challenge.lean`);
+for (const name of audited) if (!stated.has(name)) fail(`theorem ${name} is audited but has no statement in Challenge.lean or Inductive.lean`);
 
 // Design matrices in docs/DESIGN.md: square, X on the diagonal, 0 above it.
 const design = fs.readFileSync(path.join(root, 'docs', 'DESIGN.md'), 'utf8');

@@ -35,6 +35,7 @@ import type {
   KernelEvent,
   KernelState,
   OpIndexRecord,
+  PinPolicy,
   PolicyConfig,
   StateOp,
   StateSlotValue,
@@ -43,7 +44,7 @@ import type {
 } from '../kernel/index.ts';
 
 const SEED = 0x5a0d2026;
-const MIN_VECTORS = 550;
+const MIN_VECTORS = 5000;
 const TS_EMPTY_SNAPSHOT_HASH = hashCanonical('empty_snapshot', 1, null);
 const LEAN_EMPTY_SNAPSHOT_HASH = 'empty_snapshot_v1';
 const HMAC_KEY_ID = 'k1';
@@ -251,6 +252,14 @@ function encEvent(ev: KernelEvent): Json {
         requireNearMiss: ev.requireNearMiss ?? null,
         costEstimateMicroUnits: ev.costEstimateMicroUnits ?? null,
         hasBlobRef: ev.blobRef !== undefined,
+      };
+    case 'OriginUndo':
+      return {
+        kind: ev.kind,
+        batchId: ev.batchId,
+        scopeId: ev.scopeId,
+        reason: ev.reason,
+        compensationPolicy: ev.compensationPolicy ?? 'COMPENSATE_ONLY_IF_ALL_REVERTED',
       };
     case 'PolicyUpdated': {
       const policyIsObject = ev.policy !== null && typeof ev.policy === 'object';
@@ -725,6 +734,87 @@ function edgeCases(): void {
   emit('shape:zero-budget-fields', s0, { opId: 'neg-zero', nowMs: 10, auth: agent('e', 'att'), event: negSubmit({ costEstimateMicroUnits: 0, budgetCpuMs: 0 }) });
   emit('shape:zero-resume-fields', pausedForNeg, { opId: 'neg-zero-2', nowMs: 10, auth: HUMAN, event: { kind: 'HumanResume', scopeId: 's1', extraAttempts: 0, extraCpuMs: 0, extraCostMicroUnits: 0 } });
 
+  // A1c. Pins: a non-human origin cannot replace or remove a hard, timed or foreign pin.
+  {
+    let ps = s0;
+    const pinStep = (label: string, auth: AuthContext, event: KernelEvent, nowMs: number): void => {
+      ps = emit(`pins:${label}`, ps, { opId: `pin-${lines.length}`, nowMs, auth, event }).state;
+    };
+    const pin = (pinId: string, kind: 'H' | 'T' | 'N', ownerId: string, extra: Partial<PinPolicy> = {}): PinPolicy => ({ pinId, kind, scopeId: 's1', classId: 'style', ruleId: 'r', ownerId, ...extra });
+    pinStep('human-hard', HUMAN, { kind: 'SetPin', pin: pin('guard', 'H', 'pawel') }, 11);
+    pinStep('human-edit', HUMAN, { kind: 'HumanEdit', scopeId: 's1', classId: 'layout', objectId: 'o', field: 'f', value: 1 }, 12);
+    const autoPin = ps.pins.find((p) => p.kind === 'T');
+    pinStep('agent-replaces-hard', agent('exec-1', 'x'), { kind: 'SetPin', pin: pin('guard', 'N', 'exec-1') }, 13);
+    pinStep('agent-replaces-timed', agent('exec-1', 'x'), { kind: 'SetPin', pin: pin(autoPin?.pinId ?? 'auto', 'N', 'exec-1') }, 14);
+    pinStep('system-replaces-hard', SYSTEM, { kind: 'SetPin', pin: pin('guard', 'N', 'oracle') }, 15);
+    pinStep('agent-foreign-owner', agent('exec-1', 'x'), { kind: 'SetPin', pin: pin('mine', 'N', 'pawel') }, 16);
+    pinStep('agent-own-soft', agent('exec-1', 'x'), { kind: 'SetPin', pin: pin('mine', 'N', 'exec-1', { costPenaltyMicroUnits: 3 }) }, 17);
+    pinStep('agent-updates-own-soft', agent('exec-1', 'x'), { kind: 'SetPin', pin: pin('mine', 'N', 'exec-1', { costPenaltyMicroUnits: 0, expiresAtMs: 0 }) }, 18);
+    pinStep('other-agent-replaces-soft', agent('exec-2', 'y'), { kind: 'SetPin', pin: pin('mine', 'N', 'exec-2') }, 19);
+    pinStep('other-agent-removes-soft', agent('exec-2', 'y'), { kind: 'RemovePin', pinId: 'mine', scopeId: 's1', reason: 'x' }, 20);
+    pinStep('agent-removes-hard', agent('exec-1', 'x'), { kind: 'RemovePin', pinId: 'guard', scopeId: 's1', reason: 'x' }, 21);
+    pinStep('human-resets-streak', HUMAN, { kind: 'HumanReset', scopeId: 's1', reason: 'continue' }, 22);
+    const pausedPins: KernelState = { ...ps, taskStatus: 'PAUSED', pauseReason: 'BUDGET_EXHAUSTED' };
+    emit('pins:paused-agent-set', pausedPins, { opId: 'pin-paused-1', nowMs: 23, auth: agent('exec-1', 'x'), event: { kind: 'SetPin', pin: pin('later', 'N', 'exec-1') } });
+    emit('pins:paused-agent-remove', pausedPins, { opId: 'pin-paused-2', nowMs: 23, auth: agent('exec-1', 'x'), event: { kind: 'RemovePin', pinId: 'mine', scopeId: 's1', reason: 'x' } });
+    emit('pins:paused-human-set', pausedPins, { opId: 'pin-paused-3', nowMs: 23, auth: HUMAN, event: { kind: 'SetPin', pin: pin('h2', 'H', 'pawel') } });
+    pinStep('owner-removes-soft', agent('exec-1', 'x'), { kind: 'RemovePin', pinId: 'mine', scopeId: 's1', reason: 'x' }, 24);
+    pinStep('human-removes-hard', HUMAN, { kind: 'RemovePin', pinId: 'guard', scopeId: 's1', reason: 'x' }, 25);
+  }
+
+  // A1d. Negative expiry and TTL fields. The Lean model holds them as Int and rejects them itself.
+  const softPin: PinPolicy = { pinId: 'p', kind: 'N', scopeId: 's1', classId: 'style', ruleId: 'r', ownerId: 'e' };
+  const leaseUnits = { inferenceSlots: 1, witnessSlots: 1, mutationSlots: 1 };
+  const negativeInts: [string, AuthContext, KernelEvent][] = [
+    ['pin-expiry', agent('e', 'att'), { kind: 'SetPin', pin: { ...softPin, expiresAtMs: -1 } }],
+    ['lease-ttl', agent('e', 'att'), { kind: 'AcquireLease', leaseId: 'l', scopeId: 's1', classId: 'style', attemptId: 'att', ttlMs: -5, units: leaseUnits }],
+    ['renew-ttl', agent('e', 'att'), { kind: 'RenewLease', leaseId: 'l', leaseEpoch: 1, ttlMs: -5 }],
+    ['edit-auto-pin-ttl', HUMAN, { kind: 'HumanEdit', scopeId: 's1', classId: 'style', objectId: 'o', field: 'f', value: 1, autoPinTtlMs: -1 }],
+    ['edit-empty-parent', HUMAN, { kind: 'HumanEdit', scopeId: 's1', classId: 'style', objectId: 'o', field: 'f', value: 1, parentObjectId: '' }],
+    ['zero-ttl', agent('e', 'att'), { kind: 'AcquireLease', leaseId: 'l', scopeId: 's1', classId: 'style', attemptId: 'att', ttlMs: 0, units: leaseUnits }],
+  ];
+  negativeInts.forEach(([name, auth, event], i) => {
+    emit(`shape:int-bounds:${name}`, s0, { opId: `nint${i}`, nowMs: 10, auth, event });
+  });
+  // Negative values in fields the model holds as Nat: a shape error on the Lean side.
+  const negativeNats: [string, KernelEvent, KernelEvent][] = [
+    ['pin-penalty', { kind: 'SetPin', pin: { ...softPin, costPenaltyMicroUnits: -10_000_000 } }, { kind: 'SetPin', pin: softPin }],
+    ['pin-contract', { kind: 'SetPin', pin: { ...softPin, contractVersion: -1 } }, { kind: 'SetPin', pin: softPin }],
+  ];
+  negativeNats.forEach(([name, event, placeholderEvent], i) => {
+    emit(`shape:negative:${name}`, s0, { opId: `nnat${i}`, nowMs: 10, auth: agent('e', 'att'), event }, NO_HOOKS, { hasValidEnvelopeShape: false, placeholderEvent });
+  });
+
+  // A1e. Malformed operations in SubmitBatch.
+  const goodOp: StateOp = { opIndex: 0, objectId: 'o', classId: 'style', field: 'f', expectedBeforeRev: 0, beforeValue: null, afterValue: 1, reversibility: 'REVERSIBLE' };
+  const effectOk = { effectKey: 'k', recipientId: 'erp', supportsCas: true, actionPayload: {} };
+  const batchWith = (ops: readonly StateOp[]): KernelEvent => ({ kind: 'SubmitBatch', attemptId: 'att', executorId: 'e', leaseId: 'l', leaseEpoch: 1, expectedScopeHash: 'h', ops, snapshot: snapshot('ops') });
+  // Empty strings are representable in the model, which rejects them itself.
+  const emptyStringOps: [string, StateOp][] = [
+    ['empty-objectId', { ...goodOp, objectId: '' }],
+    ['empty-classId', { ...goodOp, classId: '' }],
+    ['empty-field', { ...goodOp, field: '' }],
+    ['empty-parent', { ...goodOp, parentObjectId: '' }],
+    ['empty-effectKey', { ...goodOp, externalEffect: { ...effectOk, effectKey: '' } }],
+    ['empty-recipient', { ...goodOp, externalEffect: { ...effectOk, recipientId: '' } }],
+  ];
+  emptyStringOps.forEach(([name, op], i) => {
+    emit(`shape:op:${name}`, s0, { opId: `opE${i}`, nowMs: 10, auth: agent('e', 'att'), event: batchWith([goodOp, { ...op, opIndex: 1 }]) });
+  });
+  // Type errors are not representable in the model.
+  const malformedOps: [string, unknown][] = [
+    ['bad-reversibility', { ...goodOp, reversibility: 'WEIRD' }],
+    ['negative-opIndex', { ...goodOp, opIndex: -1 }],
+    ['negative-rev', { ...goodOp, expectedBeforeRev: -1 }],
+    ['effect-not-object', { ...goodOp, externalEffect: 'nope' }],
+    ['cas-not-boolean', { ...goodOp, externalEffect: { ...effectOk, supportsCas: 'yes' } }],
+    ['op-null', null],
+  ];
+  malformedOps.forEach(([name, op], i) => {
+    emit(`shape:op:${name}`, s0, { opId: `opM${i}`, nowMs: 10, auth: agent('e', 'att'), event: batchWith([goodOp, op as StateOp]) }, NO_HOOKS, { hasValidEnvelopeShape: false, placeholderEvent: batchWith([goodOp]) });
+  });
+  emit('shape:op:valid-with-effect', s0, { opId: 'opOk', nowMs: 10, auth: agent('e', 'att'), event: batchWith([goodOp, { ...goodOp, opIndex: 1, field: 'g', parentObjectId: 'root', externalEffect: effectOk }]) });
+
   // A2. Empty required fields, one per event kind
   const emptyFieldEvents: KernelEvent[] = [
     { kind: 'HumanEdit', scopeId: '', classId: 'style', objectId: 'o', field: 'f', value: 1 },
@@ -908,6 +998,8 @@ interface Episode {
   readonly steps: number;
   readonly useVerifier: boolean;
   readonly storeHooks: boolean;
+  /** Scopes the walk moves in. Default: two scopes. */
+  readonly scopes?: readonly string[];
 }
 
 const EPISODES: readonly Episode[] = [
@@ -916,10 +1008,19 @@ const EPISODES: readonly Episode[] = [
   { name: 'strict', policy: { enforceAutonomyLadder: false, requiredWitnessStages: ['L0', 'L2'], enforceApprovalSignature: true, escalateSoftPinToC2: true, denyPartial: true, maxFailStreak: 25 }, steps: 100, useVerifier: true, storeHooks: true },
   { name: 'tight', policy: { enforceAutonomyLadder: false, requiredWitnessStages: ['L1'], maxFailStreak: 3, maxConflictStreak: 3, maxAttempts: 6, maxCpuMs: 60, maxCostMicroUnits: 40, undoWindowTtlMs: 300, defaultLeaseTtlMs: 120, maxReconcileAttempts: 1 }, steps: 100, useVerifier: false, storeHooks: false },
   { name: 'effects', policy: { enforceAutonomyLadder: false, requiredWitnessStages: ['L0'], maxFailStreak: 60, maxConflictStreak: 60, maxReconcileAttempts: 2, undoWindowTtlMs: 2000 }, steps: 130, useVerifier: true, storeHooks: true },
+  { name: 'three-scopes', policy: { enforceAutonomyLadder: false, requiredWitnessStages: ['L0'], maxFailStreak: 80, maxConflictStreak: 80, maxAttempts: 200 }, steps: 420, useVerifier: true, storeHooks: false, scopes: ['scopeA', 'scopeB', 'scopeC'] },
+  { name: 'three-scopes-effects', policy: { enforceAutonomyLadder: false, requiredWitnessStages: ['L0', 'L1'], maxFailStreak: 80, maxConflictStreak: 80, maxAttempts: 200, maxReconcileAttempts: 2 }, steps: 420, useVerifier: true, storeHooks: true, scopes: ['scopeA', 'scopeB', 'scopeC'] },
+  { name: 'three-scopes-ladder', policy: { maxFailStreak: 60, maxConflictStreak: 60, maxAttempts: 200 }, steps: 380, useVerifier: true, storeHooks: true, scopes: ['scopeA', 'scopeB', 'scopeC'] },
+  { name: 'long-fast', policy: { enforceAutonomyLadder: false, requiredWitnessStages: ['L0'], maxFailStreak: 100, maxConflictStreak: 100, maxAttempts: 300, undoWindowTtlMs: 4000 }, steps: 460, useVerifier: true, storeHooks: false },
+  { name: 'long-signed', policy: { enforceAutonomyLadder: false, requiredWitnessStages: ['L0'], enforceApprovalSignature: true, maxFailStreak: 100, maxConflictStreak: 100, maxAttempts: 300 }, steps: 420, useVerifier: true, storeHooks: true },
+  { name: 'long-no-verifier', policy: { enforceAutonomyLadder: false, requiredWitnessStages: ['L0', 'L2'], enforceApprovalSignature: true, maxFailStreak: 100, maxConflictStreak: 100, maxAttempts: 300 }, steps: 300, useVerifier: false, storeHooks: false },
+  { name: 'long-tight-budget', policy: { enforceAutonomyLadder: false, requiredWitnessStages: ['L0'], maxFailStreak: 4, maxConflictStreak: 4, maxAttempts: 12, maxCpuMs: 120, maxCostMicroUnits: 80, undoWindowTtlMs: 250, defaultLeaseTtlMs: 90 }, steps: 380, useVerifier: true, storeHooks: true, scopes: ['scopeA', 'scopeB'] },
+  { name: 'long-default-policy', policy: { enforceApprovalSignature: true, maxFailStreak: 60, maxConflictStreak: 60, maxAttempts: 300 }, steps: 360, useVerifier: true, storeHooks: false, scopes: ['scopeA', 'scopeB', 'scopeC'] },
   { name: 'optimize', policy: { enforceAutonomyLadder: false, requiredWitnessStages: ['L0', 'L3'], maxFailStreak: 40, maxConflictStreak: 40, minImprovementMicroUnits: 5 }, steps: 100, useVerifier: true, storeHooks: false },
 ];
 
 function randomWalk(rng: Rng, ep: Episode): void {
+  const scopes = ep.scopes ?? SCOPES;
   let state = createInitialState({ enforceApprovalSignature: false, ...ep.policy });
   let now = 1000 + rng.int(100);
   let seq = 0;
@@ -1134,14 +1235,15 @@ function randomWalk(rng: Rng, ep: Episode): void {
       if (b.undone && !rng.chance(0.1)) continue;
       if (!rng.chance(0.35)) continue;
       acts.push(() => {
-        run('undo', rng.chance(0.9) ? HUMAN : agent('intruder', 'x'), { kind: 'OriginUndo', batchId: b.batchId, scopeId: rng.chance(0.05) ? 'other-scope' : b.scopeId, reason: 'walk-undo' });
+        const policy = rng.pick<'ABORT_ON_CONFLICT' | 'COMPENSATE_ONLY_IF_ALL_REVERTED' | 'FORCE_COMPENSATE' | null>([null, null, 'ABORT_ON_CONFLICT', 'COMPENSATE_ONLY_IF_ALL_REVERTED', 'FORCE_COMPENSATE']);
+        run('undo', rng.chance(0.9) ? HUMAN : agent('intruder', 'x'), { kind: 'OriginUndo', batchId: b.batchId, scopeId: rng.chance(0.05) ? 'other-scope' : b.scopeId, reason: 'walk-undo', ...(policy ? { compensationPolicy: policy } : {}) });
       });
     }
     return acts;
   };
 
   const noiseActions = (): [number, Action][] => {
-    const scopeId = rng.pick(SCOPES);
+    const scopeId = rng.pick(scopes);
     const classId = rng.pick(CLASSES);
     return [
       [2, () => {
@@ -1267,11 +1369,11 @@ function randomWalk(rng: Rng, ep: Episode): void {
     const before = lines.length;
 
     if (state.taskStatus === 'HALTED' && rng.chance(0.55)) {
-      run('reset', rng.chance(0.9) ? HUMAN : SYSTEM, { kind: 'HumanReset', scopeId: rng.pick(SCOPES), reason: 'walk-reset' });
+      run('reset', rng.chance(0.9) ? HUMAN : SYSTEM, { kind: 'HumanReset', scopeId: rng.pick(scopes), reason: 'walk-reset' });
     } else if (state.taskStatus === 'PAUSED' && rng.chance(0.45)) {
       run('resume', rng.chance(0.9) ? HUMAN : SYSTEM, {
         kind: 'HumanResume',
-        scopeId: rng.pick(SCOPES),
+        scopeId: rng.pick(scopes),
         ...(rng.chance(0.6) ? { extraAttempts: 1 + rng.int(5) } : {}),
         ...(rng.chance(0.6) ? { extraCpuMs: 50 + rng.int(200) } : {}),
         ...(rng.chance(0.6) ? { extraCostMicroUnits: 20 + rng.int(200) } : {}),
@@ -1320,6 +1422,7 @@ interface FlowSpec {
   readonly expireApprovalBeforeSend?: boolean;
   readonly humanOverwrite?: boolean;
   readonly undo?: boolean;
+  readonly undoPolicy?: 'ABORT_ON_CONFLICT' | 'COMPENSATE_ONLY_IF_ALL_REVERTED' | 'FORCE_COMPENSATE';
   readonly compScript?: readonly (Outcome | 'CRASH')[];
   readonly expireUndo?: boolean;
   readonly storeHooks?: boolean;
@@ -1370,6 +1473,10 @@ const FLOWS: readonly FlowSpec[] = [
   { name: 'epoch-same-scope-other-class', policy: FAST, effects: [], plainOps: 1, humanEditBeforeFinalize: 'same-scope-other-class' },
   { name: 'epoch-global-pin', policy: FAST, effects: [], plainOps: 1, humanEditBeforeFinalize: 'global-pin' },
   { name: 'undo-conflict-partial', policy: FAST, effects: [{ cas: true, inverse: true, script: ['IN_FLIGHT', 'APPLIED'] }, { cas: true, inverse: true, script: ['IN_FLIGHT', 'APPLIED'] }], plainOps: 2, humanOverwrite: true, undo: true },
+  { name: 'undo-conflict-force', policy: FAST, effects: [{ cas: true, inverse: true, script: ['IN_FLIGHT', 'APPLIED'] }, { cas: false, inverse: true, script: ['IN_FLIGHT', 'APPLIED'] }], plainOps: 2, humanOverwrite: true, undo: true, undoPolicy: 'FORCE_COMPENSATE', compScript: ['IN_FLIGHT', 'APPLIED'] },
+  { name: 'undo-conflict-abort', policy: FAST, effects: [{ cas: true, inverse: true, script: ['IN_FLIGHT', 'APPLIED'] }], plainOps: 2, humanOverwrite: true, undo: true, undoPolicy: 'ABORT_ON_CONFLICT' },
+  { name: 'undo-conflict-abort-plain', policy: FAST, effects: [], plainOps: 3, humanOverwrite: true, undo: true, undoPolicy: 'ABORT_ON_CONFLICT', storeHooks: true },
+  { name: 'undo-no-conflict-explicit-policy', policy: FAST, effects: [{ cas: true, inverse: true, script: ['IN_FLIGHT', 'APPLIED'] }], plainOps: 1, undo: true, undoPolicy: 'COMPENSATE_ONLY_IF_ALL_REVERTED', compScript: ['IN_FLIGHT', 'APPLIED'] },
   { name: 'undo-conflict-dependent', policy: FAST, effects: [{ cas: true, inverse: true, script: ['IN_FLIGHT', 'APPLIED'] }], plainOps: 3, undo: true, storeHooks: true },
   { name: 'default-policy-unsigned', policy: { enforceAutonomyLadder: false, requiredWitnessStages: ['L0'], enforceApprovalSignature: true }, effects: [], plainOps: 1, irreversible: true, approval: 'none' },
   { name: 'default-policy-signed', policy: { enforceAutonomyLadder: false, requiredWitnessStages: ['L0'], enforceApprovalSignature: true }, effects: [], plainOps: 1, irreversible: true, approval: 'valid' },
@@ -1547,7 +1654,12 @@ function scriptedFlows(): void {
       }
       if (spec.undo && batch) {
         run('undo-agent-forbidden', auth, { kind: 'OriginUndo', batchId: attemptId, scopeId: 's1', reason: 'flow' });
-        const undo = run('undo', HUMAN, { kind: 'OriginUndo', batchId: attemptId, scopeId: 's1', reason: 'flow' });
+        let undo = run('undo', HUMAN, { kind: 'OriginUndo', batchId: attemptId, scopeId: 's1', reason: 'flow', ...(spec.undoPolicy ? { compensationPolicy: spec.undoPolicy } : {}) });
+        if (undo.decision.reason === 'UNDO_PARTIAL_CONFLICT_APPROVAL') {
+          unblock();
+          run('undo-abort-after-pause', HUMAN, { kind: 'OriginUndo', batchId: attemptId, scopeId: 's1', reason: 'flow', compensationPolicy: 'ABORT_ON_CONFLICT' });
+          undo = run('undo-forced-after-pause', HUMAN, { kind: 'OriginUndo', batchId: attemptId, scopeId: 's1', reason: 'flow', compensationPolicy: 'FORCE_COMPENSATE' });
+        }
         for (const intent of undo.intents) {
           if (intent.kind === 'Compensate') drive(intent.compensationId, spec.compScript ?? []);
         }
@@ -1574,12 +1686,16 @@ function scriptedFlows(): void {
 
 function retentionCases(): void {
   const TTL = 1000;
-  const variants: readonly { readonly name: string; readonly batchAgeMs: number; readonly undoneEvery: number; readonly activeEvery: number; readonly orphanEffects: boolean }[] = [
+  const variants: readonly { readonly name: string; readonly batchAgeMs: number; readonly undoneEvery: number; readonly activeEvery: number; readonly orphanEffects: boolean; readonly batchCount?: number; readonly effectCount?: number }[] = [
     { name: 'all-expired', batchAgeMs: 5000, undoneEvery: 0, activeEvery: 0, orphanEffects: true },
     { name: 'none-expired', batchAgeMs: 10, undoneEvery: 0, activeEvery: 0, orphanEffects: false },
     { name: 'undone-only', batchAgeMs: 10, undoneEvery: 3, activeEvery: 0, orphanEffects: true },
     { name: 'active-effects-protect', batchAgeMs: 5000, undoneEvery: 2, activeEvery: 4, orphanEffects: true },
     { name: 'mixed', batchAgeMs: 5000, undoneEvery: 5, activeEvery: 7, orphanEffects: false },
+    { name: 'over-limit-all-expired', batchAgeMs: 5000, undoneEvery: 0, activeEvery: 0, orphanEffects: true, batchCount: 136, effectCount: 266 },
+    { name: 'over-limit-none-expired', batchAgeMs: 10, undoneEvery: 0, activeEvery: 0, orphanEffects: false, batchCount: 136, effectCount: 266 },
+    { name: 'over-limit-partly-prunable', batchAgeMs: 10, undoneEvery: 20, activeEvery: 3, orphanEffects: true, batchCount: 140, effectCount: 270 },
+    { name: 'over-limit-mixed', batchAgeMs: 5000, undoneEvery: 4, activeEvery: 9, orphanEffects: false, batchCount: 150, effectCount: 300 },
   ];
   for (const variant of variants) {
     let state = createInitialState({ enforceAutonomyLadder: false, enforceApprovalSignature: false, requiredWitnessStages: ['L0'], undoWindowTtlMs: TTL });
@@ -1615,7 +1731,9 @@ function retentionCases(): void {
 
     // A state with history exactly at the limit. The records are synthetic but have the full kernel shape.
     const binding = { diffHash: 'old-diff', scopeHash: 'old-scope', inputSnapshotHash: 'old-snap' };
-    const batches = Array.from({ length: 128 }, (_, i) => ({
+    const batchCount = variant.batchCount ?? 128;
+    const effectCount = variant.effectCount ?? 256;
+    const batches = Array.from({ length: batchCount }, (_, i) => ({
       batchId: `old-${i}`,
       attemptId: `old-${i}`,
       taskId: 't-old',
@@ -1627,9 +1745,9 @@ function retentionCases(): void {
       effectIds: [`old-eff-${i}`],
       undone: variant.undoneEvery > 0 && i % variant.undoneEvery === 0,
     }));
-    const effects: EffectRecord[] = Array.from({ length: 256 }, (_, i) => {
+    const effects: EffectRecord[] = Array.from({ length: effectCount }, (_, i) => {
       const active = variant.activeEvery > 0 && i % variant.activeEvery === 0;
-      const owner = variant.orphanEffects && i >= 128 ? `gone-${i}` : `old-${i % 128}`;
+      const owner = variant.orphanEffects && i >= batchCount ? `gone-${i}` : `old-${i % batchCount}`;
       return {
         effectId: `old-eff-${i}`,
         batchId: owner,
@@ -1665,6 +1783,141 @@ function retentionCases(): void {
 }
 
 // ---------------------------------------------------------------------------
+// Part E: time boundaries (nowMs equal to an expiry, and one millisecond around it)
+// ---------------------------------------------------------------------------
+
+function ttlBoundaryCases(): void {
+  const policy: Partial<PolicyConfig> = { enforceAutonomyLadder: false, enforceApprovalSignature: false, requiredWitnessStages: ['L0'], undoWindowTtlMs: 500 };
+  const units = { inferenceSlots: 1, witnessSlots: 1, mutationSlots: 1 };
+  const around = (t: number): [string, number][] => [['before', t - 1], ['at', t], ['after', t + 1]];
+
+  const session = (name: string) => {
+    let state = createInitialState(policy);
+    const advance = (label: string, auth: AuthContext, event: KernelEvent, nowMs: number): StepResult => {
+      const res = emit(`ttl:${name}:${label}`, state, { opId: `ttl-${lines.length}`, nowMs, auth, event });
+      state = res.state;
+      return res;
+    };
+    // A probe is evaluated on the current state and does not advance it.
+    const probe = (label: string, auth: AuthContext, event: KernelEvent, nowMs: number): StepResult =>
+      emit(`ttl:${name}:${label}`, state, { opId: `ttl-${lines.length}`, nowMs, auth, event });
+    const toVerified = (attemptId: string, op: StateOp, startMs: number, leaseTtlMs?: number): void => {
+      const auth = agent('exec-1', attemptId);
+      const scopeHash = computeScopeHash(state, 's1', 'style', startMs);
+      advance('acquire', auth, { kind: 'AcquireLease', leaseId: `lease-${attemptId}`, scopeId: 's1', classId: 'style', attemptId, units, ...(leaseTtlMs !== undefined ? { ttlMs: leaseTtlMs } : {}) }, startMs);
+      advance('open', auth, { kind: 'OpenAttempt', attemptId, taskId: 't1', toolId: 'sdk', clusterId: `c-${attemptId}`, executorId: 'exec-1', scopeId: 's1', classId: 'style', expectedScopeHash: scopeHash }, startMs + 1);
+      const lease = state.leases.find((l) => l.leaseId === `lease-${attemptId}`);
+      const sub = advance('submit', auth, { kind: 'SubmitBatch', attemptId, executorId: 'exec-1', leaseId: `lease-${attemptId}`, leaseEpoch: lease?.leaseEpoch ?? 0, expectedScopeHash: scopeHash, ops: [op], snapshot: snapshot(attemptId) }, startMs + 2);
+      const verify = sub.intents.find((i) => i.kind === 'Verify');
+      if (verify && verify.kind === 'Verify') {
+        advance('verdict', SYSTEM, { kind: 'WitnessVerdict', attemptId, verifyId: verify.verifyId, stage: verify.stage, epoch: pendingVerifyEpoch(state, attemptId) ?? state.epoch, scopeHash: verify.binding.scopeHash, inputSnapshotHash: verify.binding.inputSnapshotHash, verdict: 'PASS', cpuMs: 1, nearMissPassed: true }, startMs + 3);
+      }
+    };
+    return { advance, probe, toVerified, current: () => state };
+  };
+  const plainOp = (objectId: string, reversibility: StateOp['reversibility'] = 'REVERSIBLE'): StateOp => ({ opIndex: 0, objectId, classId: 'style', field: 'color', expectedBeforeRev: 0, beforeValue: null, afterValue: 'x', reversibility });
+
+  // Lease expiry: a lease is active while expiresAtMs > nowMs.
+  {
+    const s = session('lease');
+    const auth = agent('exec-1', 'ttl-lease');
+    const scopeHash = computeScopeHash(s.current(), 's1', 'style', 1000);
+    s.advance('acquire', auth, { kind: 'AcquireLease', leaseId: 'lease-ttl', scopeId: 's1', classId: 'style', attemptId: 'ttl-lease', ttlMs: 100, units }, 1000);
+    s.advance('open', auth, { kind: 'OpenAttempt', attemptId: 'ttl-lease', taskId: 't1', toolId: 'sdk', clusterId: 'c', executorId: 'exec-1', scopeId: 's1', classId: 'style', expectedScopeHash: scopeHash }, 1001);
+    const leaseEpoch = s.current().leases[0]?.leaseEpoch ?? 0;
+    for (const [when, now] of around(1100)) {
+      s.probe(`submit:${when}`, auth, { kind: 'SubmitBatch', attemptId: 'ttl-lease', executorId: 'exec-1', leaseId: 'lease-ttl', leaseEpoch, expectedScopeHash: scopeHash, ops: [plainOp('a')], snapshot: snapshot('ttl-lease') }, now);
+      s.probe(`renew:${when}`, auth, { kind: 'RenewLease', leaseId: 'lease-ttl', leaseEpoch, ttlMs: 50 }, now);
+      s.probe(`release:${when}`, auth, { kind: 'ReleaseLease', leaseId: 'lease-ttl', leaseEpoch }, now);
+      s.probe(`acquire-by-other:${when}`, agent('exec-2', 'ttl-other'), { kind: 'AcquireLease', leaseId: 'lease-other', scopeId: 's1', classId: 'style', attemptId: 'ttl-other', units }, now);
+      s.probe(`human-edit:${when}`, HUMAN, { kind: 'HumanEdit', scopeId: 's1', classId: 'style', objectId: 'a', field: 'color', value: when, autoPinTtlMs: 0 }, now);
+    }
+    s.probe('acquire-zero-ttl', agent('exec-2', 'ttl-zero'), { kind: 'AcquireLease', leaseId: 'lease-zero', scopeId: 's2', classId: 'style', attemptId: 'ttl-zero', ttlMs: 0, units }, 1050);
+  }
+
+  // Timed pin: a pin is active while nowMs < expiresAtMs.
+  for (const kind of ['T', 'H', 'N'] as const) {
+    const s = session(`pin-${kind}`);
+    s.advance('set-pin', HUMAN, { kind: 'SetPin', pin: { pinId: 'timed', kind, scopeId: 's1', classId: 'style', ruleId: 'r', ownerId: 'pawel', expiresAtMs: 2100, ...(kind === 'N' ? { costPenaltyMicroUnits: 4 } : {}) } }, 2000);
+    const auth = agent('exec-1', 'ttl-pin');
+    const openHash = computeScopeHash(s.current(), 's1', 'style', 2001);
+    s.advance('acquire', auth, { kind: 'AcquireLease', leaseId: 'lease-pin', scopeId: 's1', classId: 'style', attemptId: 'ttl-pin', units }, 2001);
+    s.advance('open', auth, { kind: 'OpenAttempt', attemptId: 'ttl-pin', taskId: 't1', toolId: 'sdk', clusterId: 'c', executorId: 'exec-1', scopeId: 's1', classId: 'style', expectedScopeHash: openHash }, 2002);
+    const leaseEpoch = s.current().leases[0]?.leaseEpoch ?? 0;
+    for (const [when, now] of around(2100)) {
+      for (const hashAt of ['open', 'now'] as const) {
+        const expectedScopeHash = hashAt === 'open' ? openHash : computeScopeHash(s.current(), 's1', 'style', now);
+        s.probe(`submit:${when}:hash-${hashAt}`, auth, { kind: 'SubmitBatch', attemptId: 'ttl-pin', executorId: 'exec-1', leaseId: 'lease-pin', leaseEpoch, expectedScopeHash, ops: [plainOp('a')], snapshot: snapshot('ttl-pin') }, now);
+      }
+      s.probe(`open-second:${when}`, agent('exec-2', 'ttl-pin-2'), { kind: 'OpenAttempt', attemptId: 'ttl-pin-2', taskId: 't1', toolId: 'sdk', clusterId: 'c2', executorId: 'exec-2', scopeId: 's1', classId: 'style', expectedScopeHash: computeScopeHash(s.current(), 's1', 'style', now) }, now);
+    }
+  }
+
+  // Approval expiry: an approval is valid while nowMs <= expiresAtMs.
+  for (const withEffect of [false, true]) {
+    const s = session(`approval-${withEffect ? 'effect' : 'plain'}`);
+    const op: StateOp = withEffect
+      ? { ...plainOp('pay', 'IRREVERSIBLE'), externalEffect: { effectKey: 'pay', recipientId: 'bank', supportsCas: false, actionPayload: { amount: 1 } } }
+      : plainOp('pay', 'IRREVERSIBLE');
+    s.toVerified('ttl-appr', op, 3000);
+    const attempt = s.current().activeAttempts.find((a) => a.attemptId === 'ttl-appr');
+    if (!attempt) throw new Error('ttl: the approval attempt is missing');
+    for (const [when, now] of around(3200)) {
+      s.probe(`grant:${when}`, HUMAN, { kind: 'GrantApproval', approval: signedApproval(`appr-${when}`, 'pawel', attempt, 3200, 'none') }, now);
+    }
+    s.advance('grant', HUMAN, { kind: 'GrantApproval', approval: signedApproval('appr-ttl', 'pawel', attempt, 3200, 'none') }, 3100);
+    const auth = agent('exec-1', 'ttl-appr');
+    for (const [when, now] of around(3200)) {
+      s.probe(`finalize:${when}`, auth, { kind: 'FinalizeBatch', attemptId: 'ttl-appr', approvalId: 'appr-ttl' }, now);
+    }
+    const fin = s.advance('finalize', auth, { kind: 'FinalizeBatch', attemptId: 'ttl-appr', approvalId: 'appr-ttl' }, 3150);
+    const deliver = fin.intents.find((i) => i.kind === 'Deliver');
+    if (deliver && deliver.kind === 'Deliver') {
+      for (const [when, now] of around(3200)) {
+        s.probe(`send:${when}`, SYSTEM, { kind: 'EffectTransition', effectId: deliver.effectId, outcome: 'IN_FLIGHT' }, now);
+        s.probe(`expired-before-send:${when}`, SYSTEM, { kind: 'EffectTransition', effectId: deliver.effectId, outcome: 'EXPIRED_BEFORE_SEND' }, now);
+      }
+    }
+  }
+
+  // Undo window: a batch can be undone while nowMs - committedAtMs <= undoWindowTtlMs.
+  {
+    const s = session('undo-window');
+    s.toVerified('ttl-undo', plainOp('doc'), 4000);
+    s.advance('finalize', agent('exec-1', 'ttl-undo'), { kind: 'FinalizeBatch', attemptId: 'ttl-undo' }, 4010);
+    for (const [when, now] of around(4510)) {
+      s.probe(`undo:${when}`, HUMAN, { kind: 'OriginUndo', batchId: 'ttl-undo', scopeId: 's1', reason: 'boundary' }, now);
+      s.probe(`expire:${when}`, SYSTEM, { kind: 'ExpireUndoWindow', scopeId: 's1' }, now);
+    }
+  }
+
+  // Large integers in fields that are compared, not accumulated.
+  {
+    const s = session('big-int');
+    const big = Number.MAX_SAFE_INTEGER;
+    const auth = agent('exec-1', 'ttl-big');
+    const scopeHash = computeScopeHash(s.current(), 's1', 'style', 5000);
+    s.advance('acquire', auth, { kind: 'AcquireLease', leaseId: 'lease-big', scopeId: 's1', classId: 'style', attemptId: 'ttl-big', units }, 5000);
+    s.advance('open', auth, { kind: 'OpenAttempt', attemptId: 'ttl-big', taskId: 't1', toolId: 'sdk', clusterId: 'c', executorId: 'exec-1', scopeId: 's1', classId: 'style', expectedScopeHash: scopeHash }, 5001);
+    const leaseEpoch = s.current().leases[0]?.leaseEpoch ?? 0;
+    const submit = (label: string, extra: Partial<Extract<KernelEvent, { kind: 'SubmitBatch' }>>, op: StateOp = plainOp('a')): void => {
+      s.probe(label, auth, { kind: 'SubmitBatch', attemptId: 'ttl-big', executorId: 'exec-1', leaseId: 'lease-big', leaseEpoch, expectedScopeHash: scopeHash, ops: [op], snapshot: snapshot('ttl-big'), ...extra }, 5002);
+    };
+    submit('submit:lease-epoch-max', { leaseEpoch: big });
+    submit('submit:rev-max', {}, { ...plainOp('a'), expectedBeforeRev: big });
+    submit('submit:op-index-max', {}, { ...plainOp('a'), opIndex: big });
+    submit('submit:budget-max', { budgetCpuMs: big });
+    submit('submit:cost-max', { costEstimateMicroUnits: big });
+    submit('submit:captured-at-max', { snapshot: { ...snapshot('ttl-big'), capturedAtMs: big } });
+    s.probe('renew:lease-epoch-max', auth, { kind: 'RenewLease', leaseId: 'lease-big', leaseEpoch: big }, 5002);
+    s.probe('pin:expiry-max', HUMAN, { kind: 'SetPin', pin: { pinId: 'far', kind: 'T', scopeId: 's1', classId: 'style', ruleId: 'r', ownerId: 'pawel', expiresAtMs: big } }, 5002);
+    s.probe('verdict:epoch-max', SYSTEM, { kind: 'WitnessVerdict', attemptId: 'ttl-big', verifyId: 'v', stage: 'L0', epoch: big, scopeHash, inputSnapshotHash: 'i', verdict: 'PASS', cpuMs: 0, nearMissPassed: true }, 5002);
+    s.probe('budget:zero', SYSTEM, { kind: 'RuntimeBudgetReported', scopeId: 's1', cpuMs: 0, costMicroUnits: 0 }, 5002);
+    s.probe('policy:max-bounds', HUMAN, { kind: 'PolicyUpdated', policy: { maxAttempts: big, maxCpuMs: big, maxCostMicroUnits: big, undoWindowTtlMs: big } }, 5002);
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Entry point
 // ---------------------------------------------------------------------------
 
@@ -1684,6 +1937,7 @@ function main(): void {
   edgeCases();
   scriptedFlows();
   retentionCases();
+  ttlBoundaryCases();
   const edgeCount = lines.length;
   const rng = new Rng(SEED);
   for (const ep of EPISODES) randomWalk(rng, ep);

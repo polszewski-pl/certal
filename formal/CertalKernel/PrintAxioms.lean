@@ -1,4 +1,4 @@
-import CertalKernel.Proofs
+import CertalKernel.Inductive
 
 #print axioms CertalKernel.T01
 #print axioms CertalKernel.T02
@@ -25,6 +25,11 @@ import CertalKernel.Proofs
 #print axioms CertalKernel.T23
 #print axioms CertalKernel.T24
 #print axioms CertalKernel.R01
+#print axioms CertalKernel.I01
+#print axioms CertalKernel.I02
+#print axioms CertalKernel.I03
+#print axioms CertalKernel.I04
+#print axioms CertalKernel.I05
 #print axioms CertalKernel.V01
 #print axioms CertalKernel.V02
 #print axioms CertalKernel.V03

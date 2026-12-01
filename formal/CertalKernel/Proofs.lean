@@ -139,9 +139,9 @@ private theorem commit_conflict_ne_allow {p sa : KernelState} {env : EventEnvelo
 -- Helper: OriginUndo and EffectTransition preserve HALTED
 
 private theorem handleOriginUndo_preserves_halted
-    (p sa : KernelState) (env : EventEnvelope) (ph bid sid rsn : String) (o : KernelOracle)
+    (p sa : KernelState) (env : EventEnvelope) (ph bid sid rsn : String) (pol : CompensationPolicy) (o : KernelOracle)
     (hp : p.taskStatus = .HALTED) (hsa : sa.taskStatus = .HALTED) :
-    (handleOriginUndo p sa env ph bid sid rsn o).state.taskStatus = .HALTED := by
+    (handleOriginUndo p sa env ph bid sid rsn pol o).state.taskStatus = .HALTED := by
   unfold handleOriginUndo
   cases hhum : env.auth.origin.isHuman with
   | false =>
@@ -164,8 +164,9 @@ private theorem handleOriginUndo_preserves_halted
               · simp only [hirr, Bool.false_eq_true, ↓reduceIte]
                 by_cases hact : (p.effects.any (fun e => e.batchId == batch.batchId && isActiveEffectStatus e.status)) = true
                 · simp only [hact, ↓reduceIte, commitEntry_taskStatus]; exact hsa
-                · simp only [hact, Bool.false_eq_true, ↓reduceIte, commitEntry_taskStatus]
-                  split <;> simp [hp, pauseUnlessHalted_halted]
+                · simp only [hact, Bool.false_eq_true, ↓reduceIte]
+                  repeat' split
+                  all_goals simp [commitEntry_taskStatus, hsa, hp, pauseUnlessHalted_halted]
 
 private theorem handleEffectTransition_preserves_halted
     (p sa : KernelState) (env : EventEnvelope) (ph eid : String)
@@ -515,9 +516,9 @@ theorem T01 : T01_stmt := by
                   simp only [hH, Bool.not_true, Bool.and_false, Bool.false_eq_true, ↓reduceIte,
                     hNotHum, Bool.not_false, commitEntry_taskStatus]
                   exact recordFailStreak_halted _ _ hsa
-              | OriginUndo bid sc rsn =>
+              | OriginUndo bid sc rsn pol =>
                   simp only [hH, Bool.not_true, Bool.and_false, Bool.false_eq_true, ↓reduceIte]
-                  exact handleOriginUndo_preserves_halted s _ env _ bid sc rsn o hs hsa
+                  exact handleOriginUndo_preserves_halted s _ env _ bid sc rsn pol o hs hsa
               | ExpireUndoWindow evScope =>
                   simp only [hH, Bool.not_true, Bool.and_false, Bool.false_eq_true, ↓reduceIte]
                   split
@@ -549,9 +550,9 @@ theorem T01 : T01_stmt := by
                   simp only [hH, Bool.not_true, Bool.and_false, Bool.false_eq_true, ↓reduceIte,
                     hNotHum, Bool.not_false, commitEntry_taskStatus]
                   exact recordFailStreak_halted _ _ hs
-              | OriginUndo bid sc rsn =>
+              | OriginUndo bid sc rsn pol =>
                   simp only [hH, Bool.not_true, Bool.and_false, Bool.false_eq_true, ↓reduceIte]
-                  exact handleOriginUndo_preserves_halted s s env _ bid sc rsn o hs hs
+                  exact handleOriginUndo_preserves_halted s s env _ bid sc rsn pol o hs hs
               | ExpireUndoWindow evScope =>
                   simp only [hH, Bool.not_true, Bool.and_false, Bool.false_eq_true, ↓reduceIte]
                   split
@@ -1169,9 +1170,62 @@ theorem T11 : T11_stmt := by
                 simp [hblk, hbh, hbt, commitEntry_decision]
                 exact recordConflictStreak_ne_allow _ _
 
+private theorem recordFailStreak_pins (s : KernelState) (r : String) :
+    (recordFailStreak s r).1.pins = s.pins := rfl
+
+private theorem touchesForeignPin_of_mem (pins : List PinPolicy) (p : PinPolicy) (pinId actor : String)
+    (hp : p ∈ pins) (hid : p.pinId = pinId) (hk : p.kind = .H ∨ p.kind = .T) :
+    touchesForeignPin pins pinId actor = true := by
+  unfold touchesForeignPin
+  rw [List.any_eq_true]
+  refine ⟨p, hp, ?_⟩
+  have hkN : (p.kind != PinKind.N) = true := by
+    rcases hk with h | h <;> rw [h] <;> decide
+  simp [hid, hkN]
+
+private theorem mem_insertByKey_of {α : Type} (k : α → String) (a : α) (l : List α) (z : α)
+    (h : z = a ∨ z ∈ l) : z ∈ insertByKey k a l := by
+  induction l with
+  | nil =>
+      rcases h with h | h
+      · simp [insertByKey, h]
+      · cases h
+  | cons y ys ih =>
+      unfold insertByKey
+      split
+      · rcases h with h | h
+        · simp [h]
+        · exact List.mem_cons_of_mem _ h
+      · rcases h with h | h
+        · exact List.mem_cons_of_mem _ (ih (Or.inl h))
+        · rcases List.mem_cons.mp h with h' | h'
+          · simp [h']
+          · exact List.mem_cons_of_mem _ (ih (Or.inr h'))
+
+private theorem mem_sortByKey_of_mem {α : Type} (k : α → String) (l : List α) (z : α)
+    (h : z ∈ l) : z ∈ sortByKey k l := by
+  induction l with
+  | nil => cases h
+  | cons y ys ih =>
+      unfold sortByKey
+      rcases List.mem_cons.mp h with h' | h'
+      · exact mem_insertByKey_of k _ _ _ (Or.inl h')
+      · exact mem_insertByKey_of k _ _ _ (Or.inr (ih h'))
+
+private theorem pinId_ne_of_not_foreign (pins : List PinPolicy) (p : PinPolicy) (pinId actor : String)
+    (hp : p ∈ pins) (hk : p.kind = .H ∨ p.kind = .T)
+    (htf : touchesForeignPin pins pinId actor = false) :
+    (p.pinId != pinId) = true := by
+  cases hpe : (p.pinId == pinId) with
+  | false => simp [bne, hpe]
+  | true =>
+      have h := touchesForeignPin_of_mem pins p pinId actor hp (by simpa using hpe) hk
+      rw [htf] at h
+      cases h
+
 theorem T12 : T12_stmt := by
   intro s env o hval hlu hnh
-  constructor
+  refine ⟨?_, ?_, ?_, ?_⟩
   · intro pin hev hkind
     unfold step
     simp only [hval, hlu, hev, hnh, Bool.not_false]
@@ -1183,7 +1237,7 @@ theorem T12 : T12_stmt := by
         · simp only [commitEntry_applied, commitEntry_pins]; split <;> simp
         · have hNotN : (pin.kind != PinKind.N) = true := by
             rcases hkind with hk | hk <;> rw [hk] <;> decide
-          simp only [hNotN, ↓reduceIte, commitEntry_applied, commitEntry_pins]
+          simp only [hNotN, Bool.true_or, Bool.true_and, ↓reduceIte, commitEntry_applied, commitEntry_pins]
           unfold recordFailStreak; dsimp only
           by_cases hred : env.dp1RedactedCount > 0 <;> simp [hred, commitEntry_applied, commitEntry_pins]
   · intro pinId evScope reason hev hkind
@@ -1201,12 +1255,54 @@ theorem T12 : T12_stmt := by
               have hmem := List.mem_of_find?_eq_some hf
               have hpid : target.pinId = pinId := by
                 have h := List.find?_some hf; simpa [BEq.beq] using h
-              have hkTarget := hkind target hmem hpid
-              have hHT : (target.kind == PinKind.H || target.kind == PinKind.T) = true := by
-                rcases hkTarget with hk | hk <;> rw [hk] <;> decide
-              simp only [hf, hHT, Bool.true_and, ↓reduceIte, commitEntry_applied, commitEntry_pins]
+              have hT := touchesForeignPin_of_mem s.pins target pinId env.auth.origin.actorId hmem hpid (hkind target hmem hpid)
+              simp only [hf, hT, Bool.true_and, ↓reduceIte, commitEntry_applied, commitEntry_pins]
               unfold recordFailStreak; dsimp only
               by_cases hred : env.dp1RedactedCount > 0 <;> simp [hred, commitEntry_applied, commitEntry_pins]
+  · intro pin hev p hp hk
+    unfold step
+    simp only [hval, hlu, hev, hnh, Bool.not_false]
+    split
+    · simp only [commitEntry_pins]; split <;> exact hp
+    · split
+      · simp only [commitEntry_pins]; split <;> exact hp
+      · split
+        · simp only [commitEntry_pins]; split <;> exact hp
+        · cases htf : touchesForeignPin s.pins pin.pinId env.auth.origin.actorId with
+          | true =>
+              simp only [htf, Bool.or_true, Bool.true_and, ↓reduceIte, commitEntry_pins, recordFailStreak_pins]
+              split <;> exact hp
+          | false =>
+              have hne := pinId_ne_of_not_foreign s.pins p pin.pinId env.auth.origin.actorId hp hk htf
+              simp only [htf, Bool.or_false, Bool.true_and]
+              split
+              · simp only [commitEntry_pins, recordFailStreak_pins]; split <;> exact hp
+              · simp only [commitEntry_pins]
+                apply mem_sortByKey_of_mem
+                apply List.mem_append_left
+                rw [List.mem_filter]
+                exact ⟨hp, by simpa using hne⟩
+  · intro pinId evScope reason hev p hp hk
+    unfold step
+    simp only [hval, hlu, hev, hnh, Bool.not_false]
+    split
+    · simp only [commitEntry_pins]; split <;> exact hp
+    · split
+      · simp only [commitEntry_pins]; split <;> exact hp
+      · split
+        · simp only [commitEntry_pins]; split <;> exact hp
+        · cases hf : s.pins.find? (fun p => p.pinId == pinId) with
+          | none => simp only [hf, commitEntry_pins]; split <;> exact hp
+          | some target =>
+              cases htf : touchesForeignPin s.pins pinId env.auth.origin.actorId with
+              | true =>
+                  simp only [hf, htf, Bool.true_and, ↓reduceIte, commitEntry_pins, recordFailStreak_pins]
+                  split <;> exact hp
+              | false =>
+                  have hne := pinId_ne_of_not_foreign s.pins p pinId env.auth.origin.actorId hp hk htf
+                  simp only [hf, htf, Bool.true_and, Bool.false_eq_true, ↓reduceIte, commitEntry_pins]
+                  rw [List.mem_filter]
+                  exact ⟨hp, by simpa using hne⟩
 
 theorem T13 : T13_stmt := by
   intro s reason
@@ -1429,8 +1525,12 @@ theorem T17 : T17_stmt := by
             rw [if_pos hUnkCond]
             simp only [commitEntry_decision]; exact recordFailStreak_ne_allow _ _
 
-theorem T18 : T18_stmt := by
-  intro s env o effId out rec rOpt hev _ i hi
+/-- `EffectTransition` emits no `Deliver` intent, whatever the status of the effect. -/
+theorem effectTransition_no_deliver (s : KernelState) (env : EventEnvelope) (o : KernelOracle)
+    (effId : String) (out : EffectOutcome) (rec : Bool) (rOpt : Option String)
+    (hev : env.event = .EffectTransition effId out rec rOpt) :
+    ∀ i ∈ (step s env o).intents, i.isDeliver = false := by
+  intro i hi
   unfold step at hi
   cases hval : validateEnvelopeShape env with
   | some _ => simp [hval] at hi
@@ -1448,6 +1548,10 @@ theorem T18 : T18_stmt := by
           · simp [hclk, commitEntry_intents, sortIntents_nil] at hi
           · simp only [hclk, ↓reduceIte, hev, Bool.not_true, Bool.and_false, Bool.false_eq_true] at hi
             exact handleEffectTransition_no_deliver _ _ _ _ effId out rec rOpt o i hi
+
+theorem T18 : T18_stmt := by
+  intro s env o effId out rec rOpt hev _
+  exact effectTransition_no_deliver s env o effId out rec rOpt hev
 
 theorem T19 : T19_stmt := by
   intro s env o effId rec rOpt eff hval hlu hclk hsys hfind hstat hnotrec hev
@@ -1500,14 +1604,14 @@ theorem T20 : T20_stmt := by
   rw [heq]
 
 private theorem handleOriginUndo_applied_slots
-    (p sa : KernelState) (env : EventEnvelope) (ph bid sid rsn : String) (batch : CommittedBatchRecord)
-    (k : SlotKey) (o : KernelOracle)
+    (p sa : KernelState) (env : EventEnvelope) (ph bid sid rsn : String) (pol : CompensationPolicy)
+    (batch : CommittedBatchRecord) (k : SlotKey) (o : KernelOracle)
     (hfind : p.batches.find? (fun b => b.batchId == bid) = some batch)
-    (happ : (handleOriginUndo p sa env ph bid sid rsn o).logEntry.map LogEntry.applied = some true)
+    (happ : (handleOriginUndo p sa env ph bid sid rsn pol o).logEntry.map LogEntry.applied = some true)
     (hcond : (match lookupSlot p.slots k with | some sv => sv.batchId ≠ some batch.batchId | none => True) ∨
              (∀ op ∈ batch.ops, mkSlotKey batch.scopeId op.classId op.objectId op.field = k →
                (o.checkUndoDependencies p batch.batchId op.objectId op.field op.beforeValue).blocked = true)) :
-    lookupSlot (handleOriginUndo p sa env ph bid sid rsn o).state.slots k = lookupSlot p.slots k := by
+    lookupSlot (handleOriginUndo p sa env ph bid sid rsn pol o).state.slots k = lookupSlot p.slots k := by
   unfold handleOriginUndo at happ ⊢
   cases hhum : env.auth.origin.isHuman
   · simp [hhum, commitEntry_applied] at happ
@@ -1523,15 +1627,22 @@ private theorem handleOriginUndo_applied_slots
         · simp only [hirr, Bool.false_eq_true, ↓reduceIte] at happ ⊢
           by_cases hact : (p.effects.any (fun e => e.batchId == batch.batchId && isActiveEffectStatus e.status)) = true
           · simp [hact, commitEntry_applied] at happ
-          · simp only [hact, Bool.false_eq_true, ↓reduceIte, commitEntry_slots] at happ ⊢
-            apply applyUndoOps_preserves_slot p batch env.auth.origin o k batch.ops.reverse p.slots
-            rcases hcond with h1 | h2
-            · exact Or.inl h1
-            · right; intro op hop hk; exact h2 op (List.mem_reverse.mp hop) hk
+          · simp only [hact, Bool.false_eq_true, ↓reduceIte] at happ ⊢
+            split at happ
+            · simp [commitEntry_applied] at happ
+            · rename_i hAbort
+              split at happ
+              · simp [commitEntry_applied] at happ
+              · rename_i hPause
+                simp only [hAbort, hPause, ↓reduceIte, commitEntry_slots]
+                apply applyUndoOps_preserves_slot p batch env.auth.origin o k batch.ops.reverse p.slots
+                rcases hcond with h1 | h2
+                · exact Or.inl h1
+                · right; intro op hop hk; exact h2 op (List.mem_reverse.mp hop) hk
 
 theorem T21 : T21_stmt := by
   constructor
-  · intro s env o bid sid reason batch hval hlu hclk hhum hev hfind hundone hwin hrev hact
+  · intro s env o bid sid reason pol batch hval hlu hclk hhum hev hfind hundone hwin hrev hact
     unfold step
     have hnotclk : ¬(env.nowMs < s.lastNowMs) := by omega
     simp only [hval, hlu, hnotclk, ↓reduceIte, hev, Bool.not_true, Bool.and_false, Bool.false_eq_true]
@@ -1548,13 +1659,13 @@ theorem T21 : T21_stmt := by
       rcases hact with ⟨e, heMem, heBid, heAct⟩
       exact ⟨e, heMem, by simp [heBid, heAct, BEq.beq]⟩
     simp [hundone, hnotWin, hnotIrrev, hHasAct, commitEntry_applied, commitEntry_decision]
-  · intro s env o bid sid reason batch k hval hlu hev hfind happ hcond
+  · intro s env o bid sid reason pol batch k hval hlu hev hfind happ hcond
     unfold step at happ ⊢
     simp only [hval, hlu] at happ ⊢
     by_cases hclk : env.nowMs < s.lastNowMs
     · simp [hclk, commitEntry_applied] at happ
     · simp only [hclk, ↓reduceIte, hev, Bool.not_true, Bool.and_false, Bool.false_eq_true] at happ ⊢
-      exact handleOriginUndo_applied_slots s _ env _ bid sid reason batch k o hfind happ hcond
+      exact handleOriginUndo_applied_slots s _ env _ bid sid reason pol batch k o hfind happ hcond
 
 theorem T22 : T22_stmt := by
   intro s env o hval hlu hclk
@@ -1580,7 +1691,7 @@ theorem T22 : T22_stmt := by
   · intro hnotHum hEv
     unfold step
     simp only [hval, hlu, hnotclk, ↓reduceIte]
-    rcases hEv with ⟨sc, cl, ob, fd, v, p, t, hev⟩ | ⟨sc, r, hev⟩ | ⟨sc, ea, ec, em, hev⟩ | ⟨sc, r, hev⟩ | ⟨appr, hev⟩ | ⟨bid, sc, r, hev⟩
+    rcases hEv with ⟨sc, cl, ob, fd, v, p, t, hev⟩ | ⟨sc, r, hev⟩ | ⟨sc, ea, ec, em, hev⟩ | ⟨sc, r, hev⟩ | ⟨appr, hev⟩ | ⟨bid, sc, r, pol, hev⟩
     · rw [hev]; dsimp only
       split; simp [commitEntry_applied]
       split; simp [commitEntry_applied]
@@ -1834,7 +1945,8 @@ private theorem preWitness_of_inv
       Bool.not_false, Bool.not_true, Bool.false_eq_true, Bool.and_true, Bool.true_and, ↓reduceIte]
     rfl
   have hvS : validateEnvelopeShape (envS n) = none := by
-    simp only [validateEnvelopeShape, envS, nonEmpty, originValid, hOp2Ne, htNe,
+    simp only [validateEnvelopeShape, envS, nonEmpty, originValid, hOp2Ne, htNe, opValid, optNonEmpty,
+      List.all_cons, List.all_nil,
       Bool.not_false, Bool.not_true, Bool.false_eq_true, Bool.and_true, Bool.true_and, ↓reduceIte]
     rfl
   have hvW : validateEnvelopeShape (envW n) = none := by
@@ -2658,7 +2770,7 @@ theorem V03 : V03_stmt := by
     (mkSlotKey "s1" "c1" "doc" "f2", { objectId := "doc", classId := "c1", field := "f2", rev := 2, value := "\"z\"", owner := humOrig, batchId := none })
   let s0 : KernelState := { createInitialState DEFAULT_POLICY dummyOracle with slots := [sl1, sl2], batches := [batch] }
   let hAuth : AuthContext := { origin := humOrig, roles := ["op"], authMethod := "ses" }
-  let envUndo : EventEnvelope := { opId := "u-1", nowMs := 20, auth := hAuth, event := .OriginUndo "b-1" "s1" "undo" }
+  let envUndo : EventEnvelope := { opId := "u-1", nowMs := 20, auth := hAuth, event := .OriginUndo "b-1" "s1" "undo" .COMPENSATE_ONLY_IF_ALL_REVERTED }
   refine ⟨dummyOracle, s0, envUndo, "b-1", "s1", "f1", "f2", by decide, rfl, rfl, ?_⟩
   have hur : (step s0 envUndo dummyOracle).undoReport = some
       {

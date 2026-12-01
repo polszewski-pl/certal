@@ -326,7 +326,7 @@ def step (state : KernelState) (envelope : EventEnvelope) (o : KernelOracle) : S
               state.taskStatus == .HALTED &&
               !(match ev with
                 | .HumanReset _ _ => true
-                | .OriginUndo _ _ _ => true
+                | .OriginUndo _ _ _ _ => true
                 | .ExpireUndoWindow _ => true
                 | .EffectTransition _ _ _ _ => true
                 | .PolicyUpdated _ _ => isHuman
@@ -341,11 +341,11 @@ def step (state : KernelState) (envelope : EventEnvelope) (o : KernelOracle) : S
                   | .HumanHalt _ _ => true
                   | .HumanReset _ _ => true
                   | .HumanEdit _ _ _ _ _ _ _ => true
-                  | .SetPin _ => true
-                  | .RemovePin _ _ _ => true
+                  | .SetPin _ => isHuman
+                  | .RemovePin _ _ _ => isHuman
                   | .GrantApproval _ => true
                   | .CancelAttempt _ _ => true
-                  | .OriginUndo _ _ _ => true
+                  | .OriginUndo _ _ _ _ => true
                   | .ExpireUndoWindow _ => true
                   | .EffectTransition _ _ _ _ => true
                   | .PolicyUpdated _ _ => isHuman
@@ -422,7 +422,8 @@ def step (state : KernelState) (envelope : EventEnvelope) (o : KernelOracle) : S
                       commitEntry state nextState envelope payloadHash true { code := .ALLOW, reason := "HUMAN_EDIT_APPLIED" } [] evScope evClass none EMPTY_SNAPSHOT_HASH o
 
                 | .SetPin pin =>
-                    if !isHuman && pin.kind != .N then
+                    if !isHuman && (pin.kind != .N || pin.ownerId != origin.actorId ||
+                        touchesForeignPin state.pins pin.pinId origin.actorId) then
                       let (nextState, decision) := recordFailStreak stateAfterRedact "FORBIDDEN_PIN_OP"
                       commitEntry state nextState envelope payloadHash false decision [] scopeId classId none EMPTY_SNAPSHOT_HASH o
                     else
@@ -446,7 +447,7 @@ def step (state : KernelState) (envelope : EventEnvelope) (o : KernelOracle) : S
                     | none =>
                         commitEntry state stateAfterRedact envelope payloadHash false { code := .REJECT, reason := "PIN_NOT_FOUND" } [] evScope "*" none EMPTY_SNAPSHOT_HASH o
                     | some target =>
-                        if !isHuman && (target.kind == .H || target.kind == .T) then
+                        if !isHuman && touchesForeignPin state.pins pinId origin.actorId then
                           let (nextState, decision) := recordFailStreak stateAfterRedact "FORBIDDEN_PIN_OP"
                           commitEntry state nextState envelope payloadHash false decision [] evScope target.classId none EMPTY_SNAPSHOT_HASH o
                         else
@@ -933,8 +934,8 @@ def step (state : KernelState) (envelope : EventEnvelope) (o : KernelOracle) : S
                 | .EffectTransition effId outcome recovered reasonOpt =>
                     handleEffectTransition state stateAfterRedact envelope payloadHash effId outcome recovered reasonOpt o
 
-                | .OriginUndo batchId evScope reason =>
-                    handleOriginUndo state stateAfterRedact envelope payloadHash batchId evScope reason o
+                | .OriginUndo batchId evScope reason policy =>
+                    handleOriginUndo state stateAfterRedact envelope payloadHash batchId evScope reason policy o
 
                 | .ExpireUndoWindow evScope =>
                     if !isHuman && !isSystem then

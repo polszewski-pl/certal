@@ -183,7 +183,12 @@ abbrev T12_stmt : Prop :=
      (∀ pinId evScope reason, env.event = .RemovePin pinId evScope reason →
         (∀ p ∈ s.pins, p.pinId = pinId → p.kind = .H ∨ p.kind = .T) →
         (step s env o).logEntry.map LogEntry.applied = some false ∧
-        (step s env o).state.pins = s.pins))
+        (step s env o).state.pins = s.pins) ∧
+     -- No SetPin and no RemovePin from a non-human origin removes or changes an existing hard or timed pin.
+     (∀ pin, env.event = .SetPin pin →
+        ∀ p ∈ s.pins, (p.kind = .H ∨ p.kind = .T) → p ∈ (step s env o).state.pins) ∧
+     (∀ pinId evScope reason, env.event = .RemovePin pinId evScope reason →
+        ∀ p ∈ s.pins, (p.kind = .H ∨ p.kind = .T) → p ∈ (step s env o).state.pins))
 
 abbrev T13_stmt : Prop :=
   ∀ (s : KernelState) (reason : String),
@@ -293,12 +298,12 @@ abbrev T20_stmt : Prop :=
 
 abbrev T21_stmt : Prop :=
   (∀ (s : KernelState) (env : EventEnvelope) (o : KernelOracle)
-    (bid sid reason : String) (batch : CommittedBatchRecord),
+    (bid sid reason : String) (pol : CompensationPolicy) (batch : CommittedBatchRecord),
     validateEnvelopeShape env = none →
     lookupOp s env o = none →
     env.nowMs ≥ s.lastNowMs →
     env.auth.origin.isHuman = true →
-    env.event = .OriginUndo bid sid reason →
+    env.event = .OriginUndo bid sid reason pol →
     s.batches.find? (fun b => b.batchId == bid) = some batch →
     batch.undone = false →
     env.nowMs - batch.committedAtMs ≤ s.policy.undoWindowTtlMs →
@@ -307,10 +312,10 @@ abbrev T21_stmt : Prop :=
     let r := step s env o
     r.logEntry.map LogEntry.applied = some false ∧ r.decision.code = .PAUSE) ∧
   (∀ (s : KernelState) (env : EventEnvelope) (o : KernelOracle)
-    (bid sid reason : String) (batch : CommittedBatchRecord) (k : SlotKey),
+    (bid sid reason : String) (pol : CompensationPolicy) (batch : CommittedBatchRecord) (k : SlotKey),
     validateEnvelopeShape env = none →
     lookupOp s env o = none →
-    env.event = .OriginUndo bid sid reason →
+    env.event = .OriginUndo bid sid reason pol →
     s.batches.find? (fun b => b.batchId == bid) = some batch →
     (step s env o).logEntry.map LogEntry.applied = some true →
     ((match lookupSlot s.slots k with | some sv => sv.batchId ≠ some batch.batchId | none => True) ∨
@@ -334,7 +339,7 @@ abbrev T22_stmt : Prop :=
          (∃ sc ea ec em, env.event = .HumanResume sc ea ec em) ∨
          (∃ sc r, env.event = .HumanReset sc r) ∨
          (∃ appr, env.event = .GrantApproval appr) ∨
-         (∃ bid sc r, env.event = .OriginUndo bid sc r)) →
+         (∃ bid sc r pol, env.event = .OriginUndo bid sc r pol)) →
         (step s env o).logEntry.map LogEntry.applied = some false) ∧
      (∀ appr, env.event = .GrantApproval appr → appr.humanId ≠ env.auth.origin.actorId →
         (step s env o).logEntry.map LogEntry.applied = some false))
@@ -425,7 +430,7 @@ abbrev V02_stmt : Prop :=
 abbrev V03_stmt : Prop :=
   ∃ (o : KernelOracle) (s0 : KernelState) (envUndo : EventEnvelope) (bid sid : String) (f1 f2 : String),
     f1 ≠ f2 ∧
-    envUndo.event = .OriginUndo bid sid "undo" ∧
+    envUndo.event = .OriginUndo bid sid "undo" .COMPENSATE_ONLY_IF_ALL_REVERTED ∧
     let r := step s0 envUndo o
     r.decision.code = .ALLOW ∧
     (∃ ur, r.undoReport = some ur ∧
