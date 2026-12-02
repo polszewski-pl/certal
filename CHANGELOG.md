@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.1.3
+
+Fixes from an audit of 0.1.2. The kernel and the Lean model are unchanged.
+
+### Security
+
+- A start checked the policy and the operator keys of a changed manifest and nothing else, so an edited manifest could bring a new deliver command that ran after a restart. The first start now records a fingerprint of the whole manifest in the operator home, and a start with another manifest is refused until the operator runs `certal accept-manifest`.
+- The text that a deliver or preflight command printed on a refusal was written to the log. An error message of an external system could carry an API key there. Only a reason code in capitals is kept.
+- The approval webhook must be `https`, or `http` on this machine.
+
+### Changed
+
+- `certal init` adds `.certal/` to `.gitignore`.
+- New command `certal accept-manifest`.
+
+### Upgrade
+
+- A project that ran on an earlier version records its current manifest at the first start on 0.1.3. Check `certal.json` before that start.
+- A deliver or preflight command that explained a refusal in a sentence on stderr now gives `REFUSED_BY_COMMAND` or `PREFLIGHT_EXIT_<code>`. Start stderr with a word in capitals to name the reason.
+
 ## 0.1.2
 
 Fixes from an audit of 0.1.1. The kernel and the Lean model are unchanged.

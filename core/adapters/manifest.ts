@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import { patternProblem } from './file-watcher.ts';
 import path from 'node:path';
@@ -244,6 +245,10 @@ export function validateManifest(raw: unknown, label = MANIFEST_FILE): string[] 
     const a = raw.approvals;
     if (!isRecord(a) || (a.channel !== 'local-cli' && a.channel !== 'webhook')) bad('"approvals.channel" must be "local-cli" or "webhook"');
     else if (a.channel === 'webhook' && !isText(a.url)) bad('"approvals.url" is required for the webhook channel');
+    else if (a.channel === 'webhook') {
+      const problem = webhookUrlProblem(a.url as string);
+      if (problem) bad(`"approvals.url" ${problem}`);
+    }
   }
   return problems;
 }
@@ -495,4 +500,57 @@ export function policyDifference(current: PolicyConfig, next: Partial<PolicyConf
 export function pinnedScopeIds(manifest: { readonly scopes: readonly ManifestScope[]; readonly pins: readonly ManifestPin[] }): ReadonlySet<string> {
   if (manifest.pins.some((pin) => pin.scopeId === '*')) return new Set(manifest.scopes.map((s) => s.id));
   return new Set(manifest.pins.map((pin) => pin.scopeId));
+}
+
+/**
+ * An approval request carries a summary of the change, so it must not travel in clear text over a
+ * network. `https` is accepted for any host, `http` only for this machine.
+ */
+function webhookUrlProblem(text: string): string | null {
+  let url: URL;
+  try {
+    url = new URL(text);
+  } catch {
+    return 'is not a URL';
+  }
+  if (url.username !== '' || url.password !== '') return 'must not carry a user name or a password';
+  if (url.protocol === 'https:') return null;
+  if (url.protocol === 'http:' && ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname)) return null;
+  return 'must be an https URL, or an http URL of this machine (127.0.0.1, localhost or [::1])';
+}
+
+/** Canonical text of a JSON value: object keys in order, no layout. */
+function canonical(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`;
+  if (value !== null && typeof value === 'object') {
+    const record = value as Record<string, unknown>;
+    return `{${Object.keys(record).filter((k) => record[k] !== undefined).sort().map((k) => `${JSON.stringify(k)}:${canonical(record[k])}`).join(',')}}`;
+  }
+  return JSON.stringify(value) ?? 'null';
+}
+
+export interface ManifestFingerprint {
+  /** Hash of everything the manifest declares. */
+  readonly hash: string;
+  /** One hash per top-level section, to tell which part changed. */
+  readonly sections: Readonly<Record<string, string>>;
+}
+
+/**
+ * A fingerprint of what a resolved manifest declares: policy, scopes, pins, tools with their
+ * commands, witness stages, the approval channel, the operator and the rest. The layout of the
+ * file and the place of the project on the disk do not count.
+ */
+export function manifestFingerprint(manifest: ResolvedManifest): ManifestFingerprint {
+  const sections: Record<string, string> = {};
+  for (const [name, value] of Object.entries(manifest)) {
+    if (name === 'baseDir' || name === 'stateDir' || name === 'sources') continue;
+    sections[name] = createHash('sha256').update(canonical(value)).digest('hex');
+  }
+  return { hash: createHash('sha256').update(canonical(sections)).digest('hex'), sections };
+}
+
+/** The names of the sections in which two fingerprints differ. */
+export function changedSections(before: ManifestFingerprint, after: ManifestFingerprint): string[] {
+  return [...new Set([...Object.keys(before.sections), ...Object.keys(after.sections)])].filter((name) => before.sections[name] !== after.sections[name]).sort();
 }

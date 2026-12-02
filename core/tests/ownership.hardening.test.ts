@@ -12,6 +12,9 @@ import { main } from '../cli/main.ts';
 import { CertalHost } from '../mcp/host.ts';
 import { McpGateway } from '../mcp/server.ts';
 
+// What a host keeps outside the project goes to a directory of this test run, not to the home of the developer.
+process.env.CERTAL_HOME ??= fs.mkdtempSync(path.join(os.tmpdir(), 'certal-test-home-'));
+
 const repoRoot = path.resolve(import.meta.dirname, '..', '..');
 
 function project(manifest: Record<string, unknown>): { readonly dir: string; readonly home: string } {

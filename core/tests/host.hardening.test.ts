@@ -5,10 +5,13 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { CommandWitness, createCommandPreflight } from '../adapters/commands.ts';
 import { HumanFileWatcher } from '../adapters/file-watcher.ts';
-import { ManifestError, loadManifest, validateManifest } from '../adapters/manifest.ts';
+import { ManifestError, loadManifest, manifestFingerprint, validateManifest } from '../adapters/manifest.ts';
 import { ensureOperatorKey } from '../adapters/operator-auth.ts';
-import { CertalHost, HostBusyError } from '../mcp/host.ts';
+import { CertalHost, HostBusyError, writeManifestPin } from '../mcp/host.ts';
 import type { OutboxRecord } from '../runtime/index.ts';
+
+// What a host keeps outside the project goes to a directory of this test run, not to the home of the developer.
+process.env.CERTAL_HOME ??= fs.mkdtempSync(path.join(os.tmpdir(), 'certal-test-home-'));
 
 const node = process.execPath;
 
@@ -26,7 +29,15 @@ function project(extra: Record<string, unknown> = {}): { readonly dir: string; r
     witness: { L0: { builtin: 'accept', budgetCpuMs: 1000, requireNearMiss: false } },
     ...extra,
   };
-  const write = (next: Record<string, unknown>): void => fs.writeFileSync(path.join(dir, 'certal.json'), JSON.stringify(next));
+  // An edit of the manifest is accepted by the operator here. The tests below check what a start refuses even then.
+  const write = (next: Record<string, unknown>): void => {
+    fs.writeFileSync(path.join(dir, 'certal.json'), JSON.stringify(next));
+    try {
+      writeManifestPin(dir, manifestFingerprint(loadManifest(dir)));
+    } catch {
+      // A manifest that does not load is refused before the fingerprint matters.
+    }
+  };
   write(manifest);
   return { dir, manifest, write };
 }

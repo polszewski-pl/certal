@@ -41,8 +41,20 @@ export function operatorKeyPath(): string {
  * the token of another agent there.
  */
 export function agentTokenDir(projectDir: string): string {
-  const id = createHash('sha256').update(path.resolve(projectDir)).digest('hex').slice(0, 16);
-  return path.join(operatorHome(), 'run', id, 'agents');
+  return path.join(operatorHome(), 'run', projectId(projectDir), 'agents');
+}
+
+/** A short id of a project directory, for the files that the operator home keeps about it. */
+export function projectId(projectDir: string): string {
+  return createHash('sha256').update(path.resolve(projectDir)).digest('hex').slice(0, 16);
+}
+
+/**
+ * File that records which manifest the operator last accepted for a project. It is in the
+ * operator home, so a process that can only write the project cannot change it.
+ */
+export function manifestPinPath(projectDir: string): string {
+  return path.join(operatorHome(), 'manifests', `${projectId(projectDir)}.json`);
 }
 
 export function keyIdOf(publicKeyPem: string): string {
