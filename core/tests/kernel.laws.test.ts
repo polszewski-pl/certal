@@ -106,6 +106,10 @@ function runAttemptThroughWitness(
 ): { state: KernelState; nowMs: number } {
   let state = initialState;
   let now = opts.nowStart ?? 1000;
+  const tick = (): number => {
+    now += 10;
+    return now;
+  };
   const scopeId = opts.scopeId ?? 's1';
   const classId = opts.classId ?? 'style';
   const execId = opts.executorId ?? 'exec-1';
@@ -114,7 +118,7 @@ function runAttemptThroughWitness(
 
   let res = frozenStep(state, {
     opId: `${opts.attemptId}:lease`,
-    nowMs: (now += 10),
+    nowMs: tick(),
     auth,
     event: {
       kind: 'AcquireLease',
@@ -131,7 +135,7 @@ function runAttemptThroughWitness(
 
   res = frozenStep(state, {
     opId: `${opts.attemptId}:open`,
-    nowMs: (now += 10),
+    nowMs: tick(),
     auth,
     event: {
       kind: 'OpenAttempt',
@@ -150,7 +154,7 @@ function runAttemptThroughWitness(
 
   res = frozenStep(state, {
     opId: `${opts.attemptId}:submit`,
-    nowMs: (now += 10),
+    nowMs: tick(),
     auth,
     event: {
       kind: 'SubmitBatch',
@@ -173,7 +177,7 @@ function runAttemptThroughWitness(
     if (!verify || verify.kind !== 'Verify') break;
     res = frozenStep(state, {
       opId: `${opts.attemptId}:w:${verify.stage}`,
-      nowMs: (now += 10),
+      nowMs: tick(),
       auth: SYSTEM_AUTH,
       event: {
         kind: 'WitnessVerdict',

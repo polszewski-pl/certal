@@ -109,11 +109,15 @@ test('mcp over HTTP: the agent is the owner of the token, not the name in a head
     assert.notEqual(served.tokens['agent-a'], served.tokens['agent-b']);
     const url = `http://127.0.0.1:${served.port}/mcp`;
     let id = 0;
+    const nextId = (): number => {
+      id += 1;
+      return id;
+    };
     const post = (token: string, name: string, args: unknown, header?: string): Promise<Response> =>
       fetch(url, {
         method: 'POST',
         headers: { 'content-type': 'application/json', authorization: `Bearer ${token}`, ...(header !== undefined ? { 'x-certal-agent': header } : {}) },
-        body: JSON.stringify({ jsonrpc: '2.0', id: (id += 1), method: 'tools/call', params: { name, arguments: args } }),
+        body: JSON.stringify({ jsonrpc: '2.0', id: nextId(), method: 'tools/call', params: { name, arguments: args } }),
       });
     const call = async (agent: string, name: string, args: unknown): Promise<AgentReply & { isError: boolean }> => {
       const body = (await (await post(served.tokens[agent] as string, name, args)).json()) as { result: { isError: boolean; content: { text: string }[] } };

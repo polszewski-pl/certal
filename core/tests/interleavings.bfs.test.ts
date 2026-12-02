@@ -86,18 +86,22 @@ test('none of the 6 interleavings of [WitnessVerdict, HumanEdit, FinalizeBatch] 
     const scopeHash = computeScopeHash(state, 's1', 'style');
     const auth = agent('exec-1', 'att-1');
     let now = 100;
+    const tick = (): number => {
+      now += 10;
+      return now;
+    };
 
     state = step(state, {
-      opId: 'l', nowMs: (now += 10), auth,
+      opId: 'l', nowMs: tick(), auth,
       event: { kind: 'AcquireLease', leaseId: 'l1', scopeId: 's1', classId: 'style', attemptId: 'att-1', units: { inferenceSlots: 1, witnessSlots: 1, mutationSlots: 1 } },
     }).state;
     const leaseEpoch = state.leases[0]!.leaseEpoch;
     state = step(state, {
-      opId: 'o', nowMs: (now += 10), auth,
+      opId: 'o', nowMs: tick(), auth,
       event: { kind: 'OpenAttempt', attemptId: 'att-1', taskId: 't1', toolId: 'sdk', clusterId: 'c1', executorId: 'exec-1', scopeId: 's1', classId: 'style', expectedScopeHash: scopeHash },
     }).state;
     const sub = step(state, {
-      opId: 's', nowMs: (now += 10), auth,
+      opId: 's', nowMs: tick(), auth,
       event: {
         kind: 'SubmitBatch', attemptId: 'att-1', executorId: 'exec-1', leaseId: 'l1', leaseEpoch,
         expectedScopeHash: scopeHash, ops: [makeOp('card', 'bg', 'gray')],

@@ -48,11 +48,15 @@ try {
   });
   const token = fs.readFileSync(path.join(dir, '.certal', 'agents', 'bench.token'), 'utf8');
   let id = 0;
+  const nextId = (): number => {
+    id += 1;
+    return id;
+  };
   const call = async (name: string, args: unknown): Promise<Record<string, unknown>> => {
     const res = await fetch(url, {
       method: 'POST',
       headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
-      body: JSON.stringify({ jsonrpc: '2.0', id: (id += 1), method: 'tools/call', params: { name, arguments: args } }),
+      body: JSON.stringify({ jsonrpc: '2.0', id: nextId(), method: 'tools/call', params: { name, arguments: args } }),
     });
     const body = (await res.json()) as { result: { content: { text: string }[] } };
     return JSON.parse(body.result.content[0]?.text ?? '{}') as Record<string, unknown>;

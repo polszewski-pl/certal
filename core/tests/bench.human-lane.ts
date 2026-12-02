@@ -123,9 +123,13 @@ async function runBenchmark(): Promise<void> {
         authMethod: 'sdk',
       };
       let opNo = 0;
+      const nextOpNo = (): number => {
+        opNo += 1;
+        return opNo;
+      };
       const send = async (who: AuthContext, event: KernelEvent): Promise<StepResult> => {
         agentEvents += 1;
-        const res = await runtime.submit(`${attemptId}-${(opNo += 1)}`, who, event);
+        const res = await runtime.submit(`${attemptId}-${nextOpNo()}`, who, event);
         if (res.logEntry) ioOps += 1;
         if (res.decision.code !== 'ALLOW') {
           const reason = res.decision.reason.replace(/^(FAIL_STREAK_EXCEEDED|CONTENTION_LIMIT):/, '');

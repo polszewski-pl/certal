@@ -13,8 +13,8 @@ import type {
   StepResult,
   UndoReport,
 } from '../kernel/index.ts';
-import { OutboxWorker, CertalRuntime } from '../runtime/index.ts';
-import type { OutboxWorkerOptions, RuntimePort } from '../runtime/index.ts';
+import { OutboxWorker } from '../runtime/index.ts';
+import type { CertalRuntime, OutboxWorkerOptions, RuntimePort } from '../runtime/index.ts';
 import type { InMemoryReferenceAdapter } from './in-memory.ts';
 
 /**

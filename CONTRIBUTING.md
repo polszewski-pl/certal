@@ -4,10 +4,11 @@
 
 ```bash
 npm ci
+npm run lint
 npm run check:all
 ```
 
-`check:all` runs the structure check, the linter, the type check, the tests, the mutants and the formal gate. The formal gate needs Lean 4.34.0, either from `elan` (`CERTAL_LEAN_RUNNER=local`) or from a local Docker image named by `CERTAL_LEAN_IMAGE`. Without Lean, run `npm run check` and say so in the pull request. CI runs the formal gate on every pull request.
+`lint` runs Biome. `check:all` runs the structure check, the type check, the tests, the mutants and the formal gate. The formal gate needs Lean 4.34.0, either from `elan` (`CERTAL_LEAN_RUNNER=local`) or from a local Docker image named by `CERTAL_LEAN_IMAGE`. Without Lean, run `npm run check` and say so in the pull request. CI runs the formal gate on every pull request.
 
 ## Rules
 
