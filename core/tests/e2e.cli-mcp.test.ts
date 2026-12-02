@@ -35,8 +35,9 @@ function makeProject(): Project {
     scopes: [
       { id: 'scopeA', classId: 'file', paths: ['a/**'] },
       { id: 'scopeB', classId: 'file', paths: ['b/**'] },
+      { id: 'scopeLocked', classId: 'locked', paths: ['b/locked/**'] },
     ],
-    pins: [{ id: 'b-locked', kind: 'H', scopeId: 'scopeB', classId: 'locked', rule: 'locked objects are changed by a human' }],
+    pins: [{ id: 'b-locked', kind: 'H', scopeId: 'scopeLocked', classId: '*', rule: 'locked objects are changed by a human' }],
     tools: {
       edit: { reversibility: 'REVERSIBLE', supportsCas: false },
       pay: { reversibility: 'IRREVERSIBLE', supportsCas: false, deliverCommand: [process.execPath, 'deliver.mjs'] },
@@ -106,9 +107,12 @@ test('certal mcp over HTTP: two agents, a human cut-in, a signed approval, undo 
   collectStderr(server);
   try {
     const url = (await waitForLine(server, /certal mcp: (http:\/\/\S+)/))[1] as string;
-    await waitForLine(server, /agent tokens are in/);
+    const tokenDir = (await waitForLine(server, /agent tokens are in (.+) \(alice, bob, mallory\)/))[1] as string;
+    // The tokens are kept with the operator key, not in the project: an agent that reads project files must not find them.
+    assert.ok(tokenDir.startsWith(project.home), tokenDir);
+    assert.ok(!fs.existsSync(path.join(project.dir, '.certal', 'agents')));
     // Every agent has a token of its own. The token decides who the caller is.
-    const tokenOf = (agent: string): string => fs.readFileSync(path.join(project.dir, '.certal', 'agents', `${agent}.token`), 'utf8');
+    const tokenOf = (agent: string): string => fs.readFileSync(path.join(tokenDir, `${agent}.token`), 'utf8');
     let rpcId = 0;
     const nextRpcId = (): number => {
       rpcId += 1;
@@ -122,7 +126,7 @@ test('certal mcp over HTTP: two agents, a human cut-in, a signed approval, undo 
     // No endpoint without the token.
     assert.equal((await rpc('alice', 'tools/list', {}, 'Bearer wrong')).status, 401);
     assert.equal((await fetch(url, { method: 'POST', body: '{}' })).status, 401);
-    assert.deepEqual(fs.readdirSync(path.join(project.dir, '.certal', 'agents')).sort(), ['alice.token', 'bob.token', 'mallory.token']);
+    assert.deepEqual(fs.readdirSync(tokenDir).sort(), ['alice.token', 'bob.token', 'mallory.token']);
     // Mallory cannot borrow a name: the header must match the owner of the token.
     const borrowed = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${tokenOf('mallory')}`, 'x-certal-agent': 'bob' }, body: '{}' });
     assert.equal(borrowed.status, 403);
@@ -193,11 +197,12 @@ test('certal mcp over HTTP: two agents, a human cut-in, a signed approval, undo 
     assert.equal(afterWrite.scopeB, before.scopeB, 'a declared agent write is not a human edit');
 
     // A hard pin from the manifest blocks the agent.
-    const leasePin = await call('bob', 'certal_lease_acquire', { scopeId: 'scopeB', classId: 'locked' });
+    const leasePin = await call('bob', 'certal_lease_acquire', { scopeId: 'scopeLocked' });
     const pinned = leasePin.decision === 'ALLOW'
-      ? await call('bob', 'certal_propose_batch', { attemptId: leasePin.attemptId, toolId: 'edit', ops: [{ objectId: 'b/locked.txt', field: 'sha256', value: sha256('x') }] })
+      ? await call('bob', 'certal_propose_batch', { attemptId: leasePin.attemptId, toolId: 'edit', ops: [{ objectId: 'b/locked/x.txt', field: 'sha256', value: sha256('x') }] })
       : leasePin;
     assert.notEqual(pinned.decision, 'ALLOW', JSON.stringify(pinned));
+    assert.match(String(pinned.reason), /PIN/, 'the refusal comes from the pin');
     if (leasePin.decision === 'ALLOW' && pinned.attemptId) await call('bob', 'certal_lease_release', { attemptId: leasePin.attemptId });
 
     // An irreversible change waits for the operator. The agent gets PAUSE and the attempt id.
@@ -249,7 +254,7 @@ test('certal mcp over HTTP: two agents, a human cut-in, a signed approval, undo 
     const stopped = cli(project, ['stop']);
     assert.equal(stopped.status, 0, stopped.raw);
     assert.equal(await exited(server), 0);
-    assert.ok(!fs.existsSync(path.join(project.dir, '.certal', 'agents')), 'the tokens are removed when the server stops');
+    assert.ok(!fs.existsSync(tokenDir), 'the tokens are removed when the server stops');
 
     // Offline audit of the database file, with no manifest and no server.
     const dbPath = path.join(project.dir, '.certal', 'certal.db');

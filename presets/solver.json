@@ -7,10 +7,11 @@
     "maxAttempts": 50
   },
   "scopes": [
-    { "id": "plan", "classId": "assignment", "paths": ["plans/**"] }
+    { "id": "plan", "classId": "assignment", "paths": ["plans/**"] },
+    { "id": "constraints", "classId": "constraint", "paths": ["constraints/**"] }
   ],
   "pins": [
-    { "id": "frozen-constraints", "kind": "H", "scopeId": "plan", "classId": "constraint", "rule": "hard constraints of the model are set by a human" }
+    { "id": "frozen-constraints", "kind": "H", "scopeId": "constraints", "classId": "*", "rule": "hard constraints of the model are set by a human" }
   ],
   "tools": {
     "solver": { "reversibility": "REVERSIBLE", "supportsCas": false }

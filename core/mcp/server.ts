@@ -4,7 +4,7 @@ import http from 'node:http';
 import path from 'node:path';
 import { computeScopeHash, computeToolAutonomy, hashCanonical, pendingVerifyEpoch, scopeEpochOf, slotKey } from '../kernel/index.ts';
 import type { AttemptState, AuthContext, Decision, StateOp, StepResult } from '../kernel/index.ts';
-import { normalizeObjectPath, scopeOfPath } from '../adapters/file-watcher.ts';
+import { claimantsOfPath, normalizeObjectPath } from '../adapters/file-watcher.ts';
 import { computeClusterId } from '../adapters/tool-sdk.ts';
 import type { CertalHost } from './host.ts';
 
@@ -45,7 +45,7 @@ function nextAction(code: Decision['code'], reason: string, onAllow: string): { 
   }
   if (/PIN_TEMP/.test(reason)) return { nextLegalAction: 'wait_for_pin_expiry', retryable: true };
   if (/STALE|LEASE|CONFLICT|EPOCH|NOT_HELD|CAPACITY|BUSY/.test(reason)) return { nextLegalAction: 'certal_lease_acquire', retryable: true };
-  if (/PIN|FORBIDDEN|SCHEMA|UNKNOWN_TOOL|NOT_YOUR|SCOPE_UNDECLARED|CLASS_MISMATCH|OUT_OF_SCOPE/.test(reason)) return { nextLegalAction: 'stop', retryable: false };
+  if (/PIN|FORBIDDEN|SCHEMA|UNKNOWN_TOOL|NOT_YOUR|SCOPE_UNDECLARED|CLASS_MISMATCH|OUT_OF_SCOPE|SCOPE_AMBIGUOUS/.test(reason)) return { nextLegalAction: 'stop', retryable: false };
   return { nextLegalAction: 'fix_request', retryable: false };
 }
 
@@ -195,7 +195,10 @@ export class McpGateway {
     const objectIds: string[] = [];
     for (const raw of rawOps) {
       const objectId = normalizeObjectPath(str(raw, 'objectId'));
-      const owner = objectId === null ? null : scopeOfPath(this.host.manifest.scopes, objectId);
+      const claimants = objectId === null ? [] : claimantsOfPath(this.host.manifest.scopes, objectId);
+      // Two scopes claim the object and neither lies inside the other: a pin on one of them must hold, so nobody may write it.
+      if (claimants.length > 1) return this.reply('REJECT', 'OBJECT_SCOPE_AMBIGUOUS', scopeId, '', { attemptId });
+      const owner = claimants[0] ?? null;
       const outside = objectId === null || (owner !== null && owner.id !== scopeId) || (owner === null && leased !== undefined && leased.paths.length > 0);
       if (outside) return this.reply('REJECT', 'OBJECT_OUT_OF_SCOPE', scopeId, '', { attemptId });
       objectIds.push(objectId as string);
@@ -507,12 +510,21 @@ export function serveHttp(gateway: McpGateway, listenHost: string, listenPort: n
     if (claimed !== undefined && claimed !== agentId) return send(403, { error: 'AGENT_IDENTITY_MISMATCH' });
     const chunks: Buffer[] = [];
     let size = 0;
+    let tooLarge = false;
     req.on('data', (chunk: Buffer) => {
+      if (tooLarge) return;
       size += chunk.length;
-      if (size > MAX_MESSAGE_BYTES) req.destroy();
-      else chunks.push(chunk);
+      if (size <= MAX_MESSAGE_BYTES) { chunks.push(chunk); return; }
+      // Answer at once and keep nothing more. The rest of the body is read and dropped for a moment,
+      // so the client can receive the answer, and then the connection is closed.
+      tooLarge = true;
+      chunks.length = 0;
+      res.writeHead(413, { 'content-type': 'application/json', connection: 'close' });
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32600, message: `request too large: the limit is ${MAX_MESSAGE_BYTES} bytes` } }));
+      setTimeout(() => req.destroy(), 1000).unref();
     });
     req.on('end', () => {
+      if (tooLarge) return;
       let message: unknown;
       try {
         message = JSON.parse(Buffer.concat(chunks).toString('utf8'));

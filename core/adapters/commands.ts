@@ -37,10 +37,24 @@ function killTree(child: ChildProcess): void {
   }
 }
 
+/** Kills what a command that has ended left in its process group. Only POSIX has such a group. */
+function killLeftovers(child: ChildProcess): void {
+  if (child.pid === undefined || process.platform === 'win32') return;
+  try {
+    process.kill(-child.pid, 'SIGKILL');
+  } catch {
+    // The group is empty: nothing was left.
+  }
+}
+
 /**
  * Runs one command with a hard wall-clock limit. When the limit passes, the whole process tree is
  * killed and the call returns as soon as the process is gone, also when a grandchild still holds
  * the output pipes.
+ *
+ * A command that ends in time takes its background processes with it on POSIX, where the command
+ * leads a process group. On Windows such a process cannot be found after its parent is gone: it
+ * keeps running, but it does not hold the caller, because the output pipes are closed here.
  */
 export function runCommand(command: Command, input: unknown, cwd: string, timeoutMs: number): Promise<CommandResult> {
   return new Promise((resolve) => {
@@ -75,9 +89,17 @@ export function runCommand(command: Command, input: unknown, cwd: string, timeou
     child.stderr.on('data', (chunk: Buffer) => { if (stderr.length < OUTPUT_LIMIT) stderr += chunk.toString('utf8'); });
     child.on('error', (err) => { stderr += String(err); finish(null); });
     child.on('exit', (code) => {
-      if (timedOut) finish(null);
-      // `close` brings the rest of the output. A grandchild that keeps the pipes open must not hold the answer.
-      else if (!drain) drain = setTimeout(() => finish(code), 200);
+      if (timedOut) { finish(null); return; }
+      killLeftovers(child);
+      // `close` brings the rest of the output. A process that keeps the pipes open must not hold the answer,
+      // and the open pipes must not keep the event loop of the caller alive.
+      if (!drain) {
+        drain = setTimeout(() => {
+          child.stdout.destroy();
+          child.stderr.destroy();
+          finish(code);
+        }, 200);
+      }
     });
     child.on('close', (code) => finish(code));
     child.stdin.on('error', () => {});

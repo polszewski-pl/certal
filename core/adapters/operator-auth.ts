@@ -35,6 +35,16 @@ export function operatorKeyPath(): string {
   return path.join(operatorHome(), 'operator.key');
 }
 
+/**
+ * Directory of the per-agent bearer tokens of the HTTP transport for one project. It is in the
+ * operator home, not in the project, so an agent that can read the project files does not find
+ * the token of another agent there.
+ */
+export function agentTokenDir(projectDir: string): string {
+  const id = createHash('sha256').update(path.resolve(projectDir)).digest('hex').slice(0, 16);
+  return path.join(operatorHome(), 'run', id, 'agents');
+}
+
 export function keyIdOf(publicKeyPem: string): string {
   const der = createPublicKey(publicKeyPem).export({ type: 'spki', format: 'der' });
   return `op-${createHash('sha256').update(der).digest('hex').slice(0, 16)}`;

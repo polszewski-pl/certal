@@ -9,11 +9,12 @@
   "scopes": [
     { "id": "frontend", "classId": "file", "paths": ["src/**", "app/**", "public/**"] },
     { "id": "database", "classId": "migration", "paths": ["migrations/**", "supabase/migrations/**"] },
+    { "id": "destructive-migrations", "classId": "destructive", "paths": ["migrations/**/*drop*", "migrations/**/*truncate*", "supabase/migrations/**/*drop*", "supabase/migrations/**/*truncate*"] },
     { "id": "access", "classId": "rls", "paths": ["policies/**", "supabase/policies/**"] }
   ],
   "pins": [
     { "id": "rls-human-only", "kind": "H", "scopeId": "access", "classId": "*", "rule": "row level security policies are changed by a human" },
-    { "id": "destructive-migrations", "kind": "H", "scopeId": "database", "classId": "destructive", "rule": "DROP and TRUNCATE migrations are written by a human" }
+    { "id": "destructive-migrations", "kind": "H", "scopeId": "destructive-migrations", "classId": "*", "rule": "migration files with drop or truncate in the name are written by a human" }
   ],
   "tools": {
     "edit": { "reversibility": "REVERSIBLE", "supportsCas": false },

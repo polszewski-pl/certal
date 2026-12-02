@@ -11,11 +11,12 @@
   },
   "scopes": [
     { "id": "orders", "classId": "order", "paths": ["orders/**"] },
-    { "id": "risk", "classId": "limit", "paths": ["risk/**"] }
+    { "id": "risk", "classId": "limit", "paths": ["risk/**"] },
+    { "id": "withdrawals", "classId": "withdrawal", "paths": ["withdrawals/**"] }
   ],
   "pins": [
     { "id": "risk-limits-human-only", "kind": "H", "scopeId": "risk", "classId": "*", "rule": "exposure and leverage limits are set by a human" },
-    { "id": "no-withdrawals", "kind": "H", "scopeId": "orders", "classId": "withdrawal", "rule": "agents never move funds off the venue" }
+    { "id": "no-withdrawals", "kind": "H", "scopeId": "withdrawals", "classId": "*", "rule": "agents never move funds off the venue" }
   ],
   "tools": {
     "place-order": {
