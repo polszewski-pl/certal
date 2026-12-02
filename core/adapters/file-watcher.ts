@@ -17,7 +17,11 @@ import type { ManifestScope } from './manifest.ts';
 
 export const FILE_FIELD = 'sha256';
 
-/** Converts a glob pattern with `**`, `*` and `?` to a regular expression over `/`-separated paths. */
+/**
+ * Converts a glob pattern with `**`, `*` and `?` to a regular expression over `/`-separated paths.
+ * The match ignores letter case on every platform, so `Policies/x.sql` and `policies/x.sql`, which are
+ * one file on Windows and macOS, always belong to the same scope.
+ */
 export function globToRegExp(glob: string): RegExp {
   let out = '';
   for (let i = 0; i < glob.length; i += 1) {
@@ -30,7 +34,7 @@ export function globToRegExp(glob: string): RegExp {
     } else if (ch === '?') out += '[^/]';
     else out += ch.replace(/[.+^${}()|[\]\\]/g, '\\$&');
   }
-  return new RegExp(`^${out}$`);
+  return new RegExp(`^${out}$`, 'i');
 }
 
 /**
@@ -47,14 +51,55 @@ export function normalizeObjectPath(input: string): string | null {
   return parts.join('/');
 }
 
-/** The first declared scope whose patterns match the path, or null. The order of the scopes in the manifest decides. */
-export function scopeOfPath(scopes: readonly ManifestScope[], relativePath: string): ManifestScope | null {
+/** The directory of a whole-directory pattern: `''` for `**`, `'src/'` for `src/**`. Null for any other pattern. */
+function wholeDirectory(pattern: string): string | null {
+  if (pattern === '**') return '';
+  if (!pattern.endsWith('/**')) return null;
+  const dir = pattern.slice(0, -2);
+  return /[*?]/.test(dir) ? null : dir.toLowerCase();
+}
+
+/** The text of a pattern before its first wildcard. */
+function literalPrefix(pattern: string): string {
+  const at = pattern.search(/[*?]/);
+  return (at < 0 ? pattern : pattern.slice(0, at)).toLowerCase();
+}
+
+/**
+ * The scopes that claim a path. The order of the scopes in the manifest does not matter.
+ *
+ * A whole-directory pattern (`dir/**` or `**`) is a fallback. It gives way to a pattern of another
+ * scope that lies inside that directory: a deeper whole-directory pattern, or any other pattern
+ * that starts there. So `**` gives way to `policies/**`, and `src/**` gives way to `src/db/**`
+ * and to `src/*.sql`.
+ *
+ * Every other overlap is left as it is: `src/**` and a pattern like `**` + `/*.secret` both claim
+ * `src/a.secret`, and the result has two scopes. A caller must treat such a path as owned by nobody.
+ */
+export function claimantsOfPath(scopes: readonly ManifestScope[], relativePath: string): ManifestScope[] {
   const normalized = normalizeObjectPath(relativePath);
-  if (normalized === null) return null;
-  for (const scope of scopes) {
-    if (scope.paths.some((pattern) => globToRegExp(pattern).test(normalized))) return scope;
-  }
-  return null;
+  if (normalized === null) return [];
+  const matches = scopes
+    .map((scope) => ({ scope, patterns: scope.paths.filter((pattern) => globToRegExp(pattern).test(normalized)) }))
+    .filter((entry) => entry.patterns.length > 0);
+  const givesWay = (wide: (typeof matches)[number], narrow: (typeof matches)[number]): boolean =>
+    wide.patterns.every((pattern) => {
+      const dir = wholeDirectory(pattern);
+      if (dir === null) return false;
+      return narrow.patterns.some((other) => {
+        const otherDir = wholeDirectory(other);
+        return literalPrefix(other).startsWith(dir) && (otherDir === null || otherDir.length > dir.length);
+      });
+    });
+  return matches
+    .filter((entry) => !matches.some((other) => other !== entry && givesWay(entry, other)))
+    .map((entry) => entry.scope);
+}
+
+/** The one scope that owns the path, or null when no scope or more than one scope claims it. */
+export function scopeOfPath(scopes: readonly ManifestScope[], relativePath: string): ManifestScope | null {
+  const claimants = claimantsOfPath(scopes, relativePath);
+  return claimants.length === 1 ? (claimants[0] as ManifestScope) : null;
 }
 
 export function hashFile(file: string): string | null {
@@ -107,19 +152,20 @@ export class HumanFileWatcher {
 
   /** Compares one file with its slot and reports a human edit when they differ. */
   async inspect(relativePath: string): Promise<void> {
-    const scope = scopeOfPath(this.scopes, relativePath);
-    if (!scope) return;
     const file = path.join(this.baseDir, relativePath);
     const hash = hashFile(file);
-    const known = this.sink.currentHash(scope, relativePath);
-    if (hash === null) {
-      // A directory or an unreadable file is not a change. A file that is gone is one, when its slot holds a hash.
-      if (fs.existsSync(file) || known === undefined || known === null) return;
-      await this.sink.humanEdit(scope, relativePath, null);
-      return;
+    // A file that several scopes claim is reported to each of them: the human edit wins everywhere.
+    for (const scope of claimantsOfPath(this.scopes, relativePath)) {
+      const known = this.sink.currentHash(scope, relativePath);
+      if (hash === null) {
+        // A directory or an unreadable file is not a change. A file that is gone is one, when its slot holds a hash.
+        if (fs.existsSync(file) || known === undefined || known === null) continue;
+        await this.sink.humanEdit(scope, relativePath, null);
+        continue;
+      }
+      if (known === hash) continue;
+      await this.sink.humanEdit(scope, relativePath, hash);
     }
-    if (known === hash) return;
-    await this.sink.humanEdit(scope, relativePath, hash);
   }
 
   /** Resolves when every change seen so far has been handled. */

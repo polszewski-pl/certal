@@ -6,7 +6,7 @@ import { createKeyringSignatureVerifier } from '../kernel/index.ts';
 import type { CompensationPolicy, UndoReport } from '../kernel/index.ts';
 import { SQLiteStore, replayFromStore } from '../runtime/index.ts';
 import { MANIFEST_FILE, ManifestError, loadManifest } from '../adapters/manifest.ts';
-import { ensureOperatorKey, loadOperatorKey, operatorKeyPath, signApprovalToken, signOperatorCommand } from '../adapters/operator-auth.ts';
+import { agentTokenDir, ensureOperatorKey, loadOperatorKey, operatorKeyPath, signApprovalToken, signOperatorCommand } from '../adapters/operator-auth.ts';
 import { CertalHost, DB_FILE, readRuntimeInfo, readStatus, readStoredOperatorKeys } from '../mcp/host.ts';
 import type { HostStatus, OperatorReply } from '../mcp/host.ts';
 import { AGENT_ID_PATTERN, McpGateway, packageVersion, serveHttp, serveStdio } from '../mcp/server.ts';
@@ -19,8 +19,6 @@ import { AGENT_ID_PATTERN, McpGateway, packageVersion, serveHttp, serveStdio } f
 
 const PRESETS: Readonly<Record<string, string>> = { sdk: 'sdk.json', exchange: 'exchange-firewall.json', vibeops: 'vibeops.json', solver: 'solver.json' };
 const UNDO_POLICIES: Readonly<Record<string, CompensationPolicy>> = { abort: 'ABORT_ON_CONFLICT', 'all-reverted': 'COMPENSATE_ONLY_IF_ALL_REVERTED', force: 'FORCE_COMPENSATE' };
-/** Directory of the per-agent bearer tokens of the HTTP transport, inside the state directory. */
-const TOKEN_DIR = 'agents';
 
 const HELP = `certal ${packageVersion()}
 
@@ -190,7 +188,7 @@ async function cmdMcp(cwd: string, flags: Parsed['flags']): Promise<number> {
     return 0;
   }
 
-  const tokenDir = path.join(host.manifest.stateDir, TOKEN_DIR);
+  const tokenDir = agentTokenDir(host.manifest.baseDir);
   let served: Awaited<ReturnType<typeof serveHttp>>;
   try {
     served = await serveHttp(gateway, listen.host, listen.port, agents);
@@ -209,7 +207,7 @@ async function cmdMcp(cwd: string, flags: Parsed['flags']): Promise<number> {
     const stop = (): void => {
       served.server.close();
       served.server.closeAllConnections();
-      fs.rmSync(tokenDir, { recursive: true, force: true });
+      fs.rmSync(path.dirname(tokenDir), { recursive: true, force: true });
       host.close();
       resolve();
     };

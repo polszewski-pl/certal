@@ -1,8 +1,10 @@
 name: Release
 
 # Publishes the package to npm when a version tag is pushed.
-# The package carries an npm provenance attestation that ties it to this commit and this workflow.
-# Needs the repository secret NPM_TOKEN (an npm automation token with publish rights).
+# The publish step uses npm trusted publishing: npm accepts the short-lived OIDC identity of this
+# workflow, so the repository holds no npm token. The package carries a provenance attestation
+# that ties it to this commit and this workflow.
+# Needs a trusted publisher for this repository and this file in the package settings on npmjs.com.
 
 on:
   push:
@@ -10,23 +12,21 @@ on:
 
 permissions:
   contents: read
-  id-token: write
 
 concurrency:
   group: release
   cancel-in-progress: false
 
 jobs:
-  publish:
-    name: publish to npm
+  verify:
+    name: check and build
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24
-          registry-url: https://registry.npmjs.org
           cache: npm
       - name: Check that the tag matches the package version
         run: |
@@ -49,6 +49,23 @@ jobs:
           npx --no-install certal init --preset sdk
           npx --no-install certal status --agent
           node --input-type=module -e "await Promise.all(['certal/kernel','certal/runtime','certal/adapters','certal/mcp'].map((m) => import(m)))"
+
+  publish:
+    name: publish to npm
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+          cache: npm
+      - name: Check that npm supports trusted publishing
+        run: node -e "const [a, b, c] = require('node:child_process').execSync('npm --version').toString().trim().split('.').map(Number); if (a < 11 || (a === 11 && (b < 5 || (b === 5 && c < 1)))) { console.error('npm 11.5.1 or later is needed'); process.exit(1); }"
+      - run: npm ci
       - run: npm publish --provenance --access public
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}

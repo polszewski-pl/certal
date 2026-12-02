@@ -15,7 +15,7 @@ const PARENT = {
   operator: { humanId: 'operator', publicKeys: { 'op-parent': 'PEM-PARENT' } },
   policy: { maxAttempts: 20, maxCpuMs: 10_000, requiredWitnessStages: ['L0', 'L1'], enforceApprovalSignature: true },
   scopes: [{ id: 'src', classId: 'file', paths: ['src/**'] }],
-  pins: [{ id: 'no-secrets', kind: 'H', scopeId: 'src', classId: 'secret', rule: 'secrets are set by a human' }],
+  pins: [{ id: 'no-secrets', kind: 'H', scopeId: 'src', classId: '*', rule: 'secrets are set by a human' }],
   tools: { edit: { reversibility: 'COMPENSABLE', supportsCas: false } },
   witness: {
     L0: { command: ['node', 'check.mjs'], budgetCpuMs: 5000, requireNearMiss: true, nearMissProbeCommand: ['node', 'probe.mjs'] },
@@ -49,7 +49,7 @@ test('federation: a subdirectory adds pins and lowers budgets', () => {
   const { dir, childDir } = tree({
     policy: { maxAttempts: 5, enforceAutonomyLadder: true, requiredWitnessStages: ['L0', 'L1', 'L2'] },
     scopes: [{ id: 'app', classId: 'file', paths: ['app/**'] }],
-    pins: [{ id: 'app-config', kind: 'H', scopeId: 'app', classId: 'config', rule: 'configuration is set by a human' }],
+    pins: [{ id: 'app-config', kind: 'H', scopeId: 'app', classId: '*', rule: 'configuration is set by a human' }],
     tools: { edit: { reversibility: 'IRREVERSIBLE', supportsCas: false } },
     witness: {
       L0: { command: ['node', 'check.mjs'], budgetCpuMs: 2000, requireNearMiss: true, nearMissProbeCommand: ['node', 'probe.mjs'] },
@@ -81,10 +81,10 @@ test('federation: a subdirectory cannot weaken or remove a hard pin of its paren
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
-  const soft = problemsOf({ pins: [{ id: 'no-secrets', kind: 'N', scopeId: 'src', classId: 'secret', rule: 'secrets are set by a human' }] });
+  const soft = problemsOf({ pins: [{ id: 'no-secrets', kind: 'N', scopeId: 'src', classId: '*', rule: 'secrets are set by a human' }] });
   assert.equal(soft.length, 1);
   assert.match(soft[0] as string, /pin "no-secrets" is declared by a parent and cannot change/);
-  const moved = problemsOf({ pins: [{ id: 'no-secrets', kind: 'H', scopeId: 'src', classId: 'other', rule: 'secrets are set by a human' }] });
+  const moved = problemsOf({ pins: [{ id: 'no-secrets', kind: 'H', scopeId: 'src', classId: 'file', rule: 'secrets are set by a human' }] });
   assert.match(moved[0] as string, /pin "no-secrets"/);
 });
 

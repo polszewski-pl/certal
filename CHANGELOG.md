@@ -1,8 +1,27 @@
 # Changelog
 
+## 0.1.1
+
+Fixes from a second audit. The kernel and the Lean model are unchanged.
+
+### Security
+
+- The order of the scopes in a manifest no longer decides who owns a path. A catch-all scope such as `**` placed before a pinned scope took the files of that scope, and the pin did not apply. A whole-directory pattern now gives way to a pattern inside that directory, and a file that two scopes claim in any other way is refused with `OBJECT_SCOPE_AMBIGUOUS`.
+- Path patterns ignore letter case on every platform, so `Policies/x.sql` cannot pass as an object of another scope.
+- A pin that names a class other than the class of its scope never applied. Such a manifest is now refused when it is loaded.
+- The per-agent tokens of the HTTP transport moved from `.certal/agents/` in the project to the operator home.
+- A command that ends no longer leaves its background processes running on Linux and macOS, and open pipes of such a process no longer hold the caller.
+
+### Changed
+
+- Presets: `vibeops` has a pinned scope for migration files with `drop` or `truncate` in the name, `exchange-firewall` has a pinned `withdrawals` scope and `solver` a pinned `constraints` scope. Their old class pins never applied.
+- The HTTP transport answers a request above 4 MiB with `413` and a JSON-RPC error.
+- `npm run check` runs the linter.
+- Releases are published from CI with npm trusted publishing and carry a provenance attestation.
+
 ## 0.1.0
 
-First release.
+First release. Published by hand, without a provenance attestation.
 
 ### Kernel
 

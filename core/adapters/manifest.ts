@@ -416,7 +416,24 @@ export function loadManifest(startDir: string): ResolvedManifest {
   }
   const scopeIds = new Set(layer.scopes.map((s) => s.id));
   for (const pin of layer.pins) {
+    const pinned = layer.scopes.find((s) => s.id === pin.scopeId);
     if (pin.scopeId !== '*' && !scopeIds.has(pin.scopeId)) problems.push(`pin "${pin.id}" names the unknown scope "${pin.scopeId}"`);
+    // A lease on a declared scope always has the class of that scope, so a pin on another class would never apply.
+    else if (pinned && pin.classId !== '*' && pin.classId !== pinned.classId) {
+      problems.push(`pin "${pin.id}" names the class "${pin.classId}", but the scope "${pin.scopeId}" has the class "${pinned.classId}": the pin would never apply. Use "*" or give those objects a scope of their own`);
+    } else if (pin.scopeId === '*' && pin.classId !== '*' && layer.scopes.length > 0 && !layer.scopes.some((s) => s.classId === pin.classId)) {
+      problems.push(`pin "${pin.id}" names the class "${pin.classId}", which no declared scope has: the pin would never apply`);
+    }
+  }
+  // The same pattern in two scopes gives every matching file two owners, and such a file is refused.
+  const patternOwner = new Map<string, string>();
+  for (const scope of layer.scopes) {
+    for (const pattern of scope.paths) {
+      const key = pattern.toLowerCase();
+      const other = patternOwner.get(key);
+      if (other !== undefined && other !== scope.id) problems.push(`scopes "${other}" and "${scope.id}" both list the pattern "${pattern}"`);
+      else patternOwner.set(key, scope.id);
+    }
   }
   if (problems.length > 0) throw new ManifestError(problems);
   const baseDir = path.dirname(files[files.length - 1] as string);
