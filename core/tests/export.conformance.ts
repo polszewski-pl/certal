@@ -1024,6 +1024,10 @@ function randomWalk(rng: Rng, ep: Episode): void {
   let state = createInitialState({ enforceApprovalSignature: false, ...ep.policy });
   let now = 1000 + rng.int(100);
   let seq = 0;
+  const nextSeq = (): number => {
+    seq += 1;
+    return seq;
+  };
   let lastEnvelope: EventEnvelope | null = null;
   const opIndex = new Map<string, OpIndexRecord>();
   const spent = new Set<string>();
@@ -1038,7 +1042,7 @@ function randomWalk(rng: Rng, ep: Episode): void {
     undoBlockedSuffix: ep.storeHooks ? '-dep' : null,
   });
 
-  const newId = (prefix: string): string => `${ep.name}-${prefix}-${(seq += 1)}`;
+  const newId = (prefix: string): string => `${ep.name}-${prefix}-${nextSeq()}`;
   const value = (): unknown => rng.pick<unknown>(['red', 7, null, true, { w: rng.int(9), tags: ['a', 'b'] }, [1, 2, rng.int(5)]]);
 
   const run = (label: string, auth: AuthContext, event: KernelEvent, opId?: string): StepResult => {

@@ -8,7 +8,7 @@ import test from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { InMemoryReferenceAdapter } from '../adapters/index.ts';
 import { computeScopeHash, hashCanonical, pendingVerifyEpoch } from '../kernel/index.ts';
-import { InMemoryStore, OutboxWorker, SQLiteStore, CertalRuntime } from '../runtime/index.ts';
+import { InMemoryStore, SQLiteStore, CertalRuntime } from '../runtime/index.ts';
 
 test('SQLiteStore WAL: no secrets in envelope_json, buffered per-field offload, crash-window recovery and replay from a checkpoint', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'certal-sqlite-'));

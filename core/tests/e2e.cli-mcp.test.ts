@@ -110,8 +110,12 @@ test('certal mcp over HTTP: two agents, a human cut-in, a signed approval, undo 
     // Every agent has a token of its own. The token decides who the caller is.
     const tokenOf = (agent: string): string => fs.readFileSync(path.join(project.dir, '.certal', 'agents', `${agent}.token`), 'utf8');
     let rpcId = 0;
+    const nextRpcId = (): number => {
+      rpcId += 1;
+      return rpcId;
+    };
     const rpc = async (agent: string, method: string, params: unknown, auth = `Bearer ${tokenOf(agent)}`): Promise<Response> =>
-      fetch(url, { method: 'POST', headers: { 'content-type': 'application/json', authorization: auth }, body: JSON.stringify({ jsonrpc: '2.0', id: (rpcId += 1), method, params }) });
+      fetch(url, { method: 'POST', headers: { 'content-type': 'application/json', authorization: auth }, body: JSON.stringify({ jsonrpc: '2.0', id: nextRpcId(), method, params }) });
     const call = async (agent: string, name: string, args: unknown): Promise<Reply> =>
       unwrap((await (await rpc(agent, 'tools/call', { name, arguments: args })).json()) as never);
 
@@ -296,8 +300,12 @@ test('certal mcp over stdio: one agent runs a full cycle and a second server on 
       if (waiter) waiter(message); else queue.push(message);
     });
     let rpcId = 0;
+    const nextRpcId = (): number => {
+      rpcId += 1;
+      return rpcId;
+    };
     const request = (method: string, params: unknown): Promise<Record<string, unknown>> => {
-      server.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: (rpcId += 1), method, params })}\n`);
+      server.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: nextRpcId(), method, params })}\n`);
       const ready = queue.shift();
       return ready ? Promise.resolve(ready) : new Promise((resolve) => waiters.push(resolve));
     };

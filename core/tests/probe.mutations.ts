@@ -171,7 +171,9 @@ const MUTATIONS: readonly MutationSpec[] = [
     id: 'M22',
     file: 'kernel/common.ts',
     name: 'conflictStreak halts instead of pausing',
+    // biome-ignore lint/suspicious/noTemplateCurlyInString: source text of the mutant, not a template
     before: "const decision: Decision = shouldPause\n    ? { code: 'PAUSE', reason: `CONTENTION_LIMIT:${reason}` }",
+    // biome-ignore lint/suspicious/noTemplateCurlyInString: source text of the mutant, not a template
     after: "const decision: Decision = shouldPause\n    ? { code: 'HALT', reason: `CONTENTION_LIMIT:${reason}` }",
   },
   {
