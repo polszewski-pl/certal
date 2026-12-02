@@ -171,10 +171,19 @@ export class CommandWitness {
   }
 }
 
+/**
+ * The reason that a command gives for a refusal. What a command prints may hold a secret or the
+ * data of a customer, and a reason is written to the log, so the text is not kept. A command can
+ * name its reason with one word in capitals at the start of stderr, such as `INSUFFICIENT_FUNDS`.
+ */
+function reasonCode(stderr: string): string | null {
+  return /^\s*([A-Z][A-Z0-9_]{2,63})(?=[\s:]|$)/.exec(stderr)?.[1] ?? null;
+}
+
 function outcomeOf(result: CommandResult): DeliveryAdapterOutcome {
   if (result.timedOut || result.exitCode === null) return { status: 'UNKNOWN', reason: result.timedOut ? 'COMMAND_TIMEOUT' : 'COMMAND_NOT_STARTED' };
   if (result.exitCode === 0) return { status: 'APPLIED' };
-  if (result.exitCode === 2) return { status: 'REFUSED', reason: result.stderr.trim().slice(0, 200) || 'REFUSED_BY_COMMAND' };
+  if (result.exitCode === 2) return { status: 'REFUSED', reason: reasonCode(result.stderr) ?? 'REFUSED_BY_COMMAND' };
   return { status: 'UNKNOWN', reason: `EXIT_${result.exitCode}` };
 }
 
@@ -230,6 +239,6 @@ export function createCommandPreflight(tools: Readonly<Record<string, ManifestTo
     if (command === undefined) return { ok: true };
     const result = await runCommand(command, { ...(recordInput(record) as object), nowMs }, cwd, timeoutMs);
     if (!result.timedOut && result.exitCode === 0) return { ok: true };
-    return { ok: false, reason: result.timedOut ? 'PREFLIGHT_TIMEOUT' : result.stderr.trim().slice(0, 200) || `PREFLIGHT_EXIT_${String(result.exitCode)}` };
+    return { ok: false, reason: result.timedOut ? 'PREFLIGHT_TIMEOUT' : (reasonCode(result.stderr) ?? `PREFLIGHT_EXIT_${String(result.exitCode)}`) };
   };
 }

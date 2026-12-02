@@ -5,9 +5,9 @@ import path from 'node:path';
 import { createKeyringSignatureVerifier } from '../kernel/index.ts';
 import type { CompensationPolicy, UndoReport } from '../kernel/index.ts';
 import { SQLiteStore, replayFromStore } from '../runtime/index.ts';
-import { MANIFEST_FILE, ManifestError, loadManifest } from '../adapters/manifest.ts';
+import { MANIFEST_FILE, ManifestError, changedSections, loadManifest, manifestFingerprint } from '../adapters/manifest.ts';
 import { agentTokenDir, ensureOperatorKey, loadOperatorKey, operatorKeyPath, signApprovalToken, signOperatorCommand } from '../adapters/operator-auth.ts';
-import { CertalHost, DB_FILE, readRuntimeInfo, readStatus, readStoredOperatorKeys } from '../mcp/host.ts';
+import { CertalHost, DB_FILE, readManifestPin, readRuntimeInfo, readStatus, readStoredOperatorKeys, writeManifestPin } from '../mcp/host.ts';
 import type { HostStatus, OperatorReply } from '../mcp/host.ts';
 import { AGENT_ID_PATTERN, McpGateway, packageVersion, serveHttp, serveStdio } from '../mcp/server.ts';
 
@@ -32,6 +32,7 @@ const HELP = `certal ${packageVersion()}
   certal reset <scopeId> --reason "..."
   certal resume <scopeId>
   certal stop
+  certal accept-manifest
   certal verify --offline <dbPath>
 
 Options for every command: --agent (one JSON line per answer), --cwd <dir>, --help`;
@@ -125,6 +126,39 @@ function printReply(out: Output, reply: OperatorReply, cwd: string, scopeId: str
   return reply.ok ? 0 : 1;
 }
 
+/** Adds the state directory to `.gitignore`, once. The log and the tokens of a run do not belong in a repository. */
+function ignoreStateDir(cwd: string): boolean {
+  const file = path.join(cwd, '.gitignore');
+  const text = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
+  if (text.split(/\r?\n/).some((line) => /^\/?\.certal\/?$/.test(line.trim()))) return false;
+  fs.writeFileSync(file, `${text}${text === '' || text.endsWith('\n') ? '' : '\n'}.certal/\n`);
+  return true;
+}
+
+/**
+ * Records the current manifest as the accepted one. Only the operator can do it: the command needs
+ * the operator key of this machine, and the key must be one that the manifest names.
+ */
+function cmdAcceptManifest(cwd: string, out: Output): number {
+  const key = loadOperatorKey();
+  if (!key) throw new UsageError(`no operator key at ${operatorKeyPath()}. Only the operator accepts a manifest.`);
+  const manifest = loadManifest(cwd);
+  if (manifest.operator?.publicKeys[key.keyId] !== key.publicKeyPem) {
+    throw new UsageError(`the operator key ${key.keyId} of this machine is not named in the manifest. Only an operator of the project accepts its manifest.`);
+  }
+  const current = manifestFingerprint(manifest);
+  const accepted = readManifestPin(manifest.baseDir);
+  const changed = accepted ? changedSections(accepted, current) : [];
+  writeManifestPin(manifest.baseDir, current);
+  const live = readRuntimeInfo(manifest.stateDir) !== null;
+  if (out.agent) out.json({ decision: 'ALLOW', reason: 'MANIFEST_ACCEPTED', changed, manifestHash: current.hash, serverRunning: live });
+  else {
+    out.line(accepted === null ? 'Recorded the manifest.' : changed.length === 0 ? 'The manifest is the accepted one. Nothing changed.' : `Accepted the manifest. Changed: ${changed.join(', ')}.`);
+    if (live) out.line('A server is running with the earlier manifest. Stop it and start it again.');
+  }
+  return 0;
+}
+
 function cmdInit(cwd: string, flags: Parsed['flags'], out: Output): number {
   const preset = typeof flags.preset === 'string' ? flags.preset : 'sdk';
   const presetFile = PRESETS[preset];
@@ -139,12 +173,14 @@ function cmdInit(cwd: string, flags: Parsed['flags'], out: Output): number {
   const mcpFile = path.join(cwd, '.mcp.json');
   const wroteMcp = !fs.existsSync(mcpFile);
   if (wroteMcp) fs.writeFileSync(mcpFile, `${JSON.stringify({ mcpServers: { certal: { command: 'npx', args: ['--no-install', 'certal', 'mcp'] } } }, null, 2)}\n`);
-  if (out.agent) out.json({ decision: 'ALLOW', reason: 'INITIALISED', preset, operatorKeyId: key.keyId, keyCreated: created, mcpConfigWritten: wroteMcp });
+  const ignored = ignoreStateDir(cwd);
+  if (out.agent) out.json({ decision: 'ALLOW', reason: 'INITIALISED', preset, operatorKeyId: key.keyId, keyCreated: created, mcpConfigWritten: wroteMcp, gitignoreUpdated: ignored });
   else {
     out.line(`Wrote ${MANIFEST_FILE} (preset ${preset}).`);
     out.line(created ? `Created the operator key ${key.keyId} at ${operatorKeyPath()}. Keep this file out of every repository.` : `Using the operator key ${key.keyId}.`);
     out.line(wroteMcp ? 'Wrote .mcp.json.' : '.mcp.json exists and was left as it is.');
-    out.line('Add .certal/ to .gitignore. Commands in the preset are templates: point them at your own checks.');
+    out.line(ignored ? 'Added .certal/ to .gitignore.' : '.gitignore already lists .certal/.');
+    out.line('Commands in the preset are templates: point them at your own checks.');
     if (preset === 'sdk') out.line('The sdk preset accepts every batch at stage L0 without a check. Declare a witness command before you rely on it.');
   }
   return 0;
@@ -356,6 +392,7 @@ export async function main(argv: readonly string[]): Promise<number> {
       case 'undo': return await cmdUndo(cwd, parsed, out);
       case 'halt': case 'reset': case 'resume': return await cmdScope(cwd, parsed.command, parsed, out);
       case 'stop': return printReply(out, await operatorCall(cwd, 'shutdown', {}), cwd, '*', 'done');
+      case 'accept-manifest': return cmdAcceptManifest(cwd, out);
       case 'verify': return cmdVerify(parsed, out);
       default: throw new UsageError(`unknown command: ${parsed.command}\n\n${HELP}`);
     }

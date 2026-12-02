@@ -17,7 +17,9 @@ import { LocalCliApprovalChannel, WebhookApprovalChannel } from '../adapters/app
 import type { ApprovalChannel, ApprovalNotice } from '../adapters/approval-channel.ts';
 import { CommandTransport, CommandWitness, createCommandPreflight } from '../adapters/commands.ts';
 import { FILE_FIELD, HumanFileWatcher } from '../adapters/file-watcher.ts';
-import { loadManifest, pinnedScopeIds, policyDifference, policyRelaxations } from '../adapters/manifest.ts';
+import { changedSections, loadManifest, manifestFingerprint, pinnedScopeIds, policyDifference, policyRelaxations } from '../adapters/manifest.ts';
+import type { ManifestFingerprint } from '../adapters/manifest.ts';
+import { manifestPinPath } from '../adapters/operator-auth.ts';
 import type { ResolvedManifest } from '../adapters/manifest.ts';
 import { COMMAND_MAX_AGE_MS, verifyOperatorCommand } from '../adapters/operator-auth.ts';
 import type { SignedOperatorCommand } from '../adapters/operator-auth.ts';
@@ -158,6 +160,41 @@ function pinOperatorKeys(dbPath: string, publicKeys: Readonly<Record<string, str
   }
 }
 
+/** The fingerprint of the manifest that the operator last accepted for this project, or null. */
+export function readManifestPin(baseDir: string): ManifestFingerprint | null {
+  try {
+    const stored = JSON.parse(fs.readFileSync(manifestPinPath(baseDir), 'utf8')) as ManifestFingerprint;
+    return typeof stored.hash === 'string' && typeof stored.sections === 'object' && stored.sections !== null ? stored : null;
+  } catch {
+    return null;
+  }
+}
+
+export function writeManifestPin(baseDir: string, fingerprint: ManifestFingerprint): void {
+  const file = manifestPinPath(baseDir);
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(file, `${JSON.stringify(fingerprint, null, 2)}\n`, { mode: 0o600 });
+}
+
+/**
+ * The first start of a project records its manifest. A later start with another manifest is
+ * refused: a manifest names the commands that run, so an edit could bring a new deliver command,
+ * a weaker witness or another approval address. The operator reads the change and accepts it.
+ */
+function checkManifestPin(manifest: ResolvedManifest): void {
+  const current = manifestFingerprint(manifest);
+  const accepted = readManifestPin(manifest.baseDir);
+  if (accepted === null) {
+    writeManifestPin(manifest.baseDir, current);
+    return;
+  }
+  if (accepted.hash === current.hash) return;
+  throw new Error(
+    `The manifest changed since this project was last started or accepted. Changed: ${changedSections(accepted, current).join(', ')}. ` +
+      'Read the change. If it is yours, run `certal accept-manifest` as the operator and start again.',
+  );
+}
+
 export function describeOps(ops: readonly { readonly objectId: string; readonly field: string; readonly reversibility: string; readonly externalEffect?: unknown }[]): string[] {
   return ops.slice(0, 20).map((op) => `${op.objectId}.${op.field} ${op.reversibility}${op.externalEffect ? ' +effect' : ''}`);
 }
@@ -276,6 +313,7 @@ export class CertalHost {
 
   static async open(options: HostOptions): Promise<CertalHost> {
     const manifest = loadManifest(options.cwd);
+    checkManifestPin(manifest);
     fs.mkdirSync(manifest.stateDir, { recursive: true });
     claimDirectory(manifest.stateDir);
     const release = (): void => fs.rmSync(path.join(manifest.stateDir, RUNTIME_FILE), { force: true });

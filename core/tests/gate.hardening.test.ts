@@ -13,6 +13,9 @@ import { ensureOperatorKey } from '../adapters/operator-auth.ts';
 import { CertalHost } from '../mcp/host.ts';
 import { MAX_MESSAGE_BYTES, McpGateway, serveHttp } from '../mcp/server.ts';
 
+// What a host keeps outside the project goes to a directory of this test run, not to the home of the developer.
+process.env.CERTAL_HOME ??= fs.mkdtempSync(path.join(os.tmpdir(), 'certal-test-home-'));
+
 const node = process.execPath;
 const repoRoot = path.resolve(import.meta.dirname, '..', '..');
 

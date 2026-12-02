@@ -14,6 +14,9 @@ import { CertalHost } from '../mcp/host.ts';
 import { McpGateway, SUPPORTED_PROTOCOL_VERSIONS, handleRpc, serveHttp, serveStdio } from '../mcp/server.ts';
 import type { AgentReply } from '../mcp/server.ts';
 
+// What a host keeps outside the project goes to a directory of this test run, not to the home of the developer.
+process.env.CERTAL_HOME ??= fs.mkdtempSync(path.join(os.tmpdir(), 'certal-test-home-'));
+
 const node = process.execPath;
 const CLI = path.resolve(import.meta.dirname, '..', '..', 'bin', 'certal.mjs');
 
