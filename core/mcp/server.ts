@@ -5,6 +5,7 @@ import path from 'node:path';
 import { computeScopeHash, computeToolAutonomy, hashCanonical, pendingVerifyEpoch, scopeEpochOf, slotKey } from '../kernel/index.ts';
 import type { AttemptState, AuthContext, Decision, StateOp, StepResult } from '../kernel/index.ts';
 import { claimantsOfPath, linkProblem, normalizeObjectPath } from '../adapters/file-watcher.ts';
+import { pinnedScopeIds } from '../adapters/manifest.ts';
 import { computeClusterId } from '../adapters/tool-sdk.ts';
 import type { CertalHost } from './host.ts';
 
@@ -31,6 +32,8 @@ export interface AgentReply {
   readonly retryable: boolean;
   readonly attemptId?: string;
   readonly batchId?: string;
+  /** One sentence that explains a refusal, where the reason code alone does not. */
+  readonly detail?: string;
 }
 
 const APPROVAL_REASONS = /APPROVAL/;
@@ -129,7 +132,7 @@ export class McpGateway {
     return { origin: { kind: 'Agent', actorId: agentId, taskId, attemptId }, roles: ['executor'], authMethod: 'mcp' };
   }
 
-  private reply(code: Decision['code'], reason: string, scopeId: string, onAllow: string, extra: { attemptId?: string; batchId?: string } = {}): AgentReply {
+  private reply(code: Decision['code'], reason: string, scopeId: string, onAllow: string, extra: { attemptId?: string; batchId?: string; detail?: string } = {}): AgentReply {
     return { decision: code, reason, scopeId, scopeEpoch: scopeEpochOf(this.state, scopeId), ...nextAction(code, reason, onAllow), ...extra };
   }
 
@@ -141,7 +144,7 @@ export class McpGateway {
   private linkProblemOf(scopeId: string, objectId: string): ReturnType<typeof linkProblem> {
     const scope = this.host.manifest.scopes.find((s) => s.id === scopeId);
     if (!scope || scope.paths.length === 0) return null;
-    return linkProblem(this.host.manifest.baseDir, this.host.manifest.scopes, scopeId, objectId);
+    return linkProblem(this.host.manifest.baseDir, this.host.manifest.scopes, scopeId, objectId, pinnedScopeIds(this.host.manifest));
   }
 
   private classOf(scopeId: string, requested: string): string {
@@ -202,7 +205,7 @@ export class McpGateway {
     const objectIds: string[] = [];
     for (const raw of rawOps) {
       const objectId = normalizeObjectPath(str(raw, 'objectId'));
-      const claimants = objectId === null ? [] : claimantsOfPath(this.host.manifest.scopes, objectId);
+      const claimants = objectId === null ? [] : claimantsOfPath(this.host.manifest.scopes, objectId, pinnedScopeIds(this.host.manifest));
       // Two scopes claim the object and neither lies inside the other: a pin on one of them must hold, so nobody may write it.
       if (claimants.length > 1) return this.reply('REJECT', 'OBJECT_SCOPE_AMBIGUOUS', scopeId, '', { attemptId });
       const owner = claimants[0] ?? null;
@@ -211,7 +214,7 @@ export class McpGateway {
       // A scope without paths holds plain ids. An id that reads as a path could name a file that no scope lists.
       if (leased !== undefined && leased.paths.length === 0 && (objectId as string).includes('/')) return this.reply('REJECT', 'OBJECT_OUT_OF_SCOPE', scopeId, '', { attemptId });
       const linked = this.linkProblemOf(scopeId, objectId as string);
-      if (linked) return this.reply('REJECT', linked, scopeId, '', { attemptId });
+      if (linked) return this.reply('REJECT', linked.reason, scopeId, '', { attemptId, detail: linked.detail });
       objectIds.push(objectId as string);
     }
 
@@ -324,7 +327,7 @@ export class McpGateway {
     // The files are checked again: a link may have appeared since the proposal.
     for (const stateOp of attempt.ops) {
       const linked = this.linkProblemOf(attempt.scopeId, stateOp.objectId);
-      if (linked) return this.reply('REJECT', linked, attempt.scopeId, '', { attemptId });
+      if (linked) return this.reply('REJECT', linked.reason, attempt.scopeId, '', { attemptId, detail: linked.detail });
     }
     if (attempt.status === 'VERIFIED' && this.needsApproval(attempt)) {
       // Asked here, before the kernel sees the finalize, so a missing approval does not pause the task for other agents.

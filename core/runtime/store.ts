@@ -90,6 +90,8 @@ export interface EventStore {
   loadLatestCheckpoint(): CheckpointSnapshot | null;
   /** Every stored checkpoint, oldest first. */
   readCheckpoints(): readonly CheckpointSnapshot[];
+  /** The first place where an index column of the log disagrees with the entry it belongs to, or null. */
+  findLogColumnMismatch(): string | null;
   replay(
     hooks?: DeterministicHooks,
   ): {
@@ -381,6 +383,10 @@ export class InMemoryStore implements UnifiedStore {
 
   readCheckpoints(): readonly CheckpointSnapshot[] {
     return [...this.checkpoints];
+  }
+
+  findLogColumnMismatch(): string | null {
+    return null;
   }
 
   listActionable(nowMs: number): readonly OutboxRecord[] {
@@ -892,6 +898,24 @@ export class SQLiteStore implements UnifiedStore {
     return rows.map((row) => JSON.parse(row.snapshot_json) as CheckpointSnapshot);
   }
 
+  findLogColumnMismatch(): string | null {
+    const rows = this.db.prepare('SELECT server_seq, op_id, entry_hash, prev_entry_hash, entry_json FROM log_entries ORDER BY server_seq').all() as {
+      server_seq: number;
+      op_id: string;
+      entry_hash: string;
+      prev_entry_hash: string;
+      entry_json: string;
+    }[];
+    for (const row of rows) {
+      const entry = JSON.parse(row.entry_json) as LogEntry;
+      if (entry.serverSeq !== Number(row.server_seq)) return `server_seq at seq=${row.server_seq}`;
+      if (entry.opId !== row.op_id) return `op_id at seq=${row.server_seq}`;
+      if (entry.entryHash !== row.entry_hash) return `entry_hash at seq=${row.server_seq}`;
+      if (entry.prevEntryHash !== row.prev_entry_hash) return `prev_entry_hash at seq=${row.server_seq}`;
+    }
+    return null;
+  }
+
   private mapOutboxRow(row: Record<string, unknown>): OutboxRecord {
     return {
       effectId: String(row.effect_id),
@@ -1132,6 +1156,8 @@ export function replayFromStore(
   }
 
   if (audit) {
+    const column = store.findLogColumnMismatch();
+    if (column !== null) throw new Error(`LOG_COLUMN_MISMATCH: the column ${column} differs from the stored entry`);
     const orphan = [...checkpointAt.keys()][0];
     if (orphan !== undefined) throw new Error(`CHECKPOINT_STATE_MISMATCH at seq=${orphan}: no log entry has this position`);
     const sameSet = (left: ReadonlySet<string>, right: readonly string[]): boolean => left.size === new Set(right).size && right.every((item) => left.has(item));

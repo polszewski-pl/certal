@@ -405,18 +405,22 @@ export function loadManifest(startDir: string): ResolvedManifest {
   if (files.length === 0) throw new ManifestError([`no ${MANIFEST_FILE} found in ${path.resolve(startDir)} or above it. Run \`certal init\`.`]);
   const problems: string[] = [];
   let layer = emptyLayer();
+  // A file that could not be read leaves holes. The checks of the whole would then report what is not wrong.
+  let unread = false;
   for (const [index, file] of files.entries()) {
     let raw: unknown;
     try {
       raw = JSON.parse(fs.readFileSync(file, 'utf8'));
     } catch (err) {
       problems.push(`${file}: not valid JSON (${(err as Error).message})`);
+      unread = true;
       continue;
     }
     const shape = validateManifest(raw, file);
-    if (shape.length > 0) { problems.push(...shape); continue; }
+    if (shape.length > 0) { problems.push(...shape); unread = true; continue; }
     layer = mergeLayer(layer, raw as CertalManifest, file, problems, index === 0);
   }
+  if (unread) throw new ManifestError(problems);
   const required = (layer.policy.requiredWitnessStages ?? DEFAULT_POLICY.requiredWitnessStages) as readonly WitnessStage[];
   for (const stage of required) {
     if (layer.witness[stage] === undefined) problems.push(`witness.${stage} is required by the policy and has no declaration`);
@@ -482,4 +486,13 @@ export function policyDifference(current: PolicyConfig, next: Partial<PolicyConf
     if (!same(now, merged)) diff[key] = merged;
   }
   return diff as Partial<PolicyConfig>;
+}
+
+/**
+ * The ids of the scopes that a pin of the manifest covers. A pin on the scope `*` covers every
+ * scope. Such a scope wins every overlap with a scope without a pin.
+ */
+export function pinnedScopeIds(manifest: { readonly scopes: readonly ManifestScope[]; readonly pins: readonly ManifestPin[] }): ReadonlySet<string> {
+  if (manifest.pins.some((pin) => pin.scopeId === '*')) return new Set(manifest.scopes.map((s) => s.id));
+  return new Set(manifest.pins.map((pin) => pin.scopeId));
 }

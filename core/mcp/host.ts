@@ -17,7 +17,7 @@ import { LocalCliApprovalChannel, WebhookApprovalChannel } from '../adapters/app
 import type { ApprovalChannel, ApprovalNotice } from '../adapters/approval-channel.ts';
 import { CommandTransport, CommandWitness, createCommandPreflight } from '../adapters/commands.ts';
 import { FILE_FIELD, HumanFileWatcher } from '../adapters/file-watcher.ts';
-import { loadManifest, policyDifference, policyRelaxations } from '../adapters/manifest.ts';
+import { loadManifest, pinnedScopeIds, policyDifference, policyRelaxations } from '../adapters/manifest.ts';
 import type { ResolvedManifest } from '../adapters/manifest.ts';
 import { COMMAND_MAX_AGE_MS, verifyOperatorCommand } from '../adapters/operator-auth.ts';
 import type { SignedOperatorCommand } from '../adapters/operator-auth.ts';
@@ -472,6 +472,7 @@ export class CertalHost {
     this.watcher = new HumanFileWatcher({
       baseDir: this.manifest.baseDir,
       scopes: this.manifest.scopes,
+      pinned: pinnedScopeIds(this.manifest),
       ignore: ['.git', 'node_modules', path.relative(this.manifest.baseDir, this.manifest.stateDir).split(path.sep).join('/') || '.certal'],
       sink: {
         currentHash: (scope, relativePath) =>
