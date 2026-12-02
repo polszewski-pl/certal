@@ -20,6 +20,10 @@ export const SUPPORTED_PROTOCOL_VERSIONS: readonly string[] = ['2025-06-18', '20
 export const PROTOCOL_VERSION = SUPPORTED_PROTOCOL_VERSIONS[0] as string;
 /** Largest message that a transport accepts. */
 export const MAX_MESSAGE_BYTES = 4 * 1024 * 1024;
+/** A request above the limit is read and dropped up to this size, so its sender can get the answer 413. Above it the connection is cut. */
+const MAX_DISCARDED_BYTES = 8 * MAX_MESSAGE_BYTES;
+/** Longest wait for the end of a request that is being dropped. */
+const DISCARD_TIMEOUT_MS = 10_000;
 export const AGENT_ID_PATTERN = /^[A-Za-z0-9_.-]{1,64}$/;
 
 /** Short answer for an agent: what the kernel decided and what the agent may do next. */
@@ -535,20 +539,30 @@ export function serveHttp(gateway: McpGateway, listenHost: string, listenPort: n
     const chunks: Buffer[] = [];
     let size = 0;
     let tooLarge = false;
+    let giveUp: NodeJS.Timeout | null = null;
     req.on('data', (chunk: Buffer) => {
-      if (tooLarge) return;
       size += chunk.length;
+      if (tooLarge) {
+        // A body far above the limit is not read to its end.
+        if (size > MAX_DISCARDED_BYTES) req.destroy();
+        return;
+      }
       if (size <= MAX_MESSAGE_BYTES) { chunks.push(chunk); return; }
-      // Answer at once and keep nothing more. The rest of the body is read and dropped for a moment,
-      // so the client can receive the answer, and then the connection is closed.
+      // Nothing more is kept. The rest of the body is read and dropped, and the answer goes out when the
+      // client has finished sending. An answer that is sent while the client still writes is lost on
+      // some systems: the client sees a reset connection instead of the status.
       tooLarge = true;
       chunks.length = 0;
-      res.writeHead(413, { 'content-type': 'application/json', connection: 'close' });
-      res.end(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32600, message: `request too large: the limit is ${MAX_MESSAGE_BYTES} bytes` } }));
-      setTimeout(() => req.destroy(), 1000).unref();
+      giveUp = setTimeout(() => req.destroy(), DISCARD_TIMEOUT_MS);
+      giveUp.unref();
     });
     req.on('end', () => {
-      if (tooLarge) return;
+      if (tooLarge) {
+        if (giveUp) clearTimeout(giveUp);
+        res.writeHead(413, { 'content-type': 'application/json', connection: 'close' });
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32600, message: `request too large: the limit is ${MAX_MESSAGE_BYTES} bytes` } }));
+        return;
+      }
       let message: unknown;
       try {
         message = JSON.parse(Buffer.concat(chunks).toString('utf8'));

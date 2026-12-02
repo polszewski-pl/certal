@@ -237,30 +237,33 @@ test('mcp over HTTP: a request above the size limit gets 413 with a JSON-RPC err
   const host = await open(p.dir);
   const served = await serveHttp(new McpGateway(host), '127.0.0.1', 0, ['agent-a']);
   try {
-    const body = Buffer.alloc(MAX_MESSAGE_BYTES + 1024 * 1024, 0x20);
-    const answer = await new Promise<{ status: number; text: string }>((resolve, reject) => {
-      const req = http.request({
-        host: '127.0.0.1',
-        port: served.port,
-        path: '/mcp',
-        method: 'POST',
-        headers: { 'content-type': 'application/json', authorization: `Bearer ${served.tokens['agent-a']}`, 'content-length': body.length },
-      }, (res) => {
-        let text = '';
-        res.setEncoding('utf8');
-        res.on('data', (chunk: string) => { text += chunk; });
-        res.on('end', () => resolve({ status: res.statusCode ?? 0, text }));
+    // The answer must arrive every time, also while the client is still sending: repeated, with bodies of several sizes.
+    for (let round = 0; round < 12; round += 1) {
+      const body = Buffer.alloc(MAX_MESSAGE_BYTES + 1 + round * 700_000, 0x20);
+      const answer = await new Promise<{ status: number; text: string }>((resolve, reject) => {
+        const req = http.request({
+          host: '127.0.0.1',
+          port: served.port,
+          path: '/mcp',
+          method: 'POST',
+          headers: { 'content-type': 'application/json', authorization: `Bearer ${served.tokens['agent-a']}`, 'content-length': body.length },
+        }, (res) => {
+          let text = '';
+          res.setEncoding('utf8');
+          res.on('data', (chunk: string) => { text += chunk; });
+          res.on('end', () => resolve({ status: res.statusCode ?? 0, text }));
+        });
+        // The server may stop reading before the body is sent in full. Only a missing answer is a failure.
+        let failed: Error | null = null;
+        req.on('error', (err) => { failed = err; });
+        req.on('close', () => { if (failed) setTimeout(() => reject(failed as Error), 200); });
+        req.end(body);
       });
-      // The server may stop reading before the body is sent in full. Only a missing answer is a failure.
-      let failed: Error | null = null;
-      req.on('error', (err) => { failed = err; });
-      req.on('close', () => { if (failed) setTimeout(() => reject(failed as Error), 200); });
-      req.end(body);
-    });
-    assert.equal(answer.status, 413, answer.text);
-    const parsed = JSON.parse(answer.text) as { jsonrpc: string; id: null; error: { code: number; message: string } };
-    assert.deepEqual([parsed.jsonrpc, parsed.id, parsed.error.code], ['2.0', null, -32600]);
-    assert.match(parsed.error.message, /too large/i);
+      assert.equal(answer.status, 413, answer.text);
+      const parsed = JSON.parse(answer.text) as { jsonrpc: string; id: null; error: { code: number; message: string } };
+      assert.deepEqual([parsed.jsonrpc, parsed.id, parsed.error.code], ['2.0', null, -32600]);
+      assert.match(parsed.error.message, /too large/i);
+    }
 
     // The server still answers the next request.
     const ok = await fetch(`http://127.0.0.1:${served.port}/mcp`, {
