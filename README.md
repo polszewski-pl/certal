@@ -205,7 +205,7 @@ Witness stages run as child processes. The time limit of a stage is the smaller 
 
 **File watcher.** With `"watch": true`, a file in a declared scope that changes without a matching batch becomes a human edit: it raises the epoch of that scope and evicts a colliding agent lease. A deleted file counts too. Other scopes are not touched. A write that matches the hash declared in a finalized batch is the agent's own and is not reported.
 
-**Offline audit.** `certal verify --offline <db>` replays a copy of the database from the first entry. It compares every stored entry with the replayed one, field by field, checks the chain between entries, compares every stored checkpoint with the replayed state at its position, and compares the operation and approval indexes with the log. It needs no manifest: the operator public keys are stored in the database. A running server starts from its newest checkpoint and does not repeat this audit, so run `verify` on a database that someone else could write. `verify` proves that the stored entries are the ones that the stored events give. It does not prove that a field of an event which does not change the outcome, such as a label of the login method, is the one that was first written.
+**Offline audit.** `certal verify --offline <db>` replays a copy of the database from the first entry. It compares every stored entry with the replayed one, field by field, checks the chain between entries, compares every stored checkpoint with the replayed state at its position, and compares the operation and approval indexes with the log. It needs no manifest: the operator public keys are stored in the database. A running server starts from its newest checkpoint and does not repeat this audit, so run `verify` on a database that someone else could write. A repeated request with the same operation id is answered from the record of the first one and leaves no log entry. The kernel counts such requests in the state, so the state hash of a running server can differ from the one that `verify` prints, in two counters only. `verify` leaves these two counters out when it compares a checkpoint. `verify` proves that the stored entries are the ones that the stored events give. It does not prove that a field of an event which does not change the outcome, such as a label of the login method, is the one that was first written.
 
 Limits of this layer:
 
@@ -284,7 +284,7 @@ More limits are listed in [formal/README.md](formal/README.md).
 ## Checks
 
 ```bash
-npm run check          # structure, lint, typecheck, 79 tests, 47 mutants
+npm run check          # structure, lint, typecheck, 80 tests, 47 mutants
 npm run check:formal   # token scan, clean lake build, axiom audit, 5,005 vectors, 3 model mutations
 npm run check:all      # both
 npm run test:bench     # latency of the human lane under agent load

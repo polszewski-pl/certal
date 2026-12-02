@@ -1105,8 +1105,17 @@ export function replayFromStore(
     const stored = checkpointAt.get(state.serverSeq);
     if (!stored) return;
     checkpointAt.delete(state.serverSeq);
-    const replayedHash = computeStateHash(state);
-    if (stored.stateHash !== replayedHash || computeStateHash(stored.state) !== replayedHash) {
+    // A repeated request is answered from the record of the first one and leaves no log entry, but the
+    // kernel counts it, and it counts the secrets that were redacted in it. The log cannot give these two
+    // counters back, so they are left out of the comparison. A live state can only be ahead in them.
+    const withoutReplayCounters = (s: KernelState): string =>
+      computeStateHash({ ...s, metrics: { ...s.metrics, idempotentReplays: 0, redactedSecretsTotal: 0 } });
+    const selfConsistent = computeStateHash(stored.state) === stored.stateHash;
+    const sameState = withoutReplayCounters(stored.state) === withoutReplayCounters(state);
+    const countersAhead =
+      stored.state.metrics.idempotentReplays >= state.metrics.idempotentReplays &&
+      stored.state.metrics.redactedSecretsTotal >= state.metrics.redactedSecretsTotal;
+    if (!selfConsistent || !sameState || !countersAhead) {
       throw new Error(`CHECKPOINT_STATE_MISMATCH at seq=${stored.serverSeq}: the stored snapshot is not the state that the log gives`);
     }
   };

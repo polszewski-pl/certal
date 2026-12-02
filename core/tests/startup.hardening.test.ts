@@ -6,10 +6,11 @@ import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { CommandTransport, createCommandPreflight } from '../adapters/commands.ts';
 import { ManifestError, loadManifest } from '../adapters/manifest.ts';
-import { ensureOperatorKey } from '../adapters/operator-auth.ts';
+import { ensureOperatorKey, signApprovalToken } from '../adapters/operator-auth.ts';
 import { main } from '../cli/main.ts';
+import { computeStateHash } from '../kernel/index.ts';
 import type { KernelState } from '../kernel/index.ts';
-import { CertalHost } from '../mcp/host.ts';
+import { CertalHost, pendingApprovalsOf } from '../mcp/host.ts';
 import { McpGateway } from '../mcp/server.ts';
 import type { OutboxRecord } from '../runtime/index.ts';
 
@@ -187,5 +188,46 @@ test('certal init: the state directory is kept out of version control', async ()
   } finally {
     fs.rmSync(fresh, { recursive: true, force: true });
     fs.rmSync(existing, { recursive: true, force: true });
+  }
+});
+
+test('certal verify: a repeated request, which leaves no log entry, does not fail the audit of a checkpoint', async () => {
+  const dir = project({ tools: { pay: { reversibility: 'IRREVERSIBLE', supportsCas: false } } });
+  const dbPath = path.join(dir, '.certal', 'certal.db');
+  try {
+    const host = await open(dir);
+    const gate = new McpGateway(host);
+    const lease = await gate.leaseAcquire('a', { scopeId: 'orders' });
+    await gate.proposeBatch('a', { attemptId: lease.attemptId, toolId: 'pay', ops: [{ objectId: 'orders/o1', field: 'qty', value: 1 }] });
+    assert.equal((await gate.finalizeBatch('a', { attemptId: lease.attemptId })).decision, 'PAUSE');
+    const pending = pendingApprovalsOf(host.runtime.getState()).find((p) => p.attemptId === lease.attemptId);
+    assert.ok(pending);
+    const token = signApprovalToken(key, { approvalId: 'ap-1', humanId: 'operator', attemptId: lease.attemptId as string, binding: pending.binding, expiresAtMs: Date.now() + 60_000 });
+    assert.equal((await host.operatorCommand('grant', { token })).reason, 'APPROVAL_GRANTED');
+    assert.equal((await gate.finalizeBatch('a', { attemptId: lease.attemptId })).reason, 'BATCH_FINALIZED');
+    // The operator sends the same grant again. The kernel answers from its record and writes no entry.
+    const entries = host.runtime.getState().serverSeq;
+    assert.equal((await host.operatorCommand('grant', { token })).reason, 'APPROVAL_GRANTED');
+    assert.equal(host.runtime.getState().serverSeq, entries);
+    assert.equal(host.runtime.getState().metrics.idempotentReplays, 1);
+    host.close();
+
+    const audit = await cli(['verify', '--offline', dbPath, '--agent']);
+    assert.equal(audit.code, 0, audit.out);
+    assert.match(audit.out, /LOG_VERIFIED/);
+
+    // A checkpoint that differs in anything else is still found.
+    const db = new DatabaseSync(dbPath);
+    const cp = db.prepare('SELECT server_seq AS seq, snapshot_json AS json FROM checkpoints ORDER BY server_seq DESC LIMIT 1').get() as { seq: number; json: string };
+    const snapshot = JSON.parse(cp.json) as { state: KernelState; stateHash: string };
+    const state = { ...snapshot.state, scopeEpochs: { ...snapshot.state.scopeEpochs, orders: 99 } } as KernelState;
+    const stateHash = computeStateHash(state);
+    db.prepare('UPDATE checkpoints SET snapshot_json = ?, state_hash = ? WHERE server_seq = ?').run(JSON.stringify({ ...snapshot, state, stateHash }), stateHash, cp.seq);
+    db.close();
+    const forged = await cli(['verify', '--offline', dbPath, '--agent']);
+    assert.equal(forged.code, 1, forged.out);
+    assert.match(forged.out, /CHECKPOINT_STATE_MISMATCH/);
+  } finally {
+    try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* a failed step may still hold the database file */ }
   }
 });

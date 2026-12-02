@@ -1,6 +1,6 @@
 {
   "name": "certal",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "description": "Deterministic execution firewall and runtime for AI agents. Zero dependencies, SQLite WAL, write-ahead outbox, human-priority undo, and Lean 4 proofs.",
   "license": "MIT",
   "author": "Paweł Olszewski",
