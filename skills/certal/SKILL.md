@@ -42,7 +42,7 @@ Do what `nextLegalAction` says.
 
 - In file mode, never write a file in a declared scope before the finalize answers `ALLOW`, and never write content other than you declared. Such a write is recorded as a human edit and invalidates your own lease.
 - In effect mode, never touch the target yourself. Certal delivers the effect.
-- Use plain relative paths. An absolute path, a `..` segment or an object of another scope is refused with `OBJECT_OUT_OF_SCOPE`. A file that two scopes claim is refused with `OBJECT_SCOPE_AMBIGUOUS`: report it, the operator must fix the manifest.
+- Use plain relative paths. An absolute path, a `..` segment or an object of another scope is refused with `OBJECT_OUT_OF_SCOPE`. A file that two scopes claim is refused with `OBJECT_SCOPE_AMBIGUOUS`: report it, the operator must fix the manifest. A file with a second hard link is refused with `OBJECT_HARD_LINKED`: report it and do not copy the file to get around it.
 - Never retry when `retryable` is `false`.
 - You have no tool to approve, reset, undo or change pins. Those belong to the operator. If you need one, ask the user.
 - A human edit always wins. When a scope epoch rises under you, your attempt is stale: start again from the current state.

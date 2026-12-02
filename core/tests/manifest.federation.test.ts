@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { ManifestError, loadManifest, policyRelaxations, validateManifest } from '../adapters/manifest.ts';
-import { globToRegExp, scopeOfPath } from '../adapters/file-watcher.ts';
+import { matchGlob, scopeOfPath } from '../adapters/file-watcher.ts';
 import { DEFAULT_POLICY } from '../kernel/index.ts';
 
 const repoRoot = path.resolve(import.meta.dirname, '..', '..');
@@ -155,11 +155,11 @@ test('presets and schema: every preset is a valid manifest and the schema names 
 });
 
 test('scopes: glob patterns map a path to its scope', () => {
-  assert.ok(globToRegExp('src/**').test('src/a/b.ts'));
-  assert.ok(globToRegExp('src/**/*.ts').test('src/b.ts'));
-  assert.ok(!globToRegExp('src/*.ts').test('src/a/b.ts'));
-  assert.ok(!globToRegExp('src/**').test('srcx/a.ts'));
-  assert.ok(globToRegExp('a?.txt').test('ab.txt'));
+  assert.ok(matchGlob('src/**', 'src/a/b.ts'));
+  assert.ok(matchGlob('src/**/*.ts', 'src/b.ts'));
+  assert.ok(!matchGlob('src/*.ts', 'src/a/b.ts'));
+  assert.ok(!matchGlob('src/**', 'srcx/a.ts'));
+  assert.ok(matchGlob('a?.txt', 'ab.txt'));
   const scopes = [{ id: 'a', classId: 'file', paths: ['a/**'] }, { id: 'rest', classId: 'file', paths: ['**'] }];
   assert.equal(scopeOfPath(scopes, 'a/one.txt')?.id, 'a');
   assert.equal(scopeOfPath(scopes, path.join('b', 'two.txt'))?.id, 'rest');

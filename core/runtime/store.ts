@@ -88,6 +88,8 @@ export interface EventStore {
   readLogFrom(fromSeqExclusive: number): readonly StoredLogRow[];
   saveCheckpoint(snapshot: CheckpointSnapshot): void;
   loadLatestCheckpoint(): CheckpointSnapshot | null;
+  /** Every stored checkpoint, oldest first. */
+  readCheckpoints(): readonly CheckpointSnapshot[];
   replay(
     hooks?: DeterministicHooks,
   ): {
@@ -375,6 +377,10 @@ export class InMemoryStore implements UnifiedStore {
 
   loadLatestCheckpoint(): CheckpointSnapshot | null {
     return this.checkpoints[this.checkpoints.length - 1] ?? null;
+  }
+
+  readCheckpoints(): readonly CheckpointSnapshot[] {
+    return [...this.checkpoints];
   }
 
   listActionable(nowMs: number): readonly OutboxRecord[] {
@@ -881,6 +887,11 @@ export class SQLiteStore implements UnifiedStore {
     return row ? (JSON.parse(row.snapshot_json) as CheckpointSnapshot) : null;
   }
 
+  readCheckpoints(): readonly CheckpointSnapshot[] {
+    const rows = this.db.prepare('SELECT snapshot_json FROM checkpoints ORDER BY server_seq').all() as { snapshot_json: string }[];
+    return rows.map((row) => JSON.parse(row.snapshot_json) as CheckpointSnapshot);
+  }
+
   private mapOutboxRow(row: Record<string, unknown>): OutboxRecord {
     return {
       effectId: String(row.effect_id),
@@ -1013,7 +1024,15 @@ export class SQLiteStore implements UnifiedStore {
 export function replayFromStore(
   store: EventStore,
   hooks?: DeterministicHooks,
-  options?: { /** Ignore checkpoints and replay every entry from the first one. */ readonly fromGenesis?: boolean },
+  options?: {
+    /** Ignore checkpoints and replay every entry from the first one. */
+    readonly fromGenesis?: boolean;
+    /**
+     * With `fromGenesis`: also compare every stored checkpoint with the replayed state at its
+     * position, and the operation and approval indexes with the log.
+     */
+    readonly audit?: boolean;
+  },
 ): {
   readonly state: KernelState;
   readonly stateHash: string;
@@ -1055,6 +1074,21 @@ export function replayFromStore(
       clusterMap.get(`${toolId}\0${clusterId}`) ?? null,
   };
 
+  const audit = options?.fromGenesis === true && options.audit === true;
+  const checkpointAt = new Map<number, CheckpointSnapshot>();
+  if (audit) for (const stored of store.readCheckpoints()) checkpointAt.set(stored.serverSeq, stored);
+  const checkCheckpoint = (): void => {
+    const stored = checkpointAt.get(state.serverSeq);
+    if (!stored) return;
+    checkpointAt.delete(state.serverSeq);
+    const replayedHash = computeStateHash(state);
+    if (stored.stateHash !== replayedHash || computeStateHash(stored.state) !== replayedHash) {
+      throw new Error(`CHECKPOINT_STATE_MISMATCH at seq=${stored.serverSeq}: the stored snapshot is not the state that the log gives`);
+    }
+  };
+  const loggedOps = new Set<string>();
+  checkCheckpoint();
+
   const rows = store.readLogFrom(state.serverSeq);
   for (const row of rows) {
     if (row.entry.hashAlg !== HASH_ALG) {
@@ -1074,6 +1108,11 @@ export function replayFromStore(
         `REPLAY_ENTRY_HASH_MISMATCH at seq=${row.entry.serverSeq}: expected ${row.entry.entryHash}, got ${res.logEntry.entryHash}`,
       );
     }
+    // The entry hash does not cover every field, so the whole stored entry is compared.
+    if (jcs(res.logEntry) !== jcs(row.entry)) {
+      throw new Error(`REPLAY_ENTRY_MISMATCH at seq=${row.entry.serverSeq}: the stored entry differs from the replayed one`);
+    }
+    loggedOps.add(row.entry.opId);
     if (!seenOps.has(row.entry.opId)) {
       seenOps.set(row.entry.opId, toOpIndexRecord(row.entry));
     }
@@ -1089,6 +1128,19 @@ export function replayFromStore(
       }
     }
     state = res.state;
+    checkCheckpoint();
+  }
+
+  if (audit) {
+    const orphan = [...checkpointAt.keys()][0];
+    if (orphan !== undefined) throw new Error(`CHECKPOINT_STATE_MISMATCH at seq=${orphan}: no log entry has this position`);
+    const sameSet = (left: ReadonlySet<string>, right: readonly string[]): boolean => left.size === new Set(right).size && right.every((item) => left.has(item));
+    if (!sameSet(loggedOps, store.readOpIndexUpTo(Number.MAX_SAFE_INTEGER).map((record) => record.opId))) {
+      throw new Error('INDEX_MISMATCH: the operation index does not hold the same operations as the log');
+    }
+    if (!sameSet(spentSet, store.readSpentApprovalsUpTo(Number.MAX_SAFE_INTEGER))) {
+      throw new Error('INDEX_MISMATCH: the approval index does not hold the same approvals as the log');
+    }
   }
 
   return {

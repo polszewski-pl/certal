@@ -4,7 +4,7 @@ import http from 'node:http';
 import path from 'node:path';
 import { computeScopeHash, computeToolAutonomy, hashCanonical, pendingVerifyEpoch, scopeEpochOf, slotKey } from '../kernel/index.ts';
 import type { AttemptState, AuthContext, Decision, StateOp, StepResult } from '../kernel/index.ts';
-import { claimantsOfPath, normalizeObjectPath } from '../adapters/file-watcher.ts';
+import { claimantsOfPath, linkProblem, normalizeObjectPath } from '../adapters/file-watcher.ts';
 import { computeClusterId } from '../adapters/tool-sdk.ts';
 import type { CertalHost } from './host.ts';
 
@@ -45,7 +45,7 @@ function nextAction(code: Decision['code'], reason: string, onAllow: string): { 
   }
   if (/PIN_TEMP/.test(reason)) return { nextLegalAction: 'wait_for_pin_expiry', retryable: true };
   if (/STALE|LEASE|CONFLICT|EPOCH|NOT_HELD|CAPACITY|BUSY/.test(reason)) return { nextLegalAction: 'certal_lease_acquire', retryable: true };
-  if (/PIN|FORBIDDEN|SCHEMA|UNKNOWN_TOOL|NOT_YOUR|SCOPE_UNDECLARED|CLASS_MISMATCH|OUT_OF_SCOPE|SCOPE_AMBIGUOUS/.test(reason)) return { nextLegalAction: 'stop', retryable: false };
+  if (/PIN|FORBIDDEN|SCHEMA|UNKNOWN_TOOL|NOT_YOUR|SCOPE_UNDECLARED|CLASS_MISMATCH|OUT_OF_SCOPE|SCOPE_AMBIGUOUS|HARD_LINKED/.test(reason)) return { nextLegalAction: 'stop', retryable: false };
   return { nextLegalAction: 'fix_request', retryable: false };
 }
 
@@ -137,6 +137,13 @@ export class McpGateway {
     return this.reply(res.decision.code, res.decision.reason, scopeId, onAllow, extra);
   }
 
+  /** Symbolic and hard links matter only where objects are files: in a scope that lists paths. */
+  private linkProblemOf(scopeId: string, objectId: string): ReturnType<typeof linkProblem> {
+    const scope = this.host.manifest.scopes.find((s) => s.id === scopeId);
+    if (!scope || scope.paths.length === 0) return null;
+    return linkProblem(this.host.manifest.baseDir, this.host.manifest.scopes, scopeId, objectId);
+  }
+
   private classOf(scopeId: string, requested: string): string {
     return requested || this.host.manifest.scopes.find((s) => s.id === scopeId)?.classId || 'default';
   }
@@ -201,6 +208,10 @@ export class McpGateway {
       const owner = claimants[0] ?? null;
       const outside = objectId === null || (owner !== null && owner.id !== scopeId) || (owner === null && leased !== undefined && leased.paths.length > 0);
       if (outside) return this.reply('REJECT', 'OBJECT_OUT_OF_SCOPE', scopeId, '', { attemptId });
+      // A scope without paths holds plain ids. An id that reads as a path could name a file that no scope lists.
+      if (leased !== undefined && leased.paths.length === 0 && (objectId as string).includes('/')) return this.reply('REJECT', 'OBJECT_OUT_OF_SCOPE', scopeId, '', { attemptId });
+      const linked = this.linkProblemOf(scopeId, objectId as string);
+      if (linked) return this.reply('REJECT', linked, scopeId, '', { attemptId });
       objectIds.push(objectId as string);
     }
 
@@ -310,6 +321,11 @@ export class McpGateway {
     const attempt = this.state.activeAttempts.find((a) => a.attemptId === attemptId);
     if (!attempt) return this.reply('REJECT', 'ATTEMPT_NOT_FOUND', '*', '', { attemptId });
     if (attempt.executorId !== agentId) return this.reply('REJECT', 'NOT_YOUR_ATTEMPT', attempt.scopeId, '', { attemptId });
+    // The files are checked again: a link may have appeared since the proposal.
+    for (const stateOp of attempt.ops) {
+      const linked = this.linkProblemOf(attempt.scopeId, stateOp.objectId);
+      if (linked) return this.reply('REJECT', linked, attempt.scopeId, '', { attemptId });
+    }
     if (attempt.status === 'VERIFIED' && this.needsApproval(attempt)) {
       // Asked here, before the kernel sees the finalize, so a missing approval does not pause the task for other agents.
       await this.host.announceApproval(attemptId);
@@ -371,6 +387,8 @@ export async function handleRpc(gateway: McpGateway, agentId: string, message: u
   const isNotification = req.id === undefined;
   const fail = (code: number, text: string): unknown => ({ jsonrpc: '2.0', id: req.id ?? null, error: { code, message: text } });
   if (req.jsonrpc !== '2.0' || typeof req.method !== 'string') return fail(-32600, 'invalid request');
+  // A call without an id gets no answer, so the caller could not learn an attempt id. It is not run.
+  if (req.method === 'tools/call' && (req.id === undefined || req.id === null)) return null;
   try {
     let result: unknown;
     switch (req.method) {
@@ -508,6 +526,9 @@ export function serveHttp(gateway: McpGateway, listenHost: string, listenPort: n
     if (req.method !== 'POST' || req.url !== '/mcp') return send(404, { error: 'not found' });
     const claimed = req.headers['x-certal-agent'];
     if (claimed !== undefined && claimed !== agentId) return send(403, { error: 'AGENT_IDENTITY_MISMATCH' });
+    if (!/^application\/json\s*(;|$)/i.test(String(req.headers['content-type'] ?? ''))) {
+      return send(415, { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'the content type must be application/json' } });
+    }
     const chunks: Buffer[] = [];
     let size = 0;
     let tooLarge = false;
