@@ -2,12 +2,17 @@
 
 ## 0.1.1
 
-Fixes from a second audit. The kernel and the Lean model are unchanged.
+Fixes from two audits of 0.1.0. The kernel and the Lean model are unchanged.
 
 ### Security
 
 - The order of the scopes in a manifest no longer decides who owns a path. A catch-all scope such as `**` placed before a pinned scope took the files of that scope, and the pin did not apply. A whole-directory pattern now gives way to a pattern inside that directory, and a file that two scopes claim in any other way is refused with `OBJECT_SCOPE_AMBIGUOUS`.
 - Path patterns ignore letter case on every platform, so `Policies/x.sql` cannot pass as an object of another scope.
+- A scope without paths takes plain ids only. An id with a `/`, such as `.git/hooks/pre-commit`, is refused there.
+- A pattern with braces, brackets, a backslash or a trailing `/` matched nothing without a warning. Such a manifest is now refused. A pattern without a wildcard covers a directory with everything below it.
+- In a scope that lists paths, a symbolic link into another scope or out of the project and a file with a second hard link are refused, at the proposal and at the finalize.
+- Paths are matched without regular expressions. A long object id could stall the server for more than a minute. Object ids are limited to 1,024 characters, may not hold control or text-direction characters and are stored in Unicode form NFC.
+- `certal verify --offline` compares every stored entry with the replayed one in full, every checkpoint with the replayed state, and both indexes with the log. A changed `applied` field and a forged checkpoint passed before.
 - A pin that names a class other than the class of its scope never applied. Such a manifest is now refused when it is loaded.
 - The per-agent tokens of the HTTP transport moved from `.certal/agents/` in the project to the operator home.
 - A command that ends no longer leaves its background processes running on Linux and macOS, and open pipes of such a process no longer hold the caller.
@@ -15,7 +20,7 @@ Fixes from a second audit. The kernel and the Lean model are unchanged.
 ### Changed
 
 - Presets: `vibeops` has a pinned scope for migration files with `drop` or `truncate` in the name, `exchange-firewall` has a pinned `withdrawals` scope and `solver` a pinned `constraints` scope. Their old class pins never applied.
-- The HTTP transport answers a request above 4 MiB with `413` and a JSON-RPC error.
+- The HTTP transport answers a request above 4 MiB with `413` and a JSON-RPC error, and a request that is not `application/json` with `415`. A `tools/call` without an id is not run.
 - `npm run check` runs the linter.
 - Releases are published from CI with npm trusted publishing and carry a provenance attestation.
 

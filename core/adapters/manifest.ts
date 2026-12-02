@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { patternProblem } from './file-watcher.ts';
 import path from 'node:path';
 import { DEFAULT_POLICY, validatePolicyBounds } from '../kernel/index.ts';
 import type { PinKind, PolicyConfig, Reversibility, WitnessStage } from '../kernel/index.ts';
@@ -178,7 +179,13 @@ export function validateManifest(raw: unknown, label = MANIFEST_FILE): string[] 
         if (!isRecord(s) || !isText(s.id) || !isText(s.classId) || !Array.isArray(s.paths) || !s.paths.every(isText)) {
           bad(`scopes[${i}] needs "id", "classId" and "paths" (a list of glob patterns)`);
         } else if (scopeIds.has(s.id)) bad(`scopes[${i}]: duplicate id "${s.id}"`);
-        else scopeIds.add(s.id);
+        else {
+          scopeIds.add(s.id);
+          for (const pattern of s.paths as string[]) {
+            const problem = patternProblem(pattern);
+            if (problem) bad(`scope "${s.id}": the pattern "${pattern}" ${problem}`);
+          }
+        }
       }
     }
   }

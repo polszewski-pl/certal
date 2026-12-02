@@ -73,6 +73,7 @@ The kernel takes time from `envelope.nowMs` and reaches storage only through `De
 | [sqlite.replay.test.ts](tests/sqlite.replay.test.ts) | Restart, replay from a checkpoint, crash window between outbox and kernel |
 | [e2e.sdk.test.ts](tests/e2e.sdk.test.ts) | Full flows through the SDK, including the trust boundary |
 | [manifest.federation.test.ts](tests/manifest.federation.test.ts) | Manifest shape, presets against the schema, and the rule that a subdirectory cannot relax its parents |
+| [adversarial.hardening.test.ts](tests/adversarial.hardening.test.ts) | Overlapping scopes, pattern syntax, hostile object ids, symbolic and hard links, a changed log entry, a forged checkpoint, HTTP content type |
 | [gate.hardening.test.ts](tests/gate.hardening.test.ts) | Which scope owns a path, letter case, pins that no lease can reach, the presets, background processes of a command, the HTTP size limit |
 | [audit.hardening.test.ts](tests/audit.hardening.test.ts) | Scope and path checks of the MCP gate, per-agent tokens, process-tree timeouts, the stdio size limit, protocol negotiation, CLI error paths |
 | [host.hardening.test.ts](tests/host.hardening.test.ts) | Host start in a halted task, operation ids, the directory owner, pinned operator keys, witness budgets, the asynchronous preflight, file deletion |

@@ -17,34 +17,93 @@ import type { ManifestScope } from './manifest.ts';
 
 export const FILE_FIELD = 'sha256';
 
-/**
- * Converts a glob pattern with `**`, `*` and `?` to a regular expression over `/`-separated paths.
- * The match ignores letter case on every platform, so `Policies/x.sql` and `policies/x.sql`, which are
- * one file on Windows and macOS, always belong to the same scope.
- */
-export function globToRegExp(glob: string): RegExp {
-  let out = '';
-  for (let i = 0; i < glob.length; i += 1) {
-    const ch = glob[i] as string;
-    if (ch === '*') {
-      if (glob[i + 1] === '*') {
-        i += 1;
-        if (glob[i + 1] === '/') { i += 1; out += '(?:.*/)?'; } else out += '.*';
-      } else out += '[^/]*';
-    } else if (ch === '?') out += '[^/]';
-    else out += ch.replace(/[.+^${}()|[\]\\]/g, '\\$&');
+/** Longest object id that the gate reads. */
+export const MAX_OBJECT_ID_LENGTH = 1024;
+
+/** Matches one path segment against a segment pattern with `*` and `?`. Linear in practice, never exponential. */
+function matchSegment(pattern: string, text: string): boolean {
+  let p = 0;
+  let t = 0;
+  let star = -1;
+  let mark = 0;
+  while (t < text.length) {
+    if (p < pattern.length && (pattern[p] === '?' || pattern[p] === text[t])) { p += 1; t += 1; }
+    else if (p < pattern.length && pattern[p] === '*') { star = p; mark = t; p += 1; }
+    else if (star >= 0) { p = star + 1; mark += 1; t = mark; }
+    else return false;
   }
-  return new RegExp(`^${out}$`, 'i');
+  while (p < pattern.length && pattern[p] === '*') p += 1;
+  return p === pattern.length;
+}
+
+/**
+ * Tells whether a `/`-separated path matches a glob pattern. `*` and `?` stay inside one segment,
+ * and a segment `**` stands for any number of segments, also none. A pattern without a wildcard
+ * names a file or a directory with everything below it.
+ *
+ * The match ignores letter case on every platform, so `Policies/x.sql` and `policies/x.sql`, which
+ * are one file on Windows and macOS, always belong to the same scope. It uses no regular expression:
+ * the time grows with the product of the two lengths, so no input can stall it.
+ */
+export function matchGlob(pattern: string, relativePath: string): boolean {
+  const glob = pattern.toLowerCase();
+  const text = relativePath.toLowerCase();
+  if (!/[*?]/.test(glob)) return text === glob || text.startsWith(`${glob}/`);
+  const segments = text.split('/');
+  // `reach[i]` is true when the pattern read so far matches the first `i` segments of the path.
+  let reach = new Array<boolean>(segments.length + 1).fill(false);
+  reach[0] = true;
+  for (const part of glob.split('/')) {
+    const next = new Array<boolean>(segments.length + 1).fill(false);
+    if (part === '**') {
+      let open = false;
+      for (let i = 0; i <= segments.length; i += 1) {
+        open = open || reach[i] === true;
+        next[i] = open;
+      }
+    } else {
+      const segmentPattern = part.replace(/\*+/g, '*');
+      for (let i = 0; i < segments.length; i += 1) {
+        if (reach[i] === true && matchSegment(segmentPattern, segments[i] as string)) next[i + 1] = true;
+      }
+    }
+    reach = next;
+  }
+  return reach[segments.length] === true;
+}
+
+/** The reason why a text cannot be a path pattern of a scope, or null. */
+export function patternProblem(pattern: string): string | null {
+  if (pattern === '') return 'is empty';
+  if (/[{}[\]]/.test(pattern)) return 'uses "{", "}", "[" or "]", which the matcher does not have; write one pattern per alternative';
+  if (pattern.includes('\\')) return 'uses "\\"; write "/" between directories';
+  if (pattern.startsWith('/') || /^[A-Za-z]:/.test(pattern)) return 'is absolute; write it relative to the manifest';
+  if (pattern.endsWith('/')) return `ends with "/"; write "${pattern}**" for everything in the directory`;
+  if (pattern.split('/').some((segment) => segment === '..' || segment === '.' || segment === '')) return 'has an empty, "." or ".." segment';
+  return null;
+}
+
+/** True for a control character and for a mark that changes the direction of the text around it. */
+function hasUnsafeCharacter(text: string): boolean {
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code <= 0x1f || (code >= 0x7f && code <= 0x9f)) return true;
+    if (code === 0x200e || code === 0x200f || (code >= 0x202a && code <= 0x202e) || (code >= 0x2066 && code <= 0x2069)) return true;
+  }
+  return false;
 }
 
 /**
  * One spelling for an object id that may be a path: `/` as the separator, no leading `./`, no empty
- * segments. Returns null for an absolute path and for a path with a `..` segment, so two spellings
- * can never name the same file and no id can leave the project directory.
+ * segments, Unicode form NFC. Returns null for an absolute path, for a path with a `..` segment, for
+ * an id longer than 1024 characters and for an id with a control or text-direction character, so two
+ * spellings can never name the same file, no id can leave the project directory, and an id reads in
+ * a log the way it is stored.
  */
 export function normalizeObjectPath(input: string): string | null {
-  if (typeof input !== 'string' || input === '') return null;
-  const slashed = input.replace(/\\/g, '/');
+  if (typeof input !== 'string' || input === '' || input.length > MAX_OBJECT_ID_LENGTH) return null;
+  if (hasUnsafeCharacter(input)) return null;
+  const slashed = input.normalize('NFC').replace(/\\/g, '/');
   if (slashed.startsWith('/') || /^[A-Za-z]:(\/|$)/.test(slashed)) return null;
   const parts = slashed.split('/').filter((segment) => segment !== '' && segment !== '.');
   if (parts.length === 0 || parts.includes('..')) return null;
@@ -54,6 +113,8 @@ export function normalizeObjectPath(input: string): string | null {
 /** The directory of a whole-directory pattern: `''` for `**`, `'src/'` for `src/**`. Null for any other pattern. */
 function wholeDirectory(pattern: string): string | null {
   if (pattern === '**') return '';
+  // A pattern without a wildcard covers that path and everything below it.
+  if (!/[*?]/.test(pattern)) return `${pattern.toLowerCase()}/`;
   if (!pattern.endsWith('/**')) return null;
   const dir = pattern.slice(0, -2);
   return /[*?]/.test(dir) ? null : dir.toLowerCase();
@@ -80,7 +141,7 @@ export function claimantsOfPath(scopes: readonly ManifestScope[], relativePath: 
   const normalized = normalizeObjectPath(relativePath);
   if (normalized === null) return [];
   const matches = scopes
-    .map((scope) => ({ scope, patterns: scope.paths.filter((pattern) => globToRegExp(pattern).test(normalized)) }))
+    .map((scope) => ({ scope, patterns: scope.paths.filter((pattern) => matchGlob(pattern, normalized)) }))
     .filter((entry) => entry.patterns.length > 0);
   const givesWay = (wide: (typeof matches)[number], narrow: (typeof matches)[number]): boolean =>
     wide.patterns.every((pattern) => {
@@ -100,6 +161,40 @@ export function claimantsOfPath(scopes: readonly ManifestScope[], relativePath: 
 export function scopeOfPath(scopes: readonly ManifestScope[], relativePath: string): ManifestScope | null {
   const claimants = claimantsOfPath(scopes, relativePath);
   return claimants.length === 1 ? (claimants[0] as ManifestScope) : null;
+}
+
+/**
+ * Checks where a write to an object of a file scope would really land. Returns the reason for a
+ * refusal, or null.
+ *
+ * A symbolic link, also one in a parent directory, can lead the write into another scope or out of
+ * the project: the real path must belong to the leased scope. A file with a second hard link has
+ * another name that this check cannot see, so it is refused.
+ */
+export function linkProblem(baseDir: string, scopes: readonly ManifestScope[], scopeId: string, objectId: string): 'OBJECT_OUT_OF_SCOPE' | 'OBJECT_HARD_LINKED' | null {
+  const parts = objectId.split('/');
+  let existing = parts.length;
+  // The deepest part of the path that exists. A link below it cannot exist.
+  while (existing > 0 && fs.lstatSync(path.join(baseDir, ...parts.slice(0, existing)), { throwIfNoEntry: false }) === undefined) existing -= 1;
+  if (existing === 0) return null;
+  let real: string;
+  let realBase: string;
+  try {
+    realBase = fs.realpathSync.native(baseDir);
+    real = fs.realpathSync.native(path.join(baseDir, ...parts.slice(0, existing)));
+  } catch {
+    // A link that leads nowhere, or a path that cannot be read.
+    return 'OBJECT_OUT_OF_SCOPE';
+  }
+  const relative = path.relative(realBase, path.join(real, ...parts.slice(existing)));
+  if (relative === '' || relative.startsWith('..') || path.isAbsolute(relative)) return 'OBJECT_OUT_OF_SCOPE';
+  const claimants = claimantsOfPath(scopes, relative.split(path.sep).join('/'));
+  if (claimants.length !== 1 || claimants[0]?.id !== scopeId) return 'OBJECT_OUT_OF_SCOPE';
+  if (existing === parts.length) {
+    const stat = fs.statSync(real, { throwIfNoEntry: false });
+    if (stat?.isFile() && stat.nlink > 1) return 'OBJECT_HARD_LINKED';
+  }
+  return null;
 }
 
 export function hashFile(file: string): string | null {

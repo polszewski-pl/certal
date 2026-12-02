@@ -312,11 +312,11 @@ function cmdVerify(parsed: Parsed, out: Output): number {
     const keys = readStoredOperatorKeys(copy);
     const store = new SQLiteStore(copy);
     try {
-      const replayed = replayFromStore(store, { signatureVerifier: createKeyringSignatureVerifier({ ed25519PublicKeysPem: keys }) }, { fromGenesis: true });
+      const replayed = replayFromStore(store, { signatureVerifier: createKeyringSignatureVerifier({ ed25519PublicKeysPem: keys }) }, { fromGenesis: true, audit: true });
       const report = { entries: replayed.replayedEntries, lastEntryHash: replayed.lastEntryHash, stateHash: replayed.stateHash, taskStatus: replayed.state.taskStatus, operatorKeys: Object.keys(keys) };
       if (out.agent) out.json({ decision: 'ALLOW', reason: 'LOG_VERIFIED', ...report });
       else {
-        out.line(`OK: ${report.entries} log entries, hash chain intact, replay matches every entry hash.`);
+        out.line(`OK: ${report.entries} log entries, hash chain intact, replay matches every entry, every checkpoint and both indexes.`);
         out.line(`last entry hash  ${report.lastEntryHash}`);
         out.line(`state hash       ${report.stateHash}`);
         out.line(`task status      ${report.taskStatus}`);
