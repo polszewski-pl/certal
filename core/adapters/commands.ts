@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import type { ChildProcess } from 'node:child_process';
 import type { Binding, KernelState, StateOp, WitnessStage } from '../kernel/index.ts';
 import type { DeliveryAdapterOutcome, OutboxPreflightCheck, OutboxRecord, OutboxTransport } from '../runtime/index.ts';
 import type { WitnessStageExecution } from './contracts.ts';
@@ -21,7 +22,26 @@ export interface CommandResult {
 const OUTPUT_LIMIT = 64 * 1024;
 const DEFAULT_TIMEOUT_MS = 60_000;
 
-/** Runs one command with a hard wall-clock limit. The process is killed when the limit passes. */
+/** Kills a process with everything it started. A plain kill would leave grandchildren running. */
+function killTree(child: ChildProcess): void {
+  if (child.pid === undefined) return;
+  if (process.platform === 'win32') {
+    spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true }).on('error', () => child.kill());
+    return;
+  }
+  try {
+    // The child leads its own process group (see `detached` below), so the negative pid addresses the group.
+    process.kill(-child.pid, 'SIGKILL');
+  } catch {
+    child.kill('SIGKILL');
+  }
+}
+
+/**
+ * Runs one command with a hard wall-clock limit. When the limit passes, the whole process tree is
+ * killed and the call returns as soon as the process is gone, also when a grandchild still holds
+ * the output pipes.
+ */
 export function runCommand(command: Command, input: unknown, cwd: string, timeoutMs: number): Promise<CommandResult> {
   return new Promise((resolve) => {
     const started = performance.now();
@@ -29,20 +49,36 @@ export function runCommand(command: Command, input: unknown, cwd: string, timeou
     let stderr = '';
     let timedOut = false;
     let settled = false;
+    let drain: NodeJS.Timeout | null = null;
     const finish = (exitCode: number | null): void => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      resolve({ exitCode, timedOut, wallMs: Math.round(performance.now() - started), stdout, stderr });
+      if (drain) clearTimeout(drain);
+      resolve({ exitCode: timedOut ? null : exitCode, timedOut, wallMs: Math.round(performance.now() - started), stdout, stderr });
     };
-    const child = spawn(command[0] as string, command.slice(1), { cwd, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+    const child = spawn(command[0] as string, command.slice(1), {
+      cwd,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+      detached: process.platform !== 'win32',
+    });
     const timer = setTimeout(() => {
       timedOut = true;
-      child.kill('SIGKILL');
+      killTree(child);
+      child.stdout.destroy();
+      child.stderr.destroy();
+      // Normally `exit` follows at once. This is the last resort for a process that cannot be killed.
+      drain = setTimeout(() => finish(null), 1000);
     }, Math.max(1, timeoutMs));
     child.stdout.on('data', (chunk: Buffer) => { if (stdout.length < OUTPUT_LIMIT) stdout += chunk.toString('utf8'); });
     child.stderr.on('data', (chunk: Buffer) => { if (stderr.length < OUTPUT_LIMIT) stderr += chunk.toString('utf8'); });
     child.on('error', (err) => { stderr += String(err); finish(null); });
+    child.on('exit', (code) => {
+      if (timedOut) finish(null);
+      // `close` brings the rest of the output. A grandchild that keeps the pipes open must not hold the answer.
+      else if (!drain) drain = setTimeout(() => finish(code), 200);
+    });
     child.on('close', (code) => finish(code));
     child.stdin.on('error', () => {});
     child.stdin.end(JSON.stringify(input));

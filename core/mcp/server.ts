@@ -2,9 +2,9 @@ import { randomBytes, timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
-import readline from 'node:readline';
 import { computeScopeHash, computeToolAutonomy, hashCanonical, pendingVerifyEpoch, scopeEpochOf, slotKey } from '../kernel/index.ts';
 import type { AttemptState, AuthContext, Decision, StateOp, StepResult } from '../kernel/index.ts';
+import { normalizeObjectPath, scopeOfPath } from '../adapters/file-watcher.ts';
 import { computeClusterId } from '../adapters/tool-sdk.ts';
 import type { CertalHost } from './host.ts';
 
@@ -14,7 +14,11 @@ import type { CertalHost } from './host.ts';
  * changes are not tools. They belong to the operator and go through the signed CLI channel.
  */
 
-export const PROTOCOL_VERSION = '2025-06-18';
+/** MCP protocol versions that this server speaks, newest first. */
+export const SUPPORTED_PROTOCOL_VERSIONS: readonly string[] = ['2025-06-18', '2025-03-26', '2024-11-05'];
+export const PROTOCOL_VERSION = SUPPORTED_PROTOCOL_VERSIONS[0] as string;
+/** Largest message that a transport accepts. */
+export const MAX_MESSAGE_BYTES = 4 * 1024 * 1024;
 export const AGENT_ID_PATTERN = /^[A-Za-z0-9_.-]{1,64}$/;
 
 /** Short answer for an agent: what the kernel decided and what the agent may do next. */
@@ -41,7 +45,7 @@ function nextAction(code: Decision['code'], reason: string, onAllow: string): { 
   }
   if (/PIN_TEMP/.test(reason)) return { nextLegalAction: 'wait_for_pin_expiry', retryable: true };
   if (/STALE|LEASE|CONFLICT|EPOCH|NOT_HELD|CAPACITY|BUSY/.test(reason)) return { nextLegalAction: 'certal_lease_acquire', retryable: true };
-  if (/PIN|FORBIDDEN|SCHEMA|UNKNOWN_TOOL|NOT_YOUR/.test(reason)) return { nextLegalAction: 'stop', retryable: false };
+  if (/PIN|FORBIDDEN|SCHEMA|UNKNOWN_TOOL|NOT_YOUR|SCOPE_UNDECLARED|CLASS_MISMATCH|OUT_OF_SCOPE/.test(reason)) return { nextLegalAction: 'stop', retryable: false };
   return { nextLegalAction: 'fix_request', retryable: false };
 }
 
@@ -140,6 +144,11 @@ export class McpGateway {
   async leaseAcquire(agentId: string, args: Args): Promise<AgentReply> {
     const scopeId = str(args, 'scopeId');
     if (!scopeId) return this.reply('REJECT', 'SCHEMA_SCOPE_REQUIRED', '*', '');
+    // A manifest that declares scopes is a closed list: an invented scope would have no pins.
+    const declared = this.host.manifest.scopes;
+    const scope = declared.find((s) => s.id === scopeId);
+    if (declared.length > 0 && !scope) return this.reply('REJECT', 'SCOPE_UNDECLARED', scopeId, '');
+    if (scope && str(args, 'classId') && str(args, 'classId') !== scope.classId) return this.reply('REJECT', 'CLASS_MISMATCH', scopeId, '');
     const classId = this.classOf(scopeId, str(args, 'classId'));
     this.counter += 1;
     const attemptId = `${agentId}-${this.state.serverSeq}-${this.counter}-${randomBytes(3).toString('hex')}`;
@@ -180,6 +189,17 @@ export class McpGateway {
     if (rawOps.length === 0 || rawOps.some((op) => !str(op, 'objectId') || !str(op, 'field') || !('value' in op))) {
       return this.reply('REJECT', 'SCHEMA_OPS_INVALID', scopeId, '', { attemptId });
     }
+    // Every object must belong to the leased scope. Without this check a lease on one scope
+    // could write an object that a pin protects in another scope.
+    const leased = this.host.manifest.scopes.find((s) => s.id === scopeId);
+    const objectIds: string[] = [];
+    for (const raw of rawOps) {
+      const objectId = normalizeObjectPath(str(raw, 'objectId'));
+      const owner = objectId === null ? null : scopeOfPath(this.host.manifest.scopes, objectId);
+      const outside = objectId === null || (owner !== null && owner.id !== scopeId) || (owner === null && leased !== undefined && leased.paths.length > 0);
+      if (outside) return this.reply('REJECT', 'OBJECT_OUT_OF_SCOPE', scopeId, '', { attemptId });
+      objectIds.push(objectId as string);
+    }
 
     const auth = this.auth(agentId, attemptId, taskId);
     const scopeHash = computeScopeHash(this.state, scopeId, classId);
@@ -188,7 +208,7 @@ export class McpGateway {
       attemptId,
       taskId,
       toolId,
-      clusterId: computeClusterId(scopeId, str(rawOps[0] as Args, 'objectId')),
+      clusterId: computeClusterId(scopeId, objectIds[0] as string),
       executorId: agentId,
       scopeId,
       classId,
@@ -197,7 +217,7 @@ export class McpGateway {
     if (opened.decision.code !== 'ALLOW') return this.fromStep(opened, scopeId, '', { attemptId });
 
     const ops: StateOp[] = rawOps.map((op, opIndex) => {
-      const objectId = str(op, 'objectId');
+      const objectId = objectIds[opIndex] as string;
       const field = str(op, 'field');
       const slot = this.state.slots[slotKey(scopeId, classId, objectId, field)];
       const effect = op.effect as Args | undefined;
@@ -353,7 +373,8 @@ export async function handleRpc(gateway: McpGateway, agentId: string, message: u
     switch (req.method) {
       case 'initialize':
         result = {
-          protocolVersion: typeof req.params?.protocolVersion === 'string' ? req.params.protocolVersion : PROTOCOL_VERSION,
+          // The client's version when this server speaks it, otherwise the newest one this server speaks.
+          protocolVersion: SUPPORTED_PROTOCOL_VERSIONS.includes(req.params?.protocolVersion as string) ? (req.params?.protocolVersion as string) : PROTOCOL_VERSION,
           capabilities: { tools: {} },
           serverInfo: { name: 'certal', version: packageVersion() },
         };
@@ -368,7 +389,9 @@ export async function handleRpc(gateway: McpGateway, agentId: string, message: u
         const name = typeof req.params?.name === 'string' ? req.params.name : '';
         const args = (typeof req.params?.arguments === 'object' && req.params.arguments !== null ? req.params.arguments : {}) as Args;
         const out = await gateway.call(agentId, name, args);
-        result = { content: [{ type: 'text', text: JSON.stringify(out) }], isError: false };
+        // A refusal is an error result, so a client that only looks at the flag does not go on. PAUSE is not: the agent waits.
+        const decision = (out as { decision?: string }).decision;
+        result = { content: [{ type: 'text', text: JSON.stringify(out) }], isError: decision === 'REJECT' || decision === 'HALT' };
         break;
       }
       default:
@@ -382,57 +405,111 @@ export async function handleRpc(gateway: McpGateway, agentId: string, message: u
   }
 }
 
-/** Serves MCP over stdin and stdout, one JSON message per line. One process is one agent. */
+/**
+ * Serves MCP over stdin and stdout, one JSON message per line. One process is one agent.
+ * The size limit is applied to the raw input before a line is complete, so a line without an end
+ * cannot fill the memory. The rest of an oversized line is dropped.
+ */
 export function serveStdio(gateway: McpGateway, agentId: string, input: NodeJS.ReadableStream, output: NodeJS.WritableStream): Promise<void> {
   return new Promise((resolve) => {
-    const lines = readline.createInterface({ input, crlfDelay: Infinity });
     let chain: Promise<void> = Promise.resolve();
-    lines.on('line', (line) => {
+    let parts: Buffer[] = [];
+    let size = 0;
+    let discarding = false;
+    const send = (message: unknown): void => void output.write(`${JSON.stringify(message)}\n`);
+    const handleLine = (line: string): void => {
       if (line.trim() === '') return;
       chain = chain.then(async () => {
         let message: unknown;
         try {
           message = JSON.parse(line);
         } catch {
-          output.write(`${JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'parse error' } })}\n`);
+          send({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'parse error' } });
           return;
         }
         const answer = await handleRpc(gateway, agentId, message);
-        if (answer !== null) output.write(`${JSON.stringify(answer)}\n`);
+        if (answer !== null) send(answer);
       });
+    };
+    const flush = (): void => {
+      const line = Buffer.concat(parts, size).toString('utf8');
+      parts = [];
+      size = 0;
+      handleLine(line);
+    };
+    input.on('data', (chunk: Buffer | string) => {
+      let rest = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, 'utf8');
+      while (rest.length > 0) {
+        const newline = rest.indexOf(0x0a);
+        const piece = newline >= 0 ? rest.subarray(0, newline) : rest;
+        if (!discarding) {
+          if (size + piece.length > MAX_MESSAGE_BYTES) {
+            discarding = true;
+            parts = [];
+            size = 0;
+            chain = chain.then(() => send({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'message exceeds the 4 MiB limit' } }));
+          } else {
+            parts.push(piece);
+            size += piece.length;
+          }
+        }
+        if (newline < 0) break;
+        if (discarding) discarding = false;
+        else flush();
+        rest = rest.subarray(newline + 1);
+      }
     });
-    lines.on('close', () => void chain.then(resolve));
+    input.on('end', () => {
+      if (!discarding && size > 0) flush();
+      void chain.then(resolve);
+    });
   });
 }
 
 export interface HttpMcpServer {
   readonly server: http.Server;
   readonly port: number;
-  readonly token: string;
+  /** One bearer token per agent id. */
+  readonly tokens: Readonly<Record<string, string>>;
 }
 
 /**
- * Serves MCP over HTTP on a local address. Every request needs the bearer token created at start.
- * The agent names itself in the `x-certal-agent` header, so several agents can share one server.
+ * Serves MCP over HTTP on a local address. Every agent has a bearer token of its own, created at
+ * start, and the token alone decides who the caller is. A request whose `x-certal-agent` header
+ * names another agent is refused, so one agent cannot act as another.
  */
-export function serveHttp(gateway: McpGateway, listenHost: string, listenPort: number): Promise<HttpMcpServer> {
-  const token = randomBytes(32).toString('hex');
-  const expected = Buffer.from(`Bearer ${token}`, 'utf8');
+export function serveHttp(gateway: McpGateway, listenHost: string, listenPort: number, agents: readonly string[] = ['agent-1']): Promise<HttpMcpServer> {
+  const tokens: Record<string, string> = {};
+  const expected: { readonly agentId: string; readonly header: Buffer }[] = [];
+  for (const agentId of agents) {
+    const token = randomBytes(32).toString('hex');
+    tokens[agentId] = token;
+    expected.push({ agentId, header: Buffer.from(`Bearer ${token}`, 'utf8') });
+  }
+  const agentOf = (authorization: string): string | null => {
+    const given = Buffer.from(authorization, 'utf8');
+    let found: string | null = null;
+    // Every token is compared, so the time does not tell which agent a near miss belongs to.
+    for (const entry of expected) {
+      if (given.length === entry.header.length && timingSafeEqual(given, entry.header)) found = entry.agentId;
+    }
+    return found;
+  };
   const server = http.createServer((req, res) => {
     const send = (status: number, body: unknown): void => {
       res.writeHead(status, { 'content-type': 'application/json' });
       res.end(body === null ? '' : JSON.stringify(body));
     };
-    const given = Buffer.from(String(req.headers.authorization ?? ''), 'utf8');
-    if (given.length !== expected.length || !timingSafeEqual(given, expected)) return send(401, { error: 'unauthorized' });
+    const agentId = agentOf(String(req.headers.authorization ?? ''));
+    if (agentId === null) return send(401, { error: 'unauthorized' });
     if (req.method !== 'POST' || req.url !== '/mcp') return send(404, { error: 'not found' });
-    const agentId = String(req.headers['x-certal-agent'] ?? 'agent');
-    if (!AGENT_ID_PATTERN.test(agentId)) return send(400, { error: 'bad x-certal-agent header' });
+    const claimed = req.headers['x-certal-agent'];
+    if (claimed !== undefined && claimed !== agentId) return send(403, { error: 'AGENT_IDENTITY_MISMATCH' });
     const chunks: Buffer[] = [];
     let size = 0;
     req.on('data', (chunk: Buffer) => {
       size += chunk.length;
-      if (size > 4_000_000) req.destroy();
+      if (size > MAX_MESSAGE_BYTES) req.destroy();
       else chunks.push(chunk);
     });
     req.on('end', () => {
@@ -451,7 +528,7 @@ export function serveHttp(gateway: McpGateway, listenHost: string, listenPort: n
     server.once('error', reject);
     server.listen(listenPort, listenHost, () => {
       const address = server.address();
-      resolve({ server, port: typeof address === 'object' && address ? address.port : listenPort, token });
+      resolve({ server, port: typeof address === 'object' && address ? address.port : listenPort, tokens });
     });
   });
 }

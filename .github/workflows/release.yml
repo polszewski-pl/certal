@@ -1,0 +1,54 @@
+name: Release
+
+# Publishes the package to npm when a version tag is pushed.
+# The package carries an npm provenance attestation that ties it to this commit and this workflow.
+# Needs the repository secret NPM_TOKEN (an npm automation token with publish rights).
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: publish to npm
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+          cache: npm
+      - name: Check that the tag matches the package version
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          if [ "v${version}" != "${GITHUB_REF_NAME}" ]; then
+            echo "Tag ${GITHUB_REF_NAME} does not match package.json version ${version}" >&2
+            exit 1
+          fi
+      - run: npm ci
+      - run: npm run check
+      - run: npm run build
+      - name: Install the tarball in an empty project and run it
+        run: |
+          npm pack
+          work="$(mktemp -d)"
+          cd "$work"
+          npm init -y > /dev/null
+          npm install --no-audit --no-fund "$GITHUB_WORKSPACE/certal-${GITHUB_REF_NAME#v}.tgz"
+          export CERTAL_HOME="$work/operator-home"
+          npx --no-install certal init --preset sdk
+          npx --no-install certal status --agent
+          node --input-type=module -e "await Promise.all(['certal/kernel','certal/runtime','certal/adapters','certal/mcp'].map((m) => import(m)))"
+      - run: npm publish --provenance --access public
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}

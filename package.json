@@ -3,6 +3,15 @@
   "version": "0.1.0",
   "description": "Deterministic execution firewall and runtime for AI agents. Zero dependencies, SQLite WAL, write-ahead outbox, human-priority undo, and Lean 4 proofs.",
   "license": "MIT",
+  "author": "Paweł Olszewski",
+  "homepage": "https://github.com/polszewski-pl/certal#readme",
+  "bugs": {
+    "url": "https://github.com/polszewski-pl/certal/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/polszewski-pl/certal.git"
+  },
   "type": "module",
   "engines": {
     "node": ">=24.0.0"
@@ -38,7 +47,9 @@
     ".claude-plugin",
     "certal.schema.json",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "CHANGELOG.md",
+    "SECURITY.md"
   ],
   "keywords": [
     "ai-agents",
@@ -57,12 +68,13 @@
   "scripts": {
     "build": "node tools/build.mjs",
     "typecheck": "node tools/typecheck.mjs",
-    "test": "node --test core/tests/kernel.laws.test.ts core/tests/interleavings.bfs.test.ts core/tests/sqlite.replay.test.ts core/tests/e2e.sdk.test.ts core/tests/manifest.federation.test.ts core/tests/host.hardening.test.ts core/tests/e2e.cli-mcp.test.ts",
+    "lint": "biome check core tools bin",
+    "test": "node --test core/tests/kernel.laws.test.ts core/tests/interleavings.bfs.test.ts core/tests/sqlite.replay.test.ts core/tests/e2e.sdk.test.ts core/tests/manifest.federation.test.ts core/tests/host.hardening.test.ts core/tests/audit.hardening.test.ts core/tests/e2e.cli-mcp.test.ts",
     "test:laws": "node --test core/tests/kernel.laws.test.ts",
     "test:bfs": "node --test core/tests/interleavings.bfs.test.ts",
     "test:replay": "node --test core/tests/sqlite.replay.test.ts",
     "test:e2e": "node --test core/tests/e2e.sdk.test.ts",
-    "test:cli": "node --test core/tests/manifest.federation.test.ts core/tests/host.hardening.test.ts core/tests/e2e.cli-mcp.test.ts",
+    "test:cli": "node --test core/tests/manifest.federation.test.ts core/tests/host.hardening.test.ts core/tests/audit.hardening.test.ts core/tests/e2e.cli-mcp.test.ts",
     "test:mutations": "node core/tests/probe.mutations.ts",
     "test:bench": "node core/tests/bench.human-lane.ts",
     "test:bench:cli": "node core/tests/bench.cli.ts",
@@ -74,11 +86,8 @@
     "prepack": "npm run build"
   },
   "devDependencies": {
+    "@biomejs/biome": "2.6.9",
     "@types/node": "^24.19.4",
     "typescript": "^7.0.2"
-  },
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/polszewski-pl/certal.git"
   }
 }
