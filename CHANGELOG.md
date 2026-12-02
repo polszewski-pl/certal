@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.5
+
+### Fixed
+
+- The HTTP transport sent `413` while the client was still sending the body and then closed the connection. On Windows the client could see a reset connection instead of the status. The body is now read and dropped first, up to 32 MiB, and the answer follows.
+
 ## 0.1.4
 
 ### Fixed
