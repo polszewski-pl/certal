@@ -7,7 +7,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { HumanFileWatcher, scopeOfPath } from '../adapters/file-watcher.ts';
-import { ManifestError, loadManifest } from '../adapters/manifest.ts';
+import { ManifestError, loadManifest, pinnedScopeIds } from '../adapters/manifest.ts';
 import type { ManifestScope } from '../adapters/manifest.ts';
 import { ensureOperatorKey } from '../adapters/operator-auth.ts';
 import { CertalHost } from '../mcp/host.ts';
@@ -60,10 +60,7 @@ test('scopes: a catch-all scope before a pinned scope does not take its files, w
       { id: 'src', classId: 'file', paths: ['src/**'] },
       { id: 'secrets', classId: 'secret', paths: ['**/*.secret'] },
     ],
-    pins: [
-      { id: 'rls-human-only', kind: 'H', scopeId: 'access', classId: '*', rule: 'row level security is changed by a human' },
-      { id: 'secrets-human-only', kind: 'H', scopeId: 'secrets', classId: '*', rule: 'secrets are changed by a human' },
-    ],
+    pins: [{ id: 'rls-human-only', kind: 'H', scopeId: 'access', classId: '*', rule: 'row level security is changed by a human' }],
   });
   const host = await open(p.dir);
   try {
@@ -77,7 +74,7 @@ test('scopes: a catch-all scope before a pinned scope does not take its files, w
     assert.equal(free.decision, 'ALLOW', JSON.stringify(free));
     assert.equal((await gate.finalizeBatch('a', { attemptId: lease.attemptId })).reason, 'BATCH_FINALIZED');
 
-    // A file that two scopes claim is refused under either lease, so the pin on one of them cannot be passed.
+    // A file that two scopes without a pin claim, where neither lies inside the other, is refused under either lease.
     const src = await gate.leaseAcquire('b', { scopeId: 'src' });
     assert.equal(src.decision, 'ALLOW', JSON.stringify(src));
     const both = await gate.proposeBatch('b', { attemptId: src.attemptId, toolId: 'edit', ops: [op('src/a.secret')] });
@@ -175,8 +172,8 @@ test('vibeops preset: an agent cannot change a DROP or TRUNCATE migration', asyn
   try {
     const gate = new McpGateway(host);
     const destructive = ['migrations/002_drop_users.sql', 'migrations/2026/010_TRUNCATE_logs.sql', 'supabase/migrations/003_Drop_index.sql'];
-    assert.equal(scopeOfPath(host.manifest.scopes, 'migrations/001_add_users.sql')?.id, 'database');
-    for (const file of destructive) assert.notEqual(scopeOfPath(host.manifest.scopes, file)?.id, 'database', file);
+    assert.equal(scopeOfPath(host.manifest.scopes, 'migrations/001_add_users.sql', pinnedScopeIds(host.manifest))?.id, 'database');
+    for (const file of destructive) assert.notEqual(scopeOfPath(host.manifest.scopes, file, pinnedScopeIds(host.manifest))?.id, 'database', file);
 
     const lease = await gate.leaseAcquire('a', { scopeId: 'database' });
     assert.equal(lease.decision, 'ALLOW', JSON.stringify(lease));
@@ -187,7 +184,7 @@ test('vibeops preset: an agent cannot change a DROP or TRUNCATE migration', asyn
     await gate.leaseRelease('a', { attemptId: lease.attemptId });
 
     // The scope that owns those files is pinned: the kernel refuses the agent.
-    const owner = scopeOfPath(host.manifest.scopes, destructive[0] as string);
+    const owner = scopeOfPath(host.manifest.scopes, destructive[0] as string, pinnedScopeIds(host.manifest));
     assert.ok(owner);
     const pinnedLease = await gate.leaseAcquire('a', { scopeId: owner.id });
     const pinned = pinnedLease.decision === 'ALLOW'

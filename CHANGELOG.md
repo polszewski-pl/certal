@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.1.2
+
+Fixes from an audit of 0.1.1. The kernel and the Lean model are unchanged.
+
+### Security
+
+- A pinned scope could still lose a file. The rule that let a whole-directory pattern give way compared the text of two patterns, not the files they match, so a pinned `policies/**` gave `policies/a.md` to a scope with `policies/*.md`, `policies/*` or `policies/**/**`. A pinned scope now wins every overlap with a scope without a pin. The text rule only orders scopes that no pin covers.
+- `**.sql` was read as `*.sql` and covered the top directory only. A `**` joined to other text is now refused when the manifest is loaded.
+- Patterns and paths are compared in one Unicode form. An id with a long s or a full-width letter, or a pattern typed with a combining accent, no longer falls outside the scope of the plain spelling.
+- Object ids may not hold zero-width characters, line and paragraph separators, the Arabic letter mark, the byte order mark or Hangul fillers. The limit of 1,024 characters is counted in the stored form.
+- `certal verify --offline` compares the index columns of the log with the stored entries.
+
+### Changed
+
+- The `destructive-migrations` scope of the `vibeops` preset covers every `migrations` directory. Its pin says that it reads the file name.
+- A refusal for a link carries a `detail` sentence.
+- A manifest with a mistake in one field no longer reports missing witness stages that are declared.
+
 ## 0.1.1
 
 Fixes from two audits of 0.1.0. The kernel and the Lean model are unchanged.
