@@ -102,21 +102,26 @@ function unwrap(answer: { result?: { content?: { text: string }[] }; error?: unk
 
 test('certal mcp over HTTP: two agents, a human cut-in, a signed approval, undo and an offline audit', async () => {
   const project = makeProject();
-  const server = spawn(process.execPath, [CLI, 'mcp', '--transport', 'http', '--listen', '127.0.0.1:0', '--cwd', project.dir], { env: project.env });
+  const server = spawn(process.execPath, [CLI, 'mcp', '--transport', 'http', '--listen', '127.0.0.1:0', '--agents', 'alice,bob,mallory', '--cwd', project.dir], { env: project.env });
   collectStderr(server);
   try {
     const url = (await waitForLine(server, /certal mcp: (http:\/\/\S+)/))[1] as string;
-    await waitForLine(server, /bearer token is in/);
-    const token = fs.readFileSync(path.join(project.dir, '.certal', 'mcp-token'), 'utf8');
+    await waitForLine(server, /agent tokens are in/);
+    // Every agent has a token of its own. The token decides who the caller is.
+    const tokenOf = (agent: string): string => fs.readFileSync(path.join(project.dir, '.certal', 'agents', `${agent}.token`), 'utf8');
     let rpcId = 0;
-    const rpc = async (agent: string, method: string, params: unknown, auth = `Bearer ${token}`): Promise<Response> =>
-      fetch(url, { method: 'POST', headers: { 'content-type': 'application/json', authorization: auth, 'x-certal-agent': agent }, body: JSON.stringify({ jsonrpc: '2.0', id: (rpcId += 1), method, params }) });
+    const rpc = async (agent: string, method: string, params: unknown, auth = `Bearer ${tokenOf(agent)}`): Promise<Response> =>
+      fetch(url, { method: 'POST', headers: { 'content-type': 'application/json', authorization: auth }, body: JSON.stringify({ jsonrpc: '2.0', id: (rpcId += 1), method, params }) });
     const call = async (agent: string, name: string, args: unknown): Promise<Reply> =>
       unwrap((await (await rpc(agent, 'tools/call', { name, arguments: args })).json()) as never);
 
     // No endpoint without the token.
     assert.equal((await rpc('alice', 'tools/list', {}, 'Bearer wrong')).status, 401);
     assert.equal((await fetch(url, { method: 'POST', body: '{}' })).status, 401);
+    assert.deepEqual(fs.readdirSync(path.join(project.dir, '.certal', 'agents')).sort(), ['alice.token', 'bob.token', 'mallory.token']);
+    // Mallory cannot borrow a name: the header must match the owner of the token.
+    const borrowed = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${tokenOf('mallory')}`, 'x-certal-agent': 'bob' }, body: '{}' });
+    assert.equal(borrowed.status, 403);
 
     // The agent sees five tools and none of the operator's.
     const listed = ((await (await rpc('alice', 'tools/list', {})).json()) as { result: { tools: { name: string }[] } }).result.tools.map((t) => t.name);
@@ -237,8 +242,10 @@ test('certal mcp over HTTP: two agents, a human cut-in, a signed approval, undo 
     assert.equal(cli(project, ['reset', 'scopeB', '--reason', 'drill over']).status, 0);
     assert.equal(cli(project, ['status']).out.decision, 'ALLOW');
 
-    assert.equal(cli(project, ['stop']).status, 0);
+    const stopped = cli(project, ['stop']);
+    assert.equal(stopped.status, 0, stopped.raw);
     assert.equal(await exited(server), 0);
+    assert.ok(!fs.existsSync(path.join(project.dir, '.certal', 'agents')), 'the tokens are removed when the server stops');
 
     // Offline audit of the database file, with no manifest and no server.
     const dbPath = path.join(project.dir, '.certal', 'certal.db');

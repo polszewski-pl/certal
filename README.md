@@ -4,7 +4,7 @@ A deterministic execution firewall and runtime for AI agents.
 
 Timeouts do not double-charge. Human edits do not get clobbered. Runaway agent loops hit a hard halt.
 
-Certal sits between untrusted agents and real state. An agent never writes state or fires a side effect directly. It submits typed proposals to a pure decision kernel, which is modelled and proven in Lean 4 and backed by a single-writer SQLite WAL log, a write-ahead outbox and signed operator approvals.
+Certal sits between untrusted agents and real state. An agent submits typed proposals to a pure decision kernel, which is modelled and proven in Lean 4 and backed by a single-writer SQLite WAL log, a write-ahead outbox and signed operator approvals. A side effect that a tool declares is fired by Certal, not by the agent. Where an agent writes files itself, Certal coordinates leases, epochs and the audit log, and the limits of that mode are stated below.
 
 | | |
 |---|---|
@@ -60,14 +60,14 @@ Prompt guardrails stop working when an agent meets a real production edge case.
 
 ## Quick start
 
-Requires Node.js 24 or newer. The package is not on npm yet, so build it from source.
+Requires Node.js 24 or newer.
 
 ```bash
-git clone https://github.com/polszewski-pl/certal.git
-cd certal
-npm install
-npm run build
+npm install certal
+npx certal init --preset sdk
 ```
+
+`init` writes `certal.json`, creates the operator key and adds `.mcp.json`. The rest of this section uses the library directly.
 
 An agent changes two fields, a human corrects one of them, and the undo reverts only what is still the agent's.
 
@@ -143,12 +143,12 @@ console.log(undo.report.skippedConflicts.map((c) => c.reason));
 
 ## Command line and MCP gate
 
-The `certal` command puts the runtime in front of any agent that speaks MCP. From a checkout, run it as `node bin/certal.mjs`.
+The `certal` command puts the runtime in front of any agent that speaks MCP. With a local install, run it as `npx certal`. From a checkout, run it as `node bin/certal.mjs`.
 
 ```bash
 certal init --preset sdk          # certal.json, the operator key, .mcp.json
 certal mcp                        # MCP server over stdio, one agent
-certal mcp --transport http --listen 127.0.0.1:7391   # several agents, bearer token
+certal mcp --transport http --agents alice,bob        # several agents, one bearer token each
 certal status                     # scope epochs, leases, autonomy tiers, pending approvals
 certal approve <attemptId> --ttl 300s
 certal undo <batchId> --policy abort|all-reverted|force
@@ -159,7 +159,18 @@ certal verify --offline .certal/certal.db
 
 **Manifest.** `certal.json` declares the policy, scopes, hard pins, tools and witness stages. It is plain JSON with a schema, [`certal.schema.json`](certal.schema.json). Certal merges the manifests it finds from the working directory up to the filesystem root. A subdirectory may add pins and lower budgets. It cannot remove a pin, raise a limit, switch off a check, change a declared command, add an approver or bring a tool of its own (unless the outermost manifest sets `allowSubdirectoryTools`). A merge that would relax anything fails and lists every violation. Four presets are in [`presets/`](presets): `sdk`, `solver`, `exchange-firewall` and `vibeops`. Their commands are templates that you point at your own checks.
 
-**What an agent can call.** Five MCP tools: `certal_lease_acquire`, `certal_lease_release`, `certal_propose_batch`, `certal_finalize_batch` and `certal_status`. There is no tool to approve, undo, halt, reset or change a pin. Witness stages run as child processes. The time limit of a stage is the smaller of the manifest budget and the budget that the kernel grants. External effects go through the outbox to the commands of the declared tool, and a preflight command runs without holding the write loop, so a human event never waits behind it.
+**What an agent can call.** Five MCP tools: `certal_lease_acquire`, `certal_lease_release`, `certal_propose_batch`, `certal_finalize_batch` and `certal_status`. There is no tool to approve, undo, halt, reset or change a pin. When the manifest declares scopes, an agent can lease only a declared scope, and every object of a batch must belong to that scope. Object ids are normalized as paths: `./a`, `a` and `a\\..\\a` cannot name the same file in two ways, and an absolute path or a `..` segment is refused. A path that several scopes match belongs to the first of them in the manifest.
+
+**Two ways to change state.** They give different guarantees, so choose one per tool.
+
+| | Effect mode | File mode |
+|---|---|---|
+| How it is declared | The tool has a `deliverCommand` | The scope has `paths`, usually with `"watch": true` |
+| Who writes | Certal. `certal_propose_batch` hands the proposed `ops` to the witness on stdin, and after `certal_finalize_batch` the outbox runs `deliverCommand`. The agent never touches the target. | The agent, after `certal_finalize_batch` answers `ALLOW`. It declares the SHA-256 hash of the new content in the batch first. |
+| What the witness checks | The proposal that will be delivered | The declaration on stdin. It runs before the file is written, so it does not see the file. |
+| What Certal guarantees | The effect is sent once, only after a fresh verdict and a valid approval, and an unknown outcome is only reconciled | Leases, scope epochs, pins and the audit log. It does not guarantee that the file on disk matches the declared hash. |
+
+Witness stages run as child processes. The time limit of a stage is the smaller of the manifest budget and the budget that the kernel grants, and a timeout kills the whole process tree. A preflight command runs without holding the write loop, so a human event never waits behind it.
 
 **What an agent reads.** Every answer has the same six fields, so the agent knows whether to go on, wait or stop:
 
@@ -169,11 +180,13 @@ certal verify --offline .certal/certal.db
 
 `--agent` makes every CLI command print the same one-line form.
 
-**The operator.** `certal init` creates an Ed25519 key in `~/.certal/operator.key` and writes the public key to the manifest. `certal approve` signs an approval token for the exact content of one attempt. Every operator command that reaches a running server is signed with the same key, carries a timestamp and a nonce, and is refused without a valid signature. The HTTP transport listens on a loopback address only and needs the bearer token that the server creates at start. The operator keys are fixed by the first start of a log: a later manifest edit cannot add an approver.
+**The operator.** `certal init` creates an Ed25519 key in `~/.certal/operator.key` and writes the public key to the manifest. `certal approve` signs an approval token for the exact content of one attempt. Every operator command that reaches a running server is signed with the same key, carries a timestamp and a nonce, and is refused without a valid signature. The operator keys are fixed by the first start of a log: a later manifest edit cannot add an approver.
+
+**Agents over HTTP.** The HTTP transport listens on a loopback address only. Every agent named in `--agents` gets a bearer token of its own in `.certal/agents/<agentId>.token`, and the token alone decides who the caller is. A request whose `x-certal-agent` header names another agent is refused with `403`.
 
 **Approval channels.** The default channel waits for `certal approve`. The webhook channel posts the binding hash, a summary of the change and the expiry to a URL, and accepts back only a token with a valid operator signature over the same binding.
 
-**File watcher.** With `"watch": true`, a manual save of a file in a declared scope becomes a human edit: it raises the epoch of that scope and evicts a colliding agent lease. A deleted file counts too. Other scopes are not touched.
+**File watcher.** With `"watch": true`, a file in a declared scope that changes without a matching batch becomes a human edit: it raises the epoch of that scope and evicts a colliding agent lease. A deleted file counts too. Other scopes are not touched. A write that matches the hash declared in a finalized batch is the agent's own and is not reported.
 
 **Offline audit.** `certal verify --offline <db>` replays a copy of the database from the first entry and checks every entry hash and the chain between entries. It needs no manifest: the operator public keys are stored in the database.
 
@@ -181,7 +194,8 @@ Limits of this layer:
 
 - One process owns a state directory. A second server on the same directory is refused. Several agents share one server over HTTP.
 - A manifest that changes after the log has started may only tighten it. A looser policy or a new operator key stops the start, and the way out is a new state directory. A pin declared while the task is halted is set right after the reset.
-- The watcher cannot tell who wrote a file. A process that writes a file without a batch is treated as the human. Use the watcher where agents write through the gate.
+- The watcher cannot tell who wrote a file. A process that writes a file without a batch, or with content other than it declared, is treated as the human: the write raises the scope epoch and is logged as a human edit. Certal does not treat a hash change during a lease as an agent violation, because it could not tell it from a real human edit. Use file mode where agents write through the gate, and effect mode where the agent must not touch the target at all.
+- The `sdk` preset accepts every batch at stage `L0` without a check (`"builtin": "accept"`). It is a starting point. Declare a witness command that checks the proposal on stdin before you rely on a verdict.
 - An attempt that waits for approval after its witness verdict pauses the whole task, not one scope. Other agents continue after the approval or a `certal resume`.
 - The key file gets mode `0600`. On Windows the mode has no effect, and the profile directory protects the file.
 - Commands run without a shell. On Windows, `npm` and `npx` are batch files: call them through `node` or use the `.cmd` name.
@@ -244,7 +258,7 @@ More limits are listed in [formal/README.md](formal/README.md).
 ## Checks
 
 ```bash
-npm run check          # structure, typecheck, 49 tests, 47 mutants
+npm run check          # structure, typecheck, 56 tests, 47 mutants
 npm run check:formal   # token scan, clean lake build, axiom audit, 5,005 vectors, 3 model mutations
 npm run check:all      # both
 npm run test:bench     # latency of the human lane under agent load

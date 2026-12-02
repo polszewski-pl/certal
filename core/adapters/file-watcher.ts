@@ -33,9 +33,24 @@ export function globToRegExp(glob: string): RegExp {
   return new RegExp(`^${out}$`);
 }
 
-/** The first declared scope whose patterns match the relative path, or null. */
+/**
+ * One spelling for an object id that may be a path: `/` as the separator, no leading `./`, no empty
+ * segments. Returns null for an absolute path and for a path with a `..` segment, so two spellings
+ * can never name the same file and no id can leave the project directory.
+ */
+export function normalizeObjectPath(input: string): string | null {
+  if (typeof input !== 'string' || input === '') return null;
+  const slashed = input.replace(/\\/g, '/');
+  if (slashed.startsWith('/') || /^[A-Za-z]:(\/|$)/.test(slashed)) return null;
+  const parts = slashed.split('/').filter((segment) => segment !== '' && segment !== '.');
+  if (parts.length === 0 || parts.includes('..')) return null;
+  return parts.join('/');
+}
+
+/** The first declared scope whose patterns match the path, or null. The order of the scopes in the manifest decides. */
 export function scopeOfPath(scopes: readonly ManifestScope[], relativePath: string): ManifestScope | null {
-  const normalized = relativePath.split(path.sep).join('/');
+  const normalized = normalizeObjectPath(relativePath);
+  if (normalized === null) return null;
   for (const scope of scopes) {
     if (scope.paths.some((pattern) => globToRegExp(pattern).test(normalized))) return scope;
   }

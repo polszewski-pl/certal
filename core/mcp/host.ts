@@ -249,6 +249,7 @@ export class CertalHost {
   private closed = false;
   private checkpointSeq = 0;
   private humanOpCounter = 0;
+  private shutdownRequested = false;
   /** Declared pins that the kernel refused while the task was halted. They are set after a reset. */
   private deferredPins: string[] = [];
   /** Called after the operator asks the host to stop. */
@@ -458,7 +459,8 @@ export class CertalHost {
       case 'resume':
         return reply(await this.humanPort.submit(this.humanOp('resume'), this.humanAuth(), { kind: 'HumanResume', scopeId: text('scopeId') }));
       case 'shutdown':
-        setImmediate(() => this.onShutdown?.());
+        // The endpoint stops the host only after this answer has left, so the caller always gets it.
+        this.shutdownRequested = true;
         return { ok: true };
       default:
         return { ok: false, reason: 'UNKNOWN_COMMAND' };
@@ -509,8 +511,10 @@ export class CertalHost {
   private startOperatorEndpoint(): Promise<void> {
     const server = http.createServer((req, res) => {
       const send = (status: number, body: unknown): void => {
-        res.writeHead(status, { 'content-type': 'application/json' });
-        res.end(JSON.stringify(body));
+        res.writeHead(status, { 'content-type': 'application/json', connection: 'close' });
+        res.end(JSON.stringify(body), () => {
+          if (this.shutdownRequested) setImmediate(() => this.onShutdown?.());
+        });
       };
       if (req.method !== 'POST' || req.url !== '/operator') return send(404, { ok: false, reason: 'NOT_FOUND' });
       const chunks: Buffer[] = [];

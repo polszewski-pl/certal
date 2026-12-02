@@ -11,6 +11,7 @@ const fail = (message) => errors.push(message);
 // Top level. Every entry maps to a design parameter in docs/DESIGN.md.
 const TOP_LEVEL = new Set([
   '.gitattributes', '.github', '.gitignore', 'LICENSE', 'README.md',
+  'CHANGELOG.md', 'CONTRIBUTING.md', 'SECURITY.md', 'biome.json',
   '.claude-plugin', 'bin', 'core', 'docs', 'formal', 'presets', 'skills', 'tools', 'certal.schema.json',
   'package.json', 'package-lock.json', 'tsconfig.json', 'tsconfig.build.json',
 ]);

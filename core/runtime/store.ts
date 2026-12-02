@@ -499,10 +499,12 @@ export class SQLiteStore implements UnifiedStore {
 
   constructor(dbPath: string) {
     this.db = new DatabaseSync(dbPath);
+    // The busy timeout comes first: the statements below need a lock, and a second process that opens
+    // the file while the writer is busy must wait instead of failing with "database is locked".
     this.db.exec(`
+      PRAGMA busy_timeout = 5000;
       PRAGMA journal_mode = WAL;
       PRAGMA synchronous = FULL;
-      PRAGMA busy_timeout = 5000;
       PRAGMA foreign_keys = ON;
 
       CREATE TABLE IF NOT EXISTS meta (

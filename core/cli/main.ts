@@ -19,12 +19,14 @@ import { AGENT_ID_PATTERN, McpGateway, packageVersion, serveHttp, serveStdio } f
 
 const PRESETS: Readonly<Record<string, string>> = { sdk: 'sdk.json', exchange: 'exchange-firewall.json', vibeops: 'vibeops.json', solver: 'solver.json' };
 const UNDO_POLICIES: Readonly<Record<string, CompensationPolicy>> = { abort: 'ABORT_ON_CONFLICT', 'all-reverted': 'COMPENSATE_ONLY_IF_ALL_REVERTED', force: 'FORCE_COMPENSATE' };
-const TOKEN_FILE = 'mcp-token';
+/** Directory of the per-agent bearer tokens of the HTTP transport, inside the state directory. */
+const TOKEN_DIR = 'agents';
 
 const HELP = `certal ${packageVersion()}
 
   certal init [--preset sdk|exchange|vibeops|solver] [--force]
-  certal mcp [--transport stdio|http] [--listen 127.0.0.1:7391] [--agent-id <id>] [--watch]
+  certal mcp [--transport stdio] [--agent-id <id>] [--watch]
+  certal mcp --transport http [--listen 127.0.0.1:7391] [--agents a,b] [--watch]
   certal status
   certal approve <attemptId> [--ttl 300s]
   certal undo <batchId> [--policy abort|all-reverted|force] [--reason "..."]
@@ -145,20 +147,39 @@ function cmdInit(cwd: string, flags: Parsed['flags'], out: Output): number {
     out.line(created ? `Created the operator key ${key.keyId} at ${operatorKeyPath()}. Keep this file out of every repository.` : `Using the operator key ${key.keyId}.`);
     out.line(wroteMcp ? 'Wrote .mcp.json.' : '.mcp.json exists and was left as it is.');
     out.line('Add .certal/ to .gitignore. Commands in the preset are templates: point them at your own checks.');
+    if (preset === 'sdk') out.line('The sdk preset accepts every batch at stage L0 without a check. Declare a witness command before you rely on it.');
   }
   return 0;
 }
 
+/** Reads `--listen`. Only a loopback address with a real port is accepted. */
+function parseListen(text: string): { readonly host: string; readonly port: number } {
+  const split = text.lastIndexOf(':');
+  const host = split > 0 ? text.slice(0, split) : '';
+  const portText = split > 0 ? text.slice(split + 1) : '';
+  const port = /^\d{1,5}$/.test(portText) ? Number(portText) : -1;
+  if (host === '' || port < 0 || port > 65535) throw new UsageError('--listen must look like 127.0.0.1:7391, with a port from 0 to 65535');
+  if (host !== '127.0.0.1' && host !== 'localhost' && host !== '::1') throw new UsageError('--listen accepts a loopback address only');
+  return { host, port };
+}
+
 async function cmdMcp(cwd: string, flags: Parsed['flags']): Promise<number> {
+  // Every flag is checked before the host opens, so a bad flag cannot leave a claimed state directory behind.
   const transport = typeof flags.transport === 'string' ? flags.transport : 'stdio';
   if (transport !== 'stdio' && transport !== 'http') throw new UsageError('--transport must be stdio or http');
   const agentId = typeof flags['agent-id'] === 'string' ? flags['agent-id'] : `agent-${process.pid}`;
   if (!AGENT_ID_PATTERN.test(agentId)) throw new UsageError('--agent-id may hold letters, digits, dot, dash and underscore (64 at most)');
+  const agents = (typeof flags.agents === 'string' ? flags.agents : 'agent-1').split(',').map((name) => name.trim());
+  if (transport === 'http' && (agents.some((name) => !AGENT_ID_PATTERN.test(name)) || new Set(agents).size !== agents.length)) {
+    throw new UsageError('--agents is a comma-separated list of different agent ids (letters, digits, dot, dash and underscore)');
+  }
+  const listen = transport === 'http' ? parseListen(typeof flags.listen === 'string' ? flags.listen : '127.0.0.1:7391') : null;
+
   const host = await CertalHost.open({ cwd, ...(flags.watch === true ? { watch: true } : {}) });
   const gateway = new McpGateway(host);
   const log = (text: string): void => void process.stderr.write(`${text}\n`);
 
-  if (transport === 'stdio') {
+  if (listen === null) {
     const stop = (): void => { host.close(); process.exit(0); };
     host.onShutdown = stop;
     process.on('SIGINT', stop);
@@ -169,22 +190,26 @@ async function cmdMcp(cwd: string, flags: Parsed['flags']): Promise<number> {
     return 0;
   }
 
-  const listen = typeof flags.listen === 'string' ? flags.listen : '127.0.0.1:7391';
-  const split = listen.lastIndexOf(':');
-  const listenHost = listen.slice(0, split);
-  const listenPort = Number(listen.slice(split + 1));
-  if (split < 1 || !Number.isInteger(listenPort)) throw new UsageError('--listen must look like 127.0.0.1:7391');
-  if (listenHost !== '127.0.0.1' && listenHost !== 'localhost' && listenHost !== '::1') throw new UsageError('--listen accepts a loopback address only');
-  const served = await serveHttp(gateway, listenHost, listenPort);
-  const tokenFile = path.join(host.manifest.stateDir, TOKEN_FILE);
-  fs.writeFileSync(tokenFile, served.token, { mode: 0o600 });
-  log(`certal mcp: http://${listenHost}:${served.port}/mcp`);
-  log(`certal mcp: the bearer token is in ${tokenFile}`);
+  const tokenDir = path.join(host.manifest.stateDir, TOKEN_DIR);
+  let served: Awaited<ReturnType<typeof serveHttp>>;
+  try {
+    served = await serveHttp(gateway, listen.host, listen.port, agents);
+    fs.rmSync(tokenDir, { recursive: true, force: true });
+    fs.mkdirSync(tokenDir, { recursive: true, mode: 0o700 });
+    for (const [name, token] of Object.entries(served.tokens)) fs.writeFileSync(path.join(tokenDir, `${name}.token`), token, { mode: 0o600 });
+  } catch (err) {
+    // A port that is taken, or a token directory that cannot be written: give the state directory back.
+    host.close();
+    log(`certal mcp: cannot serve on ${listen.host}:${listen.port}: ${String((err as Error).message ?? err)}`);
+    return 1;
+  }
+  log(`certal mcp: http://${listen.host}:${served.port}/mcp`);
+  log(`certal mcp: agent tokens are in ${tokenDir} (${agents.join(', ')})`);
   await new Promise<void>((resolve) => {
     const stop = (): void => {
       served.server.close();
       served.server.closeAllConnections();
-      fs.rmSync(tokenFile, { force: true });
+      fs.rmSync(tokenDir, { recursive: true, force: true });
       host.close();
       resolve();
     };
@@ -338,7 +363,7 @@ export async function main(argv: readonly string[]): Promise<number> {
     }
   } catch (err) {
     const message = err instanceof UsageError || err instanceof ManifestError ? err.message : String((err as Error).stack ?? err);
-    if (agent) out.json({ decision: 'REJECT', reason: err instanceof ManifestError ? 'MANIFEST_INVALID' : err instanceof UsageError ? 'USAGE' : 'ERROR', scopeId: '*', scopeEpoch: 0, nextLegalAction: 'stop', retryable: false, detail: message.split('\n')[0] });
+    if (agent) out.json({ decision: 'REJECT', reason: err instanceof ManifestError ? 'MANIFEST_INVALID' : err instanceof UsageError ? 'USAGE' : 'ERROR', scopeId: '*', scopeEpoch: 0, nextLegalAction: 'stop', retryable: false, detail: message.split('\n')[0], ...(err instanceof ManifestError ? { errors: err.problems } : {}) });
     else process.stderr.write(`${message}\n`);
     return 1;
   }

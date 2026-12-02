@@ -42,8 +42,8 @@ Constraints apply to every part of the design.
 | 5 | Give the operator one command line and a declarative setup | `core/cli/`, `bin/`, `presets/`, `skills/`, `.claude-plugin/`, `certal.schema.json` |
 | 6 | Show on running code that the kernel laws hold | `core/tests/` |
 | 7 | Prove the kernel laws and check that the model matches the code | `formal/` |
-| 8 | Stop a change that breaks any of the above | `tools/`, `.github/` |
-| 9 | Explain the design and its evidence | `docs/`, `README.md` files |
+| 8 | Stop a change that breaks any of the above | `tools/`, `.github/`, `biome.json` |
+| 9 | Explain the design and its evidence, and how to report and contribute | `docs/`, `README.md` files, `CHANGELOG.md`, `CONTRIBUTING.md`, `SECURITY.md` |
 
 | FR \ DP | kernel | runtime | adapters | mcp | cli | tests | formal | tools | docs |
 |---|---|---|---|---|---|---|---|---|---|

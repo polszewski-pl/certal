@@ -35,23 +35,23 @@ fs.writeFileSync(path.join(dir, 'certal.json'), JSON.stringify({
   witness: { L0: { builtin: 'accept', budgetCpuMs: 1000, requireNearMiss: false } },
 }));
 
-const server = spawn(process.execPath, [CLI, 'mcp', '--transport', 'http', '--listen', '127.0.0.1:0', '--cwd', dir], { env });
+const server = spawn(process.execPath, [CLI, 'mcp', '--transport', 'http', '--listen', '127.0.0.1:0', '--agents', 'bench', '--cwd', dir], { env });
 try {
   const url = await new Promise<string>((resolve, reject) => {
     let seen = '';
     const timer = setTimeout(() => reject(new Error(`the server did not start:\n${seen}`)), 20_000);
     server.stderr.on('data', (chunk: Buffer) => {
       seen += chunk.toString('utf8');
-      const match = /certal mcp: (http:\/\/\S+)[\s\S]*bearer token/.exec(seen);
+      const match = /certal mcp: (http:\/\/\S+)[\s\S]*agent tokens are in/.exec(seen);
       if (match) { clearTimeout(timer); resolve(match[1] as string); }
     });
   });
-  const token = fs.readFileSync(path.join(dir, '.certal', 'mcp-token'), 'utf8');
+  const token = fs.readFileSync(path.join(dir, '.certal', 'agents', 'bench.token'), 'utf8');
   let id = 0;
   const call = async (name: string, args: unknown): Promise<Record<string, unknown>> => {
     const res = await fetch(url, {
       method: 'POST',
-      headers: { 'content-type': 'application/json', authorization: `Bearer ${token}`, 'x-certal-agent': 'bench' },
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
       body: JSON.stringify({ jsonrpc: '2.0', id: (id += 1), method: 'tools/call', params: { name, arguments: args } }),
     });
     const body = (await res.json()) as { result: { content: { text: string }[] } };
