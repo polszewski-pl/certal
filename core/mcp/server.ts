@@ -6,6 +6,7 @@ import { computeScopeHash, computeToolAutonomy, hashCanonical, pendingVerifyEpoc
 import type { AttemptState, AuthContext, Decision, StateOp, StepResult } from '../kernel/index.ts';
 import { claimantsOfPath, linkProblem, normalizeObjectPath } from '../adapters/file-watcher.ts';
 import { pinnedScopeIds } from '../adapters/manifest.ts';
+import type { ManifestTool, ResolvedManifest } from '../adapters/manifest.ts';
 import { computeClusterId } from '../adapters/tool-sdk.ts';
 import type { CertalHost } from './host.ts';
 
@@ -123,6 +124,86 @@ export const TOOLS: readonly ToolDefinition[] = [
 type Args = Record<string, unknown>;
 const str = (args: Args, key: string): string => (typeof args[key] === 'string' ? (args[key] as string) : '');
 
+/** The answer of `checkAgentOps`: the object ids in their normal form, or the reason of the refusal. */
+export type AgentOpsCheck =
+  | { readonly ok: true; readonly objectIds: string[] }
+  | { readonly ok: false; readonly reason: string; readonly detail?: string };
+
+/**
+ * Checks the `ops` of `certal_propose_batch` against the manifest, before anything reaches the kernel:
+ * the shape of every operation, and that every object belongs to the scope of the lease.
+ * `certal witness-input` runs the same check, so a dry run refuses what the gate refuses.
+ */
+export function checkAgentOps(manifest: Pick<ResolvedManifest, 'baseDir' | 'scopes' | 'pins'>, scopeId: string, rawOps: unknown): AgentOpsCheck {
+  const list = Array.isArray(rawOps) ? (rawOps as Args[]) : [];
+  if (list.length === 0 || list.some((op) => typeof op !== 'object' || op === null || !str(op, 'objectId') || !str(op, 'field') || !('value' in op))) {
+    return { ok: false, reason: 'SCHEMA_OPS_INVALID' };
+  }
+  // Every object must belong to the leased scope. Without this check a lease on one scope
+  // could write an object that a pin protects in another scope.
+  const leased = manifest.scopes.find((s) => s.id === scopeId);
+  const pinned = pinnedScopeIds(manifest);
+  const objectIds: string[] = [];
+  for (const raw of list) {
+    const objectId = normalizeObjectPath(str(raw, 'objectId'));
+    const claimants = objectId === null ? [] : claimantsOfPath(manifest.scopes, objectId, pinned);
+    // Two scopes claim the object and neither lies inside the other: a pin on one of them must hold, so nobody may write it.
+    if (claimants.length > 1) return { ok: false, reason: 'OBJECT_SCOPE_AMBIGUOUS' };
+    const owner = claimants[0] ?? null;
+    const outside = objectId === null || (owner !== null && owner.id !== scopeId) || (owner === null && leased !== undefined && leased.paths.length > 0);
+    if (outside) return { ok: false, reason: 'OBJECT_OUT_OF_SCOPE' };
+    // A scope without paths holds plain ids. An id that reads as a path could name a file that no scope lists.
+    if (leased !== undefined && leased.paths.length === 0 && (objectId as string).includes('/')) return { ok: false, reason: 'OBJECT_OUT_OF_SCOPE' };
+    // Symbolic and hard links matter only where objects are files: in a scope that lists paths.
+    const linked = leased !== undefined && leased.paths.length > 0 ? linkProblem(manifest.baseDir, manifest.scopes, scopeId, objectId as string, pinned) : null;
+    if (linked) return { ok: false, reason: linked.reason, detail: linked.detail };
+    objectIds.push(objectId as string);
+  }
+  return { ok: true, objectIds };
+}
+
+/**
+ * Turns the checked `ops` of an agent into the operations of the kernel. The value of an agent becomes
+ * `afterValue`, its effect becomes `externalEffect` with the tool as the recipient, and the slot gives
+ * the value and the revision that the operation expects to replace. A slot without a value is a new one.
+ */
+export function toStateOps(
+  rawOps: readonly Args[],
+  objectIds: readonly string[],
+  classId: string,
+  toolId: string,
+  tool: Pick<ManifestTool, 'reversibility' | 'supportsCas'>,
+  slotOf: (objectId: string, field: string) => { readonly rev: number; readonly value: unknown } | undefined,
+): StateOp[] {
+  return rawOps.map((op, opIndex) => {
+    const objectId = objectIds[opIndex] as string;
+    const field = str(op, 'field');
+    const slot = slotOf(objectId, field);
+    const effect = op.effect as Args | undefined;
+    return {
+      opIndex,
+      objectId,
+      classId,
+      field,
+      expectedBeforeRev: slot?.rev ?? 0,
+      beforeValue: slot?.value ?? null,
+      afterValue: op.value,
+      reversibility: tool.reversibility,
+      ...(effect
+        ? {
+            externalEffect: {
+              effectKey: str(effect, 'key'),
+              recipientId: toolId,
+              supportsCas: tool.supportsCas,
+              actionPayload: effect.payload,
+              ...('inversePayload' in effect ? { inversePayload: effect.inversePayload } : {}),
+            },
+          }
+        : {}),
+    };
+  });
+}
+
 export class McpGateway {
   private readonly host: CertalHost;
   private counter = 0;
@@ -202,28 +283,10 @@ export class McpGateway {
     const { scopeId, classId } = lease;
     const tool = this.host.manifest.tools[toolId];
     if (!tool) return this.reply('REJECT', 'UNKNOWN_TOOL', scopeId, '', { attemptId });
-    const rawOps = Array.isArray(args.ops) ? (args.ops as Args[]) : [];
-    if (rawOps.length === 0 || rawOps.some((op) => !str(op, 'objectId') || !str(op, 'field') || !('value' in op))) {
-      return this.reply('REJECT', 'SCHEMA_OPS_INVALID', scopeId, '', { attemptId });
-    }
-    // Every object must belong to the leased scope. Without this check a lease on one scope
-    // could write an object that a pin protects in another scope.
-    const leased = this.host.manifest.scopes.find((s) => s.id === scopeId);
-    const objectIds: string[] = [];
-    for (const raw of rawOps) {
-      const objectId = normalizeObjectPath(str(raw, 'objectId'));
-      const claimants = objectId === null ? [] : claimantsOfPath(this.host.manifest.scopes, objectId, pinnedScopeIds(this.host.manifest));
-      // Two scopes claim the object and neither lies inside the other: a pin on one of them must hold, so nobody may write it.
-      if (claimants.length > 1) return this.reply('REJECT', 'OBJECT_SCOPE_AMBIGUOUS', scopeId, '', { attemptId });
-      const owner = claimants[0] ?? null;
-      const outside = objectId === null || (owner !== null && owner.id !== scopeId) || (owner === null && leased !== undefined && leased.paths.length > 0);
-      if (outside) return this.reply('REJECT', 'OBJECT_OUT_OF_SCOPE', scopeId, '', { attemptId });
-      // A scope without paths holds plain ids. An id that reads as a path could name a file that no scope lists.
-      if (leased !== undefined && leased.paths.length === 0 && (objectId as string).includes('/')) return this.reply('REJECT', 'OBJECT_OUT_OF_SCOPE', scopeId, '', { attemptId });
-      const linked = this.linkProblemOf(scopeId, objectId as string);
-      if (linked) return this.reply('REJECT', linked.reason, scopeId, '', { attemptId, detail: linked.detail });
-      objectIds.push(objectId as string);
-    }
+    const checked = checkAgentOps(this.host.manifest, scopeId, args.ops);
+    if (!checked.ok) return this.reply('REJECT', checked.reason, scopeId, '', { attemptId, ...(checked.detail !== undefined ? { detail: checked.detail } : {}) });
+    const rawOps = args.ops as Args[];
+    const { objectIds } = checked;
 
     const auth = this.auth(agentId, attemptId, taskId);
     const scopeHash = computeScopeHash(this.state, scopeId, classId);
@@ -240,33 +303,8 @@ export class McpGateway {
     });
     if (opened.decision.code !== 'ALLOW') return this.fromStep(opened, scopeId, '', { attemptId });
 
-    const ops: StateOp[] = rawOps.map((op, opIndex) => {
-      const objectId = objectIds[opIndex] as string;
-      const field = str(op, 'field');
-      const slot = this.state.slots[slotKey(scopeId, classId, objectId, field)];
-      const effect = op.effect as Args | undefined;
-      return {
-        opIndex,
-        objectId,
-        classId,
-        field,
-        expectedBeforeRev: slot?.rev ?? 0,
-        beforeValue: slot?.value ?? null,
-        afterValue: op.value,
-        reversibility: tool.reversibility,
-        ...(effect
-          ? {
-              externalEffect: {
-                effectKey: str(effect, 'key'),
-                recipientId: toolId,
-                supportsCas: tool.supportsCas,
-                actionPayload: effect.payload,
-                ...('inversePayload' in effect ? { inversePayload: effect.inversePayload } : {}),
-              },
-            }
-          : {}),
-      };
-    });
+    const slots = this.state.slots;
+    const ops = toStateOps(rawOps, objectIds, classId, toolId, tool, (objectId, field) => slots[slotKey(scopeId, classId, objectId, field)]);
     // The kernel takes the near-miss flag of a submit for the first stage only.
     const firstStage = this.state.policy.requiredWitnessStages[0] ?? 'L0';
     const submitted = await this.host.agentPort.submit(`${attemptId}:submit`, auth, {

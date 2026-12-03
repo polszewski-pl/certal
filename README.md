@@ -156,6 +156,7 @@ certal halt <scopeId> --reason "..."
 certal reset <scopeId> --reason "..."
 certal unpin <pinId>               # end the pin of a manual edit before its time
 certal verify --offline .certal/certal.db
+certal witness-input --tool <id> --scope <id> --ops <file.json>   # dry run: what a witness command would read
 ```
 
 **Manifest.** `certal.json` declares the policy, scopes, hard pins, tools and witness stages. It is plain JSON with a schema, [`certal.schema.json`](certal.schema.json). Certal merges the manifests it finds from the working directory up to the filesystem root. A subdirectory may add pins and lower budgets. It cannot remove a pin, raise a limit, switch off a check, change a declared command, add an approver or bring a tool of its own (unless the outermost manifest sets `allowSubdirectoryTools`). A merge that would relax anything fails and lists every violation. Four presets are in [`presets/`](presets): `sdk`, `solver`, `exchange-firewall` and `vibeops`. Their commands are templates that you point at your own checks.
@@ -232,6 +233,25 @@ For a batch that declares one file, the document looks like this:
 ```
 
 A witness command answers 0 for `PASS` and 1 for `FAIL`. A timeout, a crash or any other exit code is `UNKNOWN`, which the kernel does not take as proof. A failed check counts against the tool on the autonomy ladder, so write the check to fail when a field it needs is missing. A check that treats a missing field as "nothing to check" passes every batch.
+
+**Try a witness command without a batch.** `certal witness-input --tool <id> --scope <id> --ops <file.json>` prints this document for a batch that nobody proposed. The file holds the `ops` list of `certal_propose_batch`: `objectId`, `field`, `value` and, where the operation has one, `effect`. The command is a dry run. It starts no check, writes nothing to the log or to the state directory, and needs no server. With `--agent` the document is one line, so it can go straight to a check:
+
+```bash
+certal witness-input --tool edit --scope frontend --ops ops.json --agent | node check.mjs
+echo $?   # 0 is PASS, 1 is FAIL
+```
+
+The operations go through the same check and the same mapping as in the gate, and the same function builds the document. A batch that the gate would refuse is refused here with the same reason, such as `OBJECT_OUT_OF_SCOPE` or `UNKNOWN_TOOL`, and the command ends with exit code 1. Some fields exist only in a live attempt. A dry run fills them like this:
+
+| Field | In a dry run |
+|---|---|
+| `verifyId`, `attemptId` | The text `"dry-run"`. No attempt exists. |
+| `binding` | `"dry-run"` in each of the three hashes |
+| `beforeValue`, `expectedBeforeRev` | `null` and `0`, as for a new slot. The command does not read the state. |
+| `stage` | The first stage of `policy.requiredWitnessStages` in the manifest, or the stage given with `--stage` |
+| `budgetCpuMs`, `requireNearMiss` | The values of that stage in the manifest. A live run can give a stage less time. |
+
+A check that compares a hash of `binding`, or the value that a slot had before, needs a live attempt to be tested.
 
 A deliver, reconcile, compensate or preflight command gets the effect, not the batch: `effectId`, `effectKey`, `effectKind` (`Deliver` or `Compensate`), `batchId`, `scopeId`, `classId`, `toolId` and `payload`. A preflight command also gets `nowMs`. Exit code 0 means applied, 2 means refused, and anything else means that the outcome is unknown.
 
@@ -340,7 +360,7 @@ More limits are listed in [formal/README.md](formal/README.md).
 ## Checks
 
 ```bash
-npm run check          # structure, lint, typecheck, 97 tests, 61 mutants
+npm run check          # structure, lint, typecheck, 103 tests, 62 mutants
 npm run check:formal   # token scan, clean lake build, axiom audit, 5,354 vectors, 6 model mutations
 npm run check:all      # both
 npm run test:bench     # latency of the human lane under agent load
