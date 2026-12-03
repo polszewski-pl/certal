@@ -364,3 +364,69 @@ test('file watcher: after the time of the policy an agent works in the scope aga
     remove(dir);
   }
 });
+
+/** A witness or probe command that records its stdin document and passes. */
+const RECORDING_WITNESS = `import fs from 'node:fs';
+let text = '';
+process.stdin.on('data', (chunk) => { text += chunk; });
+process.stdin.on('end', () => {
+  fs.appendFileSync('witness.jsonl', JSON.stringify({ step: process.argv[2], input: JSON.parse(text) }) + '\\n');
+  process.exit(0);
+});
+`;
+
+test('witness input: an operation has the names that the agent used, and the names of the kernel', async () => {
+  const dir = project({
+    tools: {
+      edit: { reversibility: 'REVERSIBLE', supportsCas: false },
+      pay: { reversibility: 'REVERSIBLE', supportsCas: false, deliverCommand: [node, 'tool.mjs', 'deliver'] },
+    },
+    witness: { L0: { command: [node, 'witness.mjs', 'witness'], nearMissProbeCommand: [node, 'witness.mjs', 'probe'], budgetCpuMs: 20_000, requireNearMiss: true } },
+  });
+  fs.writeFileSync(path.join(dir, 'witness.mjs'), RECORDING_WITNESS);
+  fs.writeFileSync(path.join(dir, 'tool.mjs'), TOOL_SCRIPT);
+  fs.writeFileSync(path.join(dir, 'mode.txt'), '0');
+  const host = await open(dir);
+  try {
+    const gate = new McpGateway(host);
+    const recorded = (): { step: string; input: Record<string, unknown> & { ops: Record<string, unknown>[] } }[] =>
+      fs.readFileSync(path.join(dir, 'witness.jsonl'), 'utf8').split('\n').filter((line) => line !== '').map((line) => JSON.parse(line));
+
+    // File mode: the agent declares the hash of a file as `value`.
+    const first = await gate.leaseAcquire('a', { scopeId: 'orders' });
+    const declared = await gate.proposeBatch('a', { attemptId: first.attemptId, toolId: 'edit', ops: [{ objectId: 'orders/a.txt', field: 'sha256', value: 'abc123' }] });
+    assert.equal(declared.decision, 'ALLOW', JSON.stringify(declared));
+    assert.deepEqual(recorded().map((entry) => entry.step), ['witness', 'probe']);
+    for (const { step, input } of recorded()) {
+      // The document that README describes: these fields, no others.
+      assert.deepEqual(Object.keys(input).sort(), ['attemptId', 'binding', 'budgetCpuMs', 'classId', 'ops', 'requireNearMiss', 'scopeId', 'stage', 'toolId', 'verifyId'], step);
+      assert.deepEqual([input.attemptId, input.scopeId, input.classId, input.toolId, input.stage], [first.attemptId, 'orders', 'order', 'edit', 'L0'], step);
+      const op = input.ops[0] as Record<string, unknown>;
+      assert.deepEqual(Object.keys(op).sort(), ['afterValue', 'beforeValue', 'classId', 'expectedBeforeRev', 'field', 'objectId', 'opIndex', 'reversibility', 'value'], step);
+      // A witness written from the tool schema reads `value`. It must find what the agent sent there.
+      assert.equal(op.value, 'abc123', step);
+      assert.equal(op.afterValue, 'abc123', step);
+      assert.deepEqual([op.objectId, op.field, op.beforeValue, op.expectedBeforeRev, op.reversibility], ['orders/a.txt', 'sha256', null, 0, 'REVERSIBLE'], step);
+    }
+    assert.equal((await gate.finalizeBatch('a', { attemptId: first.attemptId })).reason, 'BATCH_FINALIZED');
+
+    // Effect mode: the agent sends `effect: { key, payload }`, and the witness checks what will be delivered.
+    fs.rmSync(path.join(dir, 'witness.jsonl'));
+    const second = await gate.leaseAcquire('a', { scopeId: 'orders' });
+    const proposed = await gate.proposeBatch('a', { attemptId: second.attemptId, toolId: 'pay', ops: [{ objectId: 'orders/o1', field: 'qty', value: { n: 2 }, effect: { key: 'pay-7', payload: { amount: 7 }, inversePayload: { refund: 7 } } }] });
+    assert.equal(proposed.decision, 'ALLOW', JSON.stringify(proposed));
+    for (const { step, input } of recorded()) {
+      const op = input.ops[0] as Record<string, unknown>;
+      assert.deepEqual(op.value, { n: 2 }, step);
+      assert.deepEqual(op.afterValue, { n: 2 }, step);
+      assert.deepEqual(op.effect, { key: 'pay-7', payload: { amount: 7 }, inversePayload: { refund: 7 } }, step);
+      assert.deepEqual(op.externalEffect, { effectKey: 'pay-7', recipientId: 'pay', supportsCas: false, actionPayload: { amount: 7 }, inversePayload: { refund: 7 } }, step);
+    }
+    // The kernel still gets its own form only: the added names are for the command, not for the log.
+    const attempt = host.runtime.getState().activeAttempts.find((a) => a.attemptId === second.attemptId);
+    assert.deepEqual(Object.keys(attempt?.ops[0] ?? {}).sort(), ['afterValue', 'beforeValue', 'classId', 'expectedBeforeRev', 'externalEffect', 'field', 'objectId', 'opIndex', 'reversibility']);
+  } finally {
+    host.close();
+    remove(dir);
+  }
+});

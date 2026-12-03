@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -604,6 +604,38 @@ test('the store keeps every effect key: a restart and an audit find it, and a re
     }
   } finally {
     open?.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('a store that opens while another process holds the database waits for it', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'certal-busy-'));
+  const dbPath = path.join(tmp, 'certal.db');
+  const storeUrl = pathToFileURL(path.join(import.meta.dirname, '..', 'runtime', 'store.ts')).href;
+  const opener = path.join(tmp, 'open.mjs');
+  fs.writeFileSync(opener, `import { SQLiteStore } from ${JSON.stringify(storeUrl)};\nconst started = Date.now();\nconst store = new SQLiteStore(${JSON.stringify(dbPath)});\nconst seq = store.getLastServerSeq();\nstore.close();\nconsole.log(JSON.stringify({ seq, waitedMs: Date.now() - started }));\n`);
+  try {
+    new SQLiteStore(dbPath).close();
+    // Every statement of the constructor needs the lock, also the first one. The scenario runs several times,
+    // and the holder keeps the lock for a different time in each round.
+    for (let round = 0; round < 6; round += 1) {
+      const holder = new DatabaseSync(dbPath);
+      // An exclusive locking mode keeps every other connection out, readers too, until this one closes.
+      holder.exec('PRAGMA locking_mode = EXCLUSIVE; BEGIN IMMEDIATE; CREATE TABLE IF NOT EXISTS held (n INTEGER); COMMIT;');
+      const holdMs = 150 + round * 60;
+      const child = spawn(process.execPath, [opener], { stdio: ['ignore', 'pipe', 'pipe'] });
+      let out = '';
+      let err = '';
+      child.stdout.on('data', (chunk: Buffer) => { out += chunk.toString('utf8'); });
+      child.stderr.on('data', (chunk: Buffer) => { err += chunk.toString('utf8'); });
+      const exited = new Promise<number | null>((resolve) => child.on('exit', resolve));
+      await new Promise((resolve) => setTimeout(resolve, holdMs));
+      holder.close();
+      const code = await exited;
+      assert.equal(code, 0, `round ${round}: ${err.split('\n').find((line) => /Error/.test(line)) ?? err}`);
+      assert.equal((JSON.parse(out) as { seq: number }).seq, 0, `round ${round}`);
+    }
+  } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

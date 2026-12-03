@@ -129,6 +129,8 @@ function hooksFor(publicKeys: Readonly<Record<string, string>>): DeterministicHo
 export function readStoredOperatorKeys(dbPath: string): Record<string, string> {
   const db = new DatabaseSync(dbPath);
   try {
+    // Another process may hold the file for a moment. Wait for it, as the store does.
+    db.exec('PRAGMA busy_timeout = 5000');
     const exists = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'operator_keys'").get();
     if (!exists) return {};
     const keys: Record<string, string> = {};
@@ -149,6 +151,8 @@ function pinOperatorKeys(dbPath: string, publicKeys: Readonly<Record<string, str
   const known = fs.existsSync(dbPath) ? readStoredOperatorKeys(dbPath) : {};
   const db = new DatabaseSync(dbPath);
   try {
+    // Another process may hold the file for a moment. Wait for it, as the store does.
+    db.exec('PRAGMA busy_timeout = 5000');
     db.exec('CREATE TABLE IF NOT EXISTS operator_keys (key_id TEXT PRIMARY KEY, public_key_pem TEXT NOT NULL)');
     const pinned = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'log_entries'").get() !== undefined || Object.keys(known).length > 0;
     const added = Object.entries(publicKeys).filter(([keyId, pem]) => known[keyId] !== pem).map(([keyId]) => keyId);

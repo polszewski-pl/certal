@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.2.2
+
+The kernel and the Lean model are unchanged.
+
+### Fixed
+
+- A witness command and a near-miss probe got each operation with the names of the kernel only: the proposed value as `afterValue` and the effect as `externalEffect`. An agent sends them as `value` and `effect` in `certal_propose_batch`, and the README did not list the fields. A check written from the tool schema read `value`, found nothing and failed every batch, which also counted against the tool on the autonomy ladder. A check that took a missing field for "nothing to check" passed every batch. An operation on stdin now has both sets of names: `value` next to `afterValue`, and `effect` (`key`, `payload`, `inversePayload`) next to `externalEffect`.
+- Since 0.2.0 a second process that opened the database while the server held it could fail at once with `database is locked`, for example `certal status` during a write. The store asked one question about its tables before it set the busy timeout. The timeout is set first again, also where the host reads the operator keys.
+- The README lists every field of the stdin document of a witness command and of a tool command, with an example for a batch in file mode and the meaning of the exit codes.
+
+### Upgrade
+
+- Nothing to change. A witness command that reads `afterValue` or `externalEffect` works as before. A command that rejects unknown fields must accept `value` and `effect` in an operation.
+- Check a witness command that reads `value` and passed on 0.2.1 or earlier: it did not see the proposal.
+
 ## 0.2.1
 
 The kernel and the Lean model are unchanged.

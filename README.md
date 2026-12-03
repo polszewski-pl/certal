@@ -183,12 +183,57 @@ A path that still has two owners is refused with `OBJECT_SCOPE_AMBIGUOUS` under 
 |---|---|---|
 | How it is declared | The tool has a `deliverCommand` | The scope has `paths`, usually with `"watch": true` |
 | Who writes | Certal. `certal_propose_batch` hands the proposed `ops` to the witness on stdin, and after `certal_finalize_batch` the outbox runs `deliverCommand`. The agent never touches the target. | The agent, after `certal_finalize_batch` answers `ALLOW`. It declares the SHA-256 hash of the new content in the batch first. |
-| What the witness checks | The proposal that will be delivered | The declaration on stdin. It runs before the file is written, so it does not see the file. |
+| What the witness checks | The proposal that will be delivered: `ops[].effect` on stdin | The declaration on stdin: `ops[].value` is the declared hash. It runs before the file is written, so it does not see the file. |
 | What Certal guarantees | The effect is sent once, only after a fresh verdict and a valid approval, and an unknown outcome is only reconciled | Leases, scope epochs, pins and the audit log. It does not guarantee that the file on disk matches the declared hash. |
 
 **Effect keys.** An operation with an effect carries a key that the agent chooses, `effect.key`. The key names one delivery to one tool, for good. A later batch that uses the same key for the same tool is refused: with `EFFECT_KEY_ALREADY_USED` when the payload is the same, with `EFFECT_KEY_CONFLICT` when it differs. The first delivery stands in every state, also `UNKNOWN`, refused or compensated, and nothing is sent again. To send again after a refused or expired delivery, use a new key. The same key twice in one batch gives `DUPLICATE_EFFECT_KEY`. The check runs at the proposal and again at the finalize, and it holds after a restart, because the store keeps an index of every key. The deliver, reconcile and preflight commands get the key on stdin as `effectKey`, next to `effectId`, `toolId` and `payload`, so a command can pass it to the recipient as an idempotency key. A compensate command gets the key of its effect with the suffix `/undo` or `/comp`.
 
 The text that a deliver or preflight command prints is not stored, because it may hold a key or the data of a customer. A command names the reason of a refusal with one word in capitals at the start of stderr, such as `INSUFFICIENT_FUNDS`, and only that word reaches the log.
+
+**What a command reads.** Every declared command gets one JSON document on stdin and answers with its exit code. A witness command and its near-miss probe get the same document:
+
+| Field | Meaning |
+|---|---|
+| `verifyId`, `attemptId` | The verification and the attempt it belongs to |
+| `stage` | `L0`, `L1`, `L2` or `L3` |
+| `scopeId`, `classId`, `toolId` | Where the batch applies and which tool proposed it |
+| `binding` | `diffHash`, `scopeHash` and `inputSnapshotHash`: the content that the verdict will be bound to |
+| `budgetCpuMs` | The time that is left for this command, in milliseconds |
+| `requireNearMiss` | True when the kernel itself asks for a near-miss proof at this stage |
+| `ops` | The proposed operations, in the order of the batch |
+
+An operation in `ops`:
+
+| Field | Meaning |
+|---|---|
+| `opIndex` | Position in the batch, from 0 |
+| `objectId`, `classId`, `field` | The slot that the operation writes. In file mode `objectId` is the relative path and `field` is `sha256`. |
+| `value` | The proposed value, as the agent sent it in `certal_propose_batch`. In file mode it is the declared SHA-256 hash of the new content. |
+| `afterValue` | The same value under the name that the kernel uses |
+| `beforeValue`, `expectedBeforeRev` | The value and the revision of the slot when the batch was proposed. `null` and `0` for a new slot. |
+| `reversibility` | `REVERSIBLE`, `COMPENSABLE` or `IRREVERSIBLE`, from the tool |
+| `effect` | Present only for an operation with an effect: `key`, `payload` and, when given, `inversePayload`, as the agent sent them |
+| `externalEffect` | The same effect under the names of the kernel: `effectKey`, `recipientId`, `supportsCas`, `actionPayload`, `inversePayload` |
+
+For a batch that declares one file, the document looks like this:
+
+```json
+{
+  "verifyId": "…", "attemptId": "agent-1-12-3-a1b2c3", "stage": "L0",
+  "scopeId": "frontend", "classId": "file", "toolId": "edit",
+  "binding": { "diffHash": "…", "scopeHash": "…", "inputSnapshotHash": "…" },
+  "budgetCpuMs": 5000, "requireNearMiss": false,
+  "ops": [
+    { "opIndex": 0, "objectId": "src/app.ts", "classId": "file", "field": "sha256",
+      "value": "9f86d081…", "afterValue": "9f86d081…",
+      "beforeValue": null, "expectedBeforeRev": 0, "reversibility": "REVERSIBLE" }
+  ]
+}
+```
+
+A witness command answers 0 for `PASS` and 1 for `FAIL`. A timeout, a crash or any other exit code is `UNKNOWN`, which the kernel does not take as proof. A failed check counts against the tool on the autonomy ladder, so write the check to fail when a field it needs is missing. A check that treats a missing field as "nothing to check" passes every batch.
+
+A deliver, reconcile, compensate or preflight command gets the effect, not the batch: `effectId`, `effectKey`, `effectKind` (`Deliver` or `Compensate`), `batchId`, `scopeId`, `classId`, `toolId` and `payload`. A preflight command also gets `nowMs`. Exit code 0 means applied, 2 means refused, and anything else means that the outcome is unknown.
 
 Witness stages run as child processes. The time limit of a stage is the smaller of the manifest budget and the budget that the kernel grants, and a timeout kills the whole process tree. A preflight command runs without holding the write loop, so a human event never waits behind it.
 
@@ -295,7 +340,7 @@ More limits are listed in [formal/README.md](formal/README.md).
 ## Checks
 
 ```bash
-npm run check          # structure, lint, typecheck, 95 tests, 60 mutants
+npm run check          # structure, lint, typecheck, 97 tests, 61 mutants
 npm run check:formal   # token scan, clean lake build, axiom audit, 5,354 vectors, 6 model mutations
 npm run check:all      # both
 npm run test:bench     # latency of the human lane under agent load
