@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import { patternProblem } from './file-watcher.ts';
+import type { ScopePaths } from './file-watcher.ts';
 import path from 'node:path';
 import { DEFAULT_POLICY, validatePolicyBounds } from '../kernel/index.ts';
 import type { PinKind, PolicyConfig, Reversibility, WitnessStage } from '../kernel/index.ts';
@@ -19,12 +20,8 @@ export const MANIFEST_FILE = 'certal.json';
 export type ManifestProfile = 'sdk' | 'exchange' | 'vibeops' | 'solver' | 'custom';
 export type Command = readonly string[];
 
-export interface ManifestScope {
-  readonly id: string;
-  readonly classId: string;
-  /** Glob patterns, relative to the manifest directory, of the files that belong to the scope. */
-  readonly paths: readonly string[];
-}
+/** A declared scope. The path rules in `file-watcher.ts` own the shape, so they do not depend on the manifest. */
+export type ManifestScope = ScopePaths;
 
 export interface ManifestPin {
   readonly id: string;

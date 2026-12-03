@@ -2,11 +2,13 @@
 
 Certal is structured with axiomatic design (Nam P. Suh, MIT). Each functional requirement (FR) is satisfied by one design parameter (DP), and each design parameter is one directory or one module. The design matrices below are lower triangular, so the design is decoupled: a part depends only on the parts before it.
 
-`npm run check:structure` reads this file and the source tree. It fails when a matrix gains a coupling above the diagonal, when a layer imports a later layer, or when a file appears outside the layout described here.
+`npm run check:structure` reads this file and the source tree. It fails when a matrix gains a coupling above the diagonal, when a layer imports a later layer, when a file appears outside the layout described here, when a module of `core/` has no column in a matrix of level 2, or when a module imports another one where its matrix has `0`.
 
 ## How to read a matrix
 
 A row is a functional requirement. A column is a design parameter. `X` in a cell means that a change of this design parameter can change how the requirement is met. `0` means that it cannot.
+
+In a matrix of level 2 a design parameter is a module, so a `0` is also a statement about the code: the module of that row does not import the module of that column. An `X` needs no import. It can stand for knowledge that two modules share, such as a record that one writes and the other reads.
 
 Two rules follow from Suh's axioms.
 
@@ -146,16 +148,53 @@ Where each law is checked:
 | 2 Ingress | X | X | 0 | 0 | 0 | 0 | 0 |
 | 3 Delivery | X | X | X | 0 | 0 | 0 | 0 |
 | 4 Write loop | X | X | 0 | X | 0 | 0 | 0 |
-| 5 Contracts | 0 | 0 | X | 0 | X | 0 | 0 |
-| 6 Reference domain | 0 | 0 | X | 0 | X | X | 0 |
+| 5 Contracts | X | 0 | X | 0 | X | 0 | 0 |
+| 6 Reference domain | X | 0 | X | 0 | X | X | 0 |
 | 7 Entry points | X | 0 | X | X | X | X | X |
 
-The import statements in `core/runtime/` and `core/adapters/` follow this order. For example, `store.ts` imports nothing from the other runtime modules, and `dp1.ts` imports only types from `store.ts`.
+The import statements in `core/runtime/` and `core/adapters/` follow this order. For example, `store.ts` imports nothing from the other runtime modules, and `dp1.ts` imports only types from `store.ts`. The contracts and the reference domain depend on the store through one record, `OutboxRecord`: a transport receives the record that the store keeps.
+
+## Level 2: host, agent gate and command line
+
+These parts turn a declared setup into a running runtime. They decide nothing about a change: every decision that an agent or an operator sees comes from the kernel.
+
+| | Functional requirement | Design parameter |
+|---|---|---|
+| 1 | Hold the operator key, and sign approvals and operator commands | `adapters/operator-auth.ts` |
+| 2 | Tell the operator that an approval is waiting, and take back only a signed token | `adapters/approval-channel.ts` |
+| 3 | Say which scope owns a path, and report a manual change of a file | `adapters/file-watcher.ts` |
+| 4 | Read the declared setup, check it, and merge it so that a subdirectory can only tighten its parents | `adapters/manifest.ts` |
+| 5 | Run a declared command as a witness stage or as a step of an effect, inside a time limit | `adapters/commands.ts` |
+| 6 | Own one state directory and connect the log, the outbox, the watcher and the operator endpoint | `mcp/host.ts` |
+| 7 | Give an agent five tools over stdio and HTTP | `mcp/server.ts` |
+| 8 | Give the operator one command for every operator action | `cli/main.ts` |
+
+| FR \ DP | operator-auth | approval-channel | file-watcher | manifest | commands | host | server | main |
+|---|---|---|---|---|---|---|---|---|
+| 1 Operator key | X | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| 2 Approval channel | 0 | X | 0 | 0 | 0 | 0 | 0 | 0 |
+| 3 Paths | 0 | 0 | X | 0 | 0 | 0 | 0 | 0 |
+| 4 Declared setup | 0 | 0 | X | X | 0 | 0 | 0 | 0 |
+| 5 Declared commands | 0 | 0 | 0 | X | X | 0 | 0 | 0 |
+| 6 Host | X | X | X | X | X | X | 0 | 0 |
+| 7 Agent tools | 0 | 0 | X | X | 0 | X | X | 0 |
+| 8 Operator commands | X | 0 | 0 | X | 0 | X | X | X |
+
+The path rules come before the manifest. `file-watcher.ts` owns the shape of a scope that it needs (`ScopePaths`), and the manifest declares scopes of that shape, so the two modules do not depend on each other.
+
+| Zero | Change that would refute it |
+|---|---|
+| 2 / operator-auth | An approval channel needs the private key of the operator, not only a signed token to check. |
+| 3 / manifest | The rule that says which scope owns a path needs to read the manifest file. |
+| 5 / file-watcher | A witness or deliver command needs to know which scope owns a path. |
+| 7 / commands | The agent tools start a declared command themselves, without the host. |
+| 7 / operator-auth | An agent tool can sign as the operator. |
 
 ## Changing the design
 
 1. Find the functional requirement the change belongs to. If there is none, add a row and a column first.
 2. Change the design parameter of that row. Then review every later row that has an `X` in its column.
-3. A change in `core/kernel/` needs the same change in `formal/CertalKernel/`, or a written reason why the model does not need it. Run `npm run check:all`.
-4. A change of what the state, a log entry or a checkpoint holds raises `SCHEMA_VERSION` in `core/kernel/common.ts`, once for a release. A store refuses a database of another schema, so the release notes say what an operator does with an existing state directory.
-5. If the change needs a coupling above the diagonal, stop. Reorder the parts or split one of them until the matrix is triangular again.
+3. A new module of `core/` gets a row and a column in a matrix of level 2 before it is imported. A new import between two modules needs an `X` in the matrix first, below the diagonal.
+4. A change in `core/kernel/` needs the same change in `formal/CertalKernel/`, or a written reason why the model does not need it. Run `npm run check:all`.
+5. A change of what the state, a log entry or a checkpoint holds raises `SCHEMA_VERSION` in `core/kernel/common.ts`, once for a release. A store refuses a database of another schema, so the release notes say what an operator does with an existing state directory.
+6. If the change needs a coupling above the diagonal, stop. Reorder the parts or split one of them until the matrix is triangular again.
