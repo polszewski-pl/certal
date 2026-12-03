@@ -29,7 +29,7 @@
     },
     "cancel-order": {
       "reversibility": "COMPENSABLE",
-      "supportsCas": true,
+      "supportsCas": false,
       "deliverCommand": ["node", "exchange/cancel-order.mjs"],
       "reconcileCommand": ["node", "exchange/reconcile-order.mjs"]
     }

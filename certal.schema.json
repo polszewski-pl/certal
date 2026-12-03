@@ -98,6 +98,8 @@
         "type": "object",
         "additionalProperties": false,
         "required": ["reversibility", "supportsCas"],
+        "if": { "properties": { "supportsCas": { "const": true } }, "required": ["supportsCas"] },
+        "then": { "required": ["compensateCommand"] },
         "properties": {
           "reversibility": { "enum": ["REVERSIBLE", "COMPENSABLE", "IRREVERSIBLE"] },
           "supportsCas": { "type": "boolean" },

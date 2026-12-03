@@ -127,6 +127,42 @@ test('manifest: shape errors, required witness stages and policy drift', () => {
   assert.equal(policyRelaxations(DEFAULT_POLICY, { maxAttempts: DEFAULT_POLICY.maxAttempts + 1, enforceApprovalSignature: false }).length, 2);
 });
 
+test('manifest: a tool that can take an effect back names the command that does it', () => {
+  const withTool = (tool: Record<string, unknown>): string[] => validateManifest({ version: 1, profile: 'custom', tools: { book: tool } });
+  const deliver = { deliverCommand: ['node', 'book.mjs'] };
+  // `supportsCas` makes an undo queue a compensation. Without a command it could only end as an unknown outcome.
+  const missing = withTool({ reversibility: 'REVERSIBLE', supportsCas: true, ...deliver });
+  assert.equal(missing.length, 1, JSON.stringify(missing));
+  assert.match(missing[0] as string, /tools\.book: "supportsCas": true needs a "compensateCommand"/);
+  for (const reversibility of ['REVERSIBLE', 'COMPENSABLE', 'IRREVERSIBLE']) {
+    assert.equal(withTool({ reversibility, supportsCas: true }).length, 1, reversibility);
+    assert.deepEqual(withTool({ reversibility, supportsCas: true, ...deliver, compensateCommand: ['node', 'cancel.mjs'] }), [], reversibility);
+    // A tool that cannot take an effect back needs no such command, and may still have one for a refused batch.
+    assert.deepEqual(withTool({ reversibility, supportsCas: false, ...deliver }), [], reversibility);
+    assert.deepEqual(withTool({ reversibility, supportsCas: false, ...deliver, compensateCommand: ['node', 'cancel.mjs'] }), [], reversibility);
+  }
+
+  // The start of a project stops on such a manifest, with the reason, before any log is written.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'certal-cas-'));
+  try {
+    fs.writeFileSync(path.join(dir, 'certal.json'), JSON.stringify({ version: 1, profile: 'custom', tools: { book: { reversibility: 'COMPENSABLE', supportsCas: true, ...deliver } }, witness: { L0: { builtin: 'accept', budgetCpuMs: 1, requireNearMiss: false } }, policy: { requiredWitnessStages: ['L0'] } }));
+    assert.throws(() => loadManifest(dir), (err: unknown) => err instanceof ManifestError && err.problems.some((p) => /needs a "compensateCommand"/.test(p)));
+    assert.equal(fs.existsSync(path.join(dir, '.certal')), false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+
+  // Every preset keeps the rule, and the schema states it for an editor.
+  for (const name of fs.readdirSync(path.join(repoRoot, 'presets'))) {
+    const preset = JSON.parse(fs.readFileSync(path.join(repoRoot, 'presets', name), 'utf8')) as { tools?: Record<string, { supportsCas: boolean; compensateCommand?: unknown }> };
+    for (const [id, tool] of Object.entries(preset.tools ?? {})) {
+      assert.ok(!tool.supportsCas || tool.compensateCommand !== undefined, `${name}: tools.${id}`);
+    }
+  }
+  const schema = JSON.parse(fs.readFileSync(path.join(repoRoot, 'certal.schema.json'), 'utf8')) as { properties: { tools: { additionalProperties: { if?: unknown; then?: { required?: string[] } } } } };
+  assert.deepEqual(schema.properties.tools.additionalProperties.then?.required, ['compensateCommand']);
+});
+
 test('presets and schema: every preset is a valid manifest and the schema names the same keys', () => {
   const schema = JSON.parse(fs.readFileSync(path.join(repoRoot, 'certal.schema.json'), 'utf8')) as { properties: Record<string, { properties?: Record<string, unknown> }> };
   const presets = fs.readdirSync(path.join(repoRoot, 'presets')).filter((name) => name.endsWith('.json')).sort();
