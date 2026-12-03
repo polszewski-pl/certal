@@ -1,7 +1,6 @@
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { ManifestScope } from './manifest.ts';
 
 /**
  * Optional watcher that turns a manual file save into a human edit.
@@ -16,6 +15,14 @@ import type { ManifestScope } from './manifest.ts';
  */
 
 export const FILE_FIELD = 'sha256';
+
+/** What the path rules need to know about a scope. A manifest declares scopes of this shape. */
+export interface ScopePaths {
+  readonly id: string;
+  readonly classId: string;
+  /** Glob patterns, relative to the manifest directory, of the files that belong to the scope. */
+  readonly paths: readonly string[];
+}
 
 /** Longest object id that the gate reads. */
 export const MAX_OBJECT_ID_LENGTH = 1024;
@@ -171,7 +178,7 @@ const NO_PINS: ReadonlySet<string> = new Set();
  *
  * A result with more than one scope means that nobody owns the path. A caller must refuse it.
  */
-export function claimantsOfPath(scopes: readonly ManifestScope[], relativePath: string, pinned: ReadonlySet<string> = NO_PINS): ManifestScope[] {
+export function claimantsOfPath(scopes: readonly ScopePaths[], relativePath: string, pinned: ReadonlySet<string> = NO_PINS): ScopePaths[] {
   const normalized = normalizeObjectPath(relativePath);
   if (normalized === null) return [];
   const matches = scopes
@@ -194,9 +201,9 @@ export function claimantsOfPath(scopes: readonly ManifestScope[], relativePath: 
 }
 
 /** The one scope that owns the path, or null when no scope or more than one scope claims it. */
-export function scopeOfPath(scopes: readonly ManifestScope[], relativePath: string, pinned: ReadonlySet<string> = NO_PINS): ManifestScope | null {
+export function scopeOfPath(scopes: readonly ScopePaths[], relativePath: string, pinned: ReadonlySet<string> = NO_PINS): ScopePaths | null {
   const claimants = claimantsOfPath(scopes, relativePath, pinned);
-  return claimants.length === 1 ? (claimants[0] as ManifestScope) : null;
+  return claimants.length === 1 ? (claimants[0] as ScopePaths) : null;
 }
 
 export interface LinkProblem {
@@ -215,7 +222,7 @@ export interface LinkProblem {
  * a pinned scope or outside the project, so the file is refused, also when the second name is a
  * harmless backup.
  */
-export function linkProblem(baseDir: string, scopes: readonly ManifestScope[], scopeId: string, objectId: string, pinned: ReadonlySet<string> = NO_PINS): LinkProblem | null {
+export function linkProblem(baseDir: string, scopes: readonly ScopePaths[], scopeId: string, objectId: string, pinned: ReadonlySet<string> = NO_PINS): LinkProblem | null {
   const parts = objectId.split('/');
   let existing = parts.length;
   // The deepest part of the path that exists. A link below it cannot exist.
@@ -260,14 +267,14 @@ export function hashFile(file: string): string | null {
 
 export interface FileEditSink {
   /** Current value of the slot of a file, or undefined when the slot does not exist. */
-  currentHash(scope: ManifestScope, relativePath: string): unknown;
+  currentHash(scope: ScopePaths, relativePath: string): unknown;
   /** `hash` is null when the file was deleted. */
-  humanEdit(scope: ManifestScope, relativePath: string, hash: string | null): Promise<void>;
+  humanEdit(scope: ScopePaths, relativePath: string, hash: string | null): Promise<void>;
 }
 
 export class HumanFileWatcher {
   private readonly baseDir: string;
-  private readonly scopes: readonly ManifestScope[];
+  private readonly scopes: readonly ScopePaths[];
   private readonly pinned: ReadonlySet<string>;
   private readonly sink: FileEditSink;
   private readonly ignore: readonly string[];
@@ -276,7 +283,7 @@ export class HumanFileWatcher {
   private watcher: fs.FSWatcher | null = null;
   private chain: Promise<void> = Promise.resolve();
 
-  constructor(options: { readonly baseDir: string; readonly scopes: readonly ManifestScope[]; readonly pinned?: ReadonlySet<string>; readonly sink: FileEditSink; readonly ignore?: readonly string[]; readonly debounceMs?: number }) {
+  constructor(options: { readonly baseDir: string; readonly scopes: readonly ScopePaths[]; readonly pinned?: ReadonlySet<string>; readonly sink: FileEditSink; readonly ignore?: readonly string[]; readonly debounceMs?: number }) {
     this.baseDir = options.baseDir;
     this.scopes = options.scopes;
     this.pinned = options.pinned ?? NO_PINS;

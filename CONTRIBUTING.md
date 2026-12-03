@@ -17,7 +17,8 @@ npm run check:all
 4. **Imports go one way:** `kernel → runtime → adapters → mcp → cli → tests`. The kernel has no I/O, no clock and no randomness.
 5. **No runtime dependencies.** Only `node:*` built-ins.
 6. **A new file at the top level** goes into `TOP_LEVEL` in `tools/check-structure.mjs` and into `docs/DESIGN.md`.
-7. **State the limits.** When a change cannot guarantee something, say so in the README section that covers it.
+7. **A new module in `core/`** gets a row and a column in a level 2 matrix of `docs/DESIGN.md` and an entry in `MODULE_MATRICES` in `tools/check-structure.mjs`. A module may import another one only where its matrix has `X`, below the diagonal.
+8. **State the limits.** When a change cannot guarantee something, say so in the README section that covers it.
 
 ## Layout
 

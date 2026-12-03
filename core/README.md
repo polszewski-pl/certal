@@ -15,7 +15,7 @@ Imports go one way. A layer may import itself and the layers above it in this ta
 | CLI | `cli/` | The `certal` command | everything above, `node:*` |
 | Tests | `tests/` | Law tests, interleavings, replay, mutants, benchmark, conformance export | everything above |
 
-The reasons for this split and the dependency matrices are in [docs/DESIGN.md](../docs/DESIGN.md).
+The reasons for this split and the dependency matrices are in [docs/DESIGN.md](../docs/DESIGN.md). Every module below has a column in one of those matrices, and `npm run check:structure` fails when a module imports another one where its matrix has `0`.
 
 ## Kernel
 
@@ -54,7 +54,7 @@ The kernel takes time from `envelope.nowMs` and reaches storage only through `De
 | [commands.ts](adapters/commands.ts) | Witness stages and tool steps as child processes with a hard time limit |
 | [operator-auth.ts](adapters/operator-auth.ts) | Operator Ed25519 key, signed approval tokens, signed operator commands |
 | [approval-channel.ts](adapters/approval-channel.ts) | `LocalCliApprovalChannel` and `WebhookApprovalChannel` |
-| [file-watcher.ts](adapters/file-watcher.ts) | `HumanFileWatcher`: a manual file save becomes a human edit |
+| [file-watcher.ts](adapters/file-watcher.ts) | Path rules (`ScopePaths`, which scope owns a path, links) and `HumanFileWatcher`: a manual file save becomes a human edit |
 
 ## MCP and CLI
 
