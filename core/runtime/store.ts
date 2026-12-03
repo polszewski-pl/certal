@@ -553,6 +553,9 @@ export class SQLiteStore implements UnifiedStore {
 
   constructor(dbPath: string) {
     this.db = new DatabaseSync(dbPath);
+    // The busy timeout comes before every other statement: each of them needs a lock, and a second
+    // process that opens the file while the writer is busy must wait instead of failing with "database is locked".
+    this.db.exec('PRAGMA busy_timeout = 5000');
     // An empty database of schema 1 has an outbox table without the key column. It holds nothing, so it is made again.
     const outboxColumns = this.db.prepare("SELECT name FROM pragma_table_info('outbox_intents')").all() as { name: string }[];
     if (outboxColumns.length > 0 && !outboxColumns.some((column) => column.name === 'effect_key')) {

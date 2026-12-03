@@ -123,6 +123,33 @@ export interface WitnessContext {
 }
 
 /**
+ * The stdin document of a witness or near-miss command. An operation keeps the names of the kernel
+ * (`afterValue`, `externalEffect`) and also has the names that an agent uses in `certal_propose_batch`
+ * (`value`, `effect`). A command written from the tool schema and a command written from the kernel
+ * types then read the same proposal. Without the second set of names a check that reads `value` would
+ * see nothing: it would fail every batch, or pass every batch.
+ */
+export function witnessInput(ctx: WitnessContext, budgetCpuMs: number): unknown {
+  return {
+    ...ctx,
+    budgetCpuMs,
+    ops: ctx.ops.map((op) => ({
+      ...op,
+      value: op.afterValue,
+      ...(op.externalEffect
+        ? {
+            effect: {
+              key: op.externalEffect.effectKey,
+              payload: op.externalEffect.actionPayload,
+              ...(op.externalEffect.inversePayload !== undefined ? { inversePayload: op.externalEffect.inversePayload } : {}),
+            },
+          }
+        : {}),
+    })),
+  };
+}
+
+/**
  * Runs a declared witness stage in a child process. The budget of a stage is the smaller of the
  * manifest budget and the budget that the kernel grants, enforced as a wall-clock limit, which is
  * never looser than the CPU time. Exit code 0 is PASS, 1 is FAIL. A timeout, a crash or any other
@@ -155,13 +182,13 @@ export class CommandWitness {
     }
     const budget = Math.min(cfg.budgetCpuMs, ctx.budgetCpuMs);
     if (budget <= 0) return { verifyId: ctx.verifyId, stage: ctx.stage, verdict: 'UNKNOWN', cpuMs: 0, nearMissPassed: false };
-    const main = await runCommand(cfg.command, { ...ctx, budgetCpuMs: budget }, this.cwd, budget);
+    const main = await runCommand(cfg.command, witnessInput(ctx, budget), this.cwd, budget);
     let verdict: WitnessStageExecution['verdict'] = main.timedOut ? 'UNKNOWN' : main.exitCode === 0 ? 'PASS' : main.exitCode === 1 ? 'FAIL' : 'UNKNOWN';
     let spent = Math.min(main.wallMs, budget);
     let nearMissPassed = false;
     if (verdict === 'PASS' && needsNearMiss) {
       if (cfg.nearMissProbeCommand !== undefined && spent < budget) {
-        const probe = await runCommand(cfg.nearMissProbeCommand, { ...ctx, budgetCpuMs: budget - spent }, this.cwd, budget - spent);
+        const probe = await runCommand(cfg.nearMissProbeCommand, witnessInput(ctx, budget - spent), this.cwd, budget - spent);
         nearMissPassed = !probe.timedOut && probe.exitCode === 0;
         spent = Math.min(budget, spent + probe.wallMs);
       }

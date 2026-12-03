@@ -442,6 +442,13 @@ const MUTATIONS: readonly MutationSpec[] = [
     before: "    if (!selfConsistent || stored.stateHash !== computeStateHash(state)) {",
     after: "    if (!selfConsistent) {",
   },
+  {
+    id: 'M61',
+    file: 'runtime/store.ts',
+    name: 'the store asks its first question before it sets the busy timeout',
+    before: "    this.db.exec('PRAGMA busy_timeout = 5000');\n",
+    after: '',
+  },
 ];
 
 /**
@@ -511,6 +518,7 @@ const LAWS: Readonly<Record<string, readonly string[]>> = {
   M58: ['EFFECTS', 'REPLAY'],
   M59: ['EFFECTS'],
   M60: ['REPLAY'],
+  M61: ['REPLAY'],
 };
 
 /** The law test that must fail for each mutant. Any other failing test does not count. */
@@ -575,6 +583,7 @@ const EXPECTED_LAW_TEST: Readonly<Record<string, string>> = {
   M58: "the store keeps every effect key: a restart and an audit find it, and a retry is refused from the index",
   M59: "the store keeps every effect key: a restart and an audit find it, and a retry is refused from the index",
   M60: "the live state is the state that the log gives, also after repeated requests with redacted secrets",
+  M61: 'a store that opens while another process holds the database waits for it',
 };
 
 const REQUIRED_LAWS: readonly string[] = ['C1', 'C2', 'C3', 'C4', 'C5', 'C6', 'C7', 'CN1', 'CN3', 'EFFECTS'];
