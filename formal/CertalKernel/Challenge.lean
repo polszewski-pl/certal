@@ -10,7 +10,7 @@ import CertalKernel.Step
 
 namespace CertalKernel
 
--- Statements of theorems T01–T24 and R01, and of the non-vacuity lemmas V01–V04.
+-- Statements of theorems T01–T27 and R01, and of the non-vacuity lemmas V01–V04.
 -- T05 and T06 state freshness in terms of the scope epoch (`scopeEpochOf`), not the global epoch.
 
 abbrev T01_stmt : Prop :=
@@ -42,11 +42,7 @@ abbrev T03_stmt : Prop :=
     r.idempotentReplay = true ∧
     r.logEntry = none ∧
     r.intents = [] ∧
-    r.state.slots = s.slots ∧
-    r.state.taskStatus = s.taskStatus ∧
-    r.state.epoch = s.epoch ∧
-    r.state.batches = s.batches ∧
-    r.state.effects = s.effects
+    r.state = s
 
 abbrev T04_stmt : Prop :=
   ∀ (s : KernelState) (env : EventEnvelope) (o : KernelOracle) (rec : OpIndexRecord),
@@ -390,6 +386,54 @@ abbrev R01_stmt : Prop :=
 
 def runSteps (s : KernelState) (envs : List EventEnvelope) (o : KernelOracle) : (KernelState × Option StepResult) :=
   envs.foldl (fun (st, _) env => let res := step st env o; (res.state, some res)) (s, none)
+
+/-- Some operation of `ops` uses an effect key that an effect of the state already holds for the same
+recipient. A compensation has a key of its own and does not count. -/
+abbrev usesHeldEffectKey (s : KernelState) (ops : List StateOp) : Prop :=
+  ∃ op ∈ ops, ∃ ee, op.externalEffect = some ee ∧
+    ∃ held ∈ s.effects, held.compensating = false ∧
+      held.recipientId = ee.recipientId ∧ held.effectKey = ee.effectKey
+
+-- T25. An effect key of one recipient is delivered once: a batch that uses a key that the state
+-- already holds is not finalized, whatever the state of the first delivery.
+abbrev T25_stmt : Prop :=
+  ∀ (s : KernelState) (env : EventEnvelope) (o : KernelOracle)
+    (attemptId : String) (appIdOpt : Option String),
+    lookupOp s env o = none →
+    env.event = .FinalizeBatch attemptId appIdOpt →
+    (∀ a ∈ s.activeAttempts, a.attemptId = attemptId → usesHeldEffectKey s a.ops) →
+    (step s env o).decision.code ≠ .ALLOW
+
+-- T26. The pin that an accepted human edit sets has an end: the time of the event, otherwise the
+-- time of the policy.
+abbrev T26_stmt : Prop :=
+  ∀ (s : KernelState) (env : EventEnvelope) (o : KernelOracle)
+    (sc cl obj fld val : String) (par : Option String) (ttl : Option Int),
+    validateEnvelopeShape env = none →
+    env.auth.origin.isHuman = true →
+    lookupOp s env o = none →
+    env.nowMs ≥ s.lastNowMs →
+    s.taskStatus ≠ .HALTED →
+    env.event = .HumanEdit sc cl obj fld val par ttl →
+    ∃ p ∈ (step s env o).state.pins,
+      p.kind = .T ∧ p.scopeId = sc ∧ p.classId = cl ∧
+      p.expiresAtMs = some (env.nowMs + ttl.getD s.policy.autoPinTtlMs)
+
+-- T27. An applied undo of a batch with a delivered effect does not report `NONE`: the compensation
+-- is queued or handed to the operator, whatever reversibility the batch declared.
+abbrev T27_stmt : Prop :=
+  ∀ (s : KernelState) (env : EventEnvelope) (o : KernelOracle)
+    (bid sid reason : String) (pol : CompensationPolicy) (batch : CommittedBatchRecord) (eff : EffectRecord),
+    validateEnvelopeShape env = none →
+    lookupOp s env o = none →
+    env.event = .OriginUndo bid sid reason pol →
+    s.batches.find? (fun b => b.batchId == bid) = some batch →
+    eff ∈ s.effects →
+    eff.batchId = batch.batchId →
+    eff.compensating = false →
+    eff.status = .APPLIED →
+    (step s env o).logEntry.map LogEntry.applied = some true →
+    ∃ ur, (step s env o).undoReport = some ur ∧ ur.compensationMode ≠ .NONE
 
 abbrev V01_stmt : Prop :=
   (∃ (o : KernelOracle) (p : PolicyConfig) (envs : List EventEnvelope) (lastEnv : EventEnvelope) (aid : String),

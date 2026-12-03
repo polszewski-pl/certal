@@ -4,6 +4,8 @@ import CertalKernel.Oracle
 namespace CertalKernel
 
 def HASH_ALG : String := "sha256-jcs-v1"
+/-- Version of the state, of a log entry and of a checkpoint. -/
+def SCHEMA_VERSION : Nat := 2
 def GENESIS_HASH : String := "0000000000000000000000000000000000000000000000000000000000000000"
 def EMPTY_SNAPSHOT_HASH : String := "empty_snapshot_v1"
 
@@ -24,6 +26,7 @@ def DEFAULT_POLICY : PolicyConfig :=
     maxCostMicroUnits := 10000000
     maxReconcileAttempts := 3
     undoWindowTtlMs := 3600000
+    autoPinTtlMs := 600000
     defaultLeaseTtlMs := 30000
     maxConcurrentPerScope := 4
     resourcePoolCapacity := { inferenceSlots := 4, witnessSlots := 4, mutationSlots := 6 }
@@ -155,11 +158,12 @@ def commitEntry
   let scopeHash := o.scopeHash nextStateDraft scopeId classId envelope.nowMs
   let preHash : LogEntryPreHash :=
     {
-      schemaVersion := 1
+      schemaVersion := SCHEMA_VERSION
       hashAlg := HASH_ALG
       serverSeq := nextSeq
       opId := envelope.opId
       payloadHash := payloadHash
+      envelopeHash := o.envelopeHash envelope
       timestampMs := envelope.nowMs
       origin := envelope.auth.origin
       scopeId := scopeId
@@ -177,11 +181,12 @@ def commitEntry
   let entryHash := o.entryHash preHash
   let logEntry : LogEntry :=
     {
-      schemaVersion := 1
+      schemaVersion := SCHEMA_VERSION
       hashAlg := HASH_ALG
       serverSeq := nextSeq
       opId := envelope.opId
       payloadHash := payloadHash
+      envelopeHash := o.envelopeHash envelope
       timestampMs := envelope.nowMs
       origin := envelope.auth.origin
       scopeId := scopeId
@@ -315,6 +320,13 @@ theorem commitEntry_taskStatus (p n : KernelState) (env : EventEnvelope) (ph : S
     (dh : Option String) (sh : String) (o : KernelOracle)
     (ur : Option UndoReport) (skip : Bool) :
     (commitEntry p n env ph app dec ints sid cid dh sh o ur skip).state.taskStatus = n.taskStatus := by
+  rfl
+
+theorem commitEntry_undoReport (p n : KernelState) (env : EventEnvelope) (ph : String)
+    (app : Bool) (dec : Decision) (ints : List Intent) (sid cid : String)
+    (dh : Option String) (sh : String) (o : KernelOracle)
+    (ur : Option UndoReport) (skip : Bool) :
+    (commitEntry p n env ph app dec ints sid cid dh sh o ur skip).undoReport = ur := by
   rfl
 
 theorem commitEntry_applied (p n : KernelState) (env : EventEnvelope) (ph : String)

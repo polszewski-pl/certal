@@ -63,6 +63,8 @@ export interface HostStatus {
   readonly leases: readonly { readonly leaseId: string; readonly scopeId: string; readonly classId: string; readonly ownerId: string; readonly attemptId: string; readonly leaseEpoch: number; readonly expiresInMs: number }[];
   readonly autonomy: readonly { readonly toolId: string; readonly tier: string; readonly toApproval: string; readonly toAuto: string; readonly violations: number }[];
   readonly pendingApprovals: readonly PendingApproval[];
+  /** Pins in force now. `declared` marks a pin of the manifest. `expiresInMs` is null for a pin without an end. */
+  readonly pins: readonly { readonly pinId: string; readonly kind: string; readonly scopeId: string; readonly classId: string; readonly ruleId: string; readonly declared: boolean; readonly expiresInMs: number | null }[];
 }
 
 export interface OperatorReply {
@@ -222,7 +224,7 @@ export function pendingApprovalsOf(state: KernelState): PendingApproval[] {
     });
 }
 
-export function buildStatus(state: KernelState, nowMs: number, toolIds: readonly string[]): HostStatus {
+export function buildStatus(state: KernelState, nowMs: number, toolIds: readonly string[], declaredPinIds: readonly string[] = []): HostStatus {
   const tools = [...new Set([...toolIds, ...Object.keys(state.toolClusterStats)])].sort();
   return {
     taskStatus: state.taskStatus,
@@ -239,6 +241,9 @@ export function buildStatus(state: KernelState, nowMs: number, toolIds: readonly
       return { toolId, tier: a.tier, toApproval: `${Math.min(a.cleanClusterCount, 59)}/59`, toAuto: `${Math.min(a.cleanClusterCount, 299)}/299`, violations: a.violationCount };
     }),
     pendingApprovals: pendingApprovalsOf(state),
+    pins: state.pins
+      .filter((p) => p.expiresAtMs === undefined || nowMs < p.expiresAtMs)
+      .map((p) => ({ pinId: p.pinId, kind: p.kind, scopeId: p.scopeId, classId: p.classId, ruleId: p.ruleId, declared: declaredPinIds.includes(p.pinId), expiresInMs: p.expiresAtMs === undefined ? null : p.expiresAtMs - nowMs })),
   };
 }
 
@@ -249,14 +254,14 @@ export function readStatus(cwd: string): { readonly status: HostStatus; readonly
   const live = readRuntimeInfo(manifest.stateDir) !== null;
   if (!fs.existsSync(dbPath)) {
     const runtime = new CertalRuntime({ store: new SQLiteStore(':memory:') });
-    const status = buildStatus(runtime.getState(), Date.now(), Object.keys(manifest.tools));
+    const status = buildStatus(runtime.getState(), Date.now(), Object.keys(manifest.tools), manifest.pins.map((p) => p.id));
     runtime.close();
     return { status, manifest, live };
   }
   const store = new SQLiteStore(dbPath);
   try {
     const replayed = store.replay(hooksFor(manifest.operator?.publicKeys ?? {}));
-    return { status: buildStatus(replayed.state, Date.now(), Object.keys(manifest.tools)), manifest, live };
+    return { status: buildStatus(replayed.state, Date.now(), Object.keys(manifest.tools), manifest.pins.map((p) => p.id)), manifest, live };
   } finally {
     store.close();
   }
@@ -422,7 +427,7 @@ export class CertalHost {
   }
 
   status(): HostStatus {
-    return buildStatus(this.runtime.getState(), this.runtime.getNowMs(), Object.keys(this.manifest.tools));
+    return buildStatus(this.runtime.getState(), this.runtime.getNowMs(), Object.keys(this.manifest.tools), this.manifest.pins.map((p) => p.id));
   }
 
   /** Announces a pending approval once per attempt. A token that the channel returns is granted at once. */
@@ -493,6 +498,15 @@ export class CertalHost {
         // Pins that a halted task refused are set before any agent gets a turn.
         if (res.logEntry?.applied && this.deferredPins.length > 0) await this.applyPins();
         return reply(res);
+      }
+      case 'unpin': {
+        // The way to end the pin of a manual edit before its time. A declared pin belongs to the manifest:
+        // the next start would set it again, so it is changed there.
+        const pinId = text('pinId');
+        if (this.manifest.pins.some((p) => p.id === pinId)) return { ok: false, decision: 'REJECT', reason: 'PIN_DECLARED_IN_MANIFEST' };
+        const pin = this.runtime.getState().pins.find((p) => p.pinId === pinId);
+        if (!pin) return { ok: false, decision: 'REJECT', reason: 'PIN_NOT_FOUND' };
+        return reply(await this.humanPort.submit(this.humanOp('unpin'), this.humanAuth(), { kind: 'RemovePin', pinId, scopeId: pin.scopeId, reason: text('reason') || 'operator release' }));
       }
       case 'resume':
         return reply(await this.humanPort.submit(this.humanOp('resume'), this.humanAuth(), { kind: 'HumanResume', scopeId: text('scopeId') }));

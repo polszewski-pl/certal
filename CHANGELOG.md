@@ -1,5 +1,39 @@
 # Changelog
 
+## 0.2.0
+
+The first release since 0.1.0 that changes the kernel and the Lean model. It changes the schema of the state and of the log once, for all three changes below. Read "Upgrade" before you install it over a project that has a state directory.
+
+### Changed
+
+- **An effect key is delivered once.** The key of an effect (`effect.key`) did not link two attempts: a retry after an unknown outcome made a new effect with the same key and sent it again. Now one key of one tool names one delivery, for good. A later batch with the same key is refused with `EFFECT_KEY_ALREADY_USED` when the payload is the same and with `EFFECT_KEY_CONFLICT` when it differs. The same key twice in one batch gives `DUPLICATE_EFFECT_KEY`. The kernel checks the key at the proposal and at the finalize, and the store keeps an index of every key, so the rule holds after a restart and for effects that the state no longer holds.
+- **A command gets the effect key.** The deliver, reconcile, compensate and preflight commands read `effectKey` on stdin, next to `effectId`. A command can pass it to the recipient as an idempotency key. A compensation has the key of its effect with the suffix `/undo` or `/comp`.
+- **An undo does not pass over a delivered effect.** An undo of a batch from a tool declared `REVERSIBLE` restored the fields and answered `ORIGIN_UNDO_APPLIED`, while the recipient kept the effect. A delivered effect is now handled the same way for every tool: its compensation is queued when the tool has `supportsCas`, and otherwise the effect is marked `MANUAL_COMPENSATION_REQUIRED` and the task pauses for the operator.
+- **The pin of a manual edit ends.** The file watcher set a timed pin without an end, so one manual save, or a `git checkout`, blocked agents in that scope until someone removed the pin by hand, and there was no command for that. The pin of a human edit now always has an end. The time comes from the new policy value `autoPinTtlMs`, 600000 ms (10 minutes) by default, and an event may name its own. `certal status` lists the pins in force, and the new command `certal unpin <pinId>` ends one at once.
+- **The state is a function of the log.** A repeated request (the same operation id) raised two counters in the state without a log entry, so a running server and a replay of its log disagreed. A repeated request now leaves the state as it is. The count of repeated requests moved from the state to the metrics of the runtime (`getMetrics().idempotentReplays`), where it starts at zero with each process.
+- **A log entry binds its whole envelope.** The entry hash covered the event and the origin, not the roles, the auth method or any other field of the stored envelope, so `certal verify` did not notice a change there. An entry now holds `envelopeHash`, the hash of the envelope as it is stored, and the entry hash covers it. A float anywhere in an envelope is refused with `FLOAT_NOT_ALLOWED`, as it was inside the event.
+- `certal verify --offline` compares a checkpoint with the replayed state in full. The exception for two counters from 0.1.4 is gone. The audit also compares the effect key index with the log.
+- The answer to an agent maps `EFFECT_KEY_ALREADY_USED` to `stop` and the other two key reasons to `fix_request`.
+
+### Verification
+
+- Lean: 37 theorems (34 before). `T03` now states that an idempotent replay returns the state unchanged in every field. New: `T25` (a used effect key is not finalized), `T26` (the pin of a human edit has an end), `T27` (an applied undo of a batch with a delivered effect does not report that nothing was needed). The formal gate runs six model mutations (three before).
+- 94 tests (80 before), 60 mutants (47 before), 5,354 conformance vectors (5,005 before).
+
+### Upgrade
+
+- **A state directory of 0.1.x cannot be opened.** The log and the state have schema 2. An entry of schema 1 hashes differently and was decided by other rules, so a replay under this version would not give the state that was live. A start, `certal status` and `certal verify` stop with `STORE_SCHEMA_UNSUPPORTED`. Before you upgrade:
+  1. Finish or cancel open work and stop the server (`certal stop`).
+  2. Audit the old database with the old version: `npx certal@0.1.5 verify --offline .certal/certal.db`. Keep the last entry hash that it prints.
+  3. Move the state directory away, for example to `.certal-0.1`, and keep it as the record of that period.
+  4. Install 0.2.0 and start. The first start makes a new log from the manifest.
+- **What does not carry over.** The new log starts empty: the undo window of earlier batches, spent approvals and the history that raises a tool on the autonomy ladder begin again. A tool starts in `SHADOW` when the ladder is on. In file mode the slots are empty until agents declare files again, and pins come from the manifest as before. An empty database of 0.1.x, one without a log entry, is taken over as it is.
+- **Effect keys.** A workflow that reused one key for several deliveries, or sent again with the same key after a refusal, now gets `EFFECT_KEY_ALREADY_USED`. Give every delivery a key of its own.
+- **Undo of a `REVERSIBLE` tool with a deliver command.** After an applied effect such an undo now queues the compensate command (with `supportsCas`) or pauses the task with `MANUAL_COMPENSATION_REQUIRED`. Declare a `compensateCommand`, or expect to resolve the effect by hand and run `certal resume`.
+- **Commands.** The stdin document of a tool command has the new field `effectKey`. A command that rejects unknown fields must accept it.
+- **Embedders of the kernel.** `KernelState.metrics.idempotentReplays` is gone. `LogEntry` has `envelopeHash`, `PolicyConfig` has `autoPinTtlMs`, the `Deliver` and `Compensate` intents and `OutboxRecord` have `effectKey`, and `DeterministicHooks` has `lookupEffectKey`. An `EventStore` of your own implements `lookupEffectKey` and `readEffectKeysUpTo`. A `HumanEdit` without `autoPinTtlMs` no longer sets a pin without an end.
+- **Policy.** To keep agents out of a scope for longer after a manual edit, raise `policy.autoPinTtlMs` in the manifest. A subdirectory manifest may raise it, not lower it.
+
 ## 0.1.5
 
 ### Fixed

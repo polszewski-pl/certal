@@ -9,7 +9,7 @@ Certal sits between untrusted agents and real state. An agent submits typed prop
 | | |
 |---|---|
 | Runtime dependencies | None. Node.js 24 built-ins only, including `node:sqlite` and `node:crypto`. |
-| Machine-checked core | 34 theorems in Lean 4.34.0, no Mathlib, no `sorry`. The model is checked against the TypeScript kernel on 5,005 conformance vectors. |
+| Machine-checked core | 37 theorems in Lean 4.34.0, no Mathlib, no `sorry`. The model is checked against the TypeScript kernel on 5,354 conformance vectors. |
 | Hostile agents | Origin-restricted ports stop agent code from forging human edits, witness verdicts or approvals. |
 | License | MIT |
 
@@ -36,7 +36,7 @@ Certal sits between untrusted agents and real state. An agent submits typed prop
 
 Prompt guardrails stop working when an agent meets a real production edge case.
 
-**The timeout double-send.** A call to an external API times out after it succeeded on the remote side. A retry charges or trades twice. Certal records every external effect before sending it, moves a crash or a timeout to `UNKNOWN`, and from there allows only `Reconcile`. It never delivers the same effect a second time.
+**The timeout double-send.** A call to an external API times out after it succeeded on the remote side. A retry charges or trades twice. Certal records every external effect before sending it, moves a crash or a timeout to `UNKNOWN`, and from there allows only `Reconcile`. It never delivers the same effect a second time. An agent that tries again with the same effect key gets a refusal, not a second delivery.
 
 **The human overwrite.** An operator fixes a record while an agent is mid-flight, and the agent overwrites the fix two seconds later. In Certal a human edit skips the queue, evicts the colliding agent lease, raises the epoch of that scope and invalidates the agent's stale work. Other scopes keep running.
 
@@ -52,10 +52,10 @@ Prompt guardrails stop working when an agent meets a real production edge case.
 | Human priority | A human edit bypasses the agent queue, evicts colliding leases and invalidates stale work in its scope. Other scopes are untouched. |
 | Signed consent | An approval binds `diffHash`, `scopeHash` and `inputSnapshotHash`. It is single-use, time-bounded and signature-checked by default. |
 | Autonomy ladder | A new tool starts in `SHADOW`: external effects are blocked and every batch needs a signed approval. Clean history raises the tier, a violation drops it. |
-| Pins | A hard pin blocks agent writes. A timed pin blocks them until it expires. A soft pin adds cost or escalates to approval. An agent manages only its own soft pins and cannot replace or remove a pin of another owner. |
+| Pins | A hard pin blocks agent writes. A timed pin blocks them until it expires. A human edit sets a timed pin on its scope that ends after `policy.autoPinTtlMs`, 10 minutes by default. A soft pin adds cost or escalates to approval. An agent manages only its own soft pins and cannot replace or remove a pin of another owner. |
 | Hard budgets | Attempt, CPU and cost limits pause the task. A fail streak moves it to `HALTED`, which only a human `HumanReset` clears. |
-| Crash-safe effects | Every external call goes through the write-ahead outbox. An unknown outcome can only be reconciled. |
-| Undo by origin | A human reverts an agent batch field by field. Later human edits stay. The operator chooses what happens on a field conflict: abort the undo, pause for a decision (the default), or compensate anyway. |
+| Crash-safe effects | Every external call goes through the write-ahead outbox. An unknown outcome can only be reconciled. An effect key of one recipient is delivered once: a later batch with the same key is refused. |
+| Undo by origin | A human reverts an agent batch field by field. Later human edits stay. A delivered effect of the batch is compensated or handed to the operator, never passed over. The operator chooses what happens on a field conflict: abort the undo, pause for a decision (the default), or compensate anyway. |
 | Policy in the log | The starting policy is the first log entry, and every later change is a logged event. A replay needs only the log. |
 
 ## Quick start
@@ -149,11 +149,12 @@ The `certal` command puts the runtime in front of any agent that speaks MCP. Wit
 certal init --preset sdk          # certal.json, the operator key, .mcp.json, .gitignore
 certal mcp                        # MCP server over stdio, one agent
 certal mcp --transport http --agents alice,bob        # several agents, one bearer token each
-certal status                     # scope epochs, leases, autonomy tiers, pending approvals
+certal status                     # scope epochs, leases, autonomy tiers, pins, pending approvals
 certal approve <attemptId> --ttl 300s
 certal undo <batchId> --policy abort|all-reverted|force
 certal halt <scopeId> --reason "..."
 certal reset <scopeId> --reason "..."
+certal unpin <pinId>               # end the pin of a manual edit before its time
 certal verify --offline .certal/certal.db
 ```
 
@@ -185,6 +186,8 @@ A path that still has two owners is refused with `OBJECT_SCOPE_AMBIGUOUS` under 
 | What the witness checks | The proposal that will be delivered | The declaration on stdin. It runs before the file is written, so it does not see the file. |
 | What Certal guarantees | The effect is sent once, only after a fresh verdict and a valid approval, and an unknown outcome is only reconciled | Leases, scope epochs, pins and the audit log. It does not guarantee that the file on disk matches the declared hash. |
 
+**Effect keys.** An operation with an effect carries a key that the agent chooses, `effect.key`. The key names one delivery to one tool, for good. A later batch that uses the same key for the same tool is refused: with `EFFECT_KEY_ALREADY_USED` when the payload is the same, with `EFFECT_KEY_CONFLICT` when it differs. The first delivery stands in every state, also `UNKNOWN`, refused or compensated, and nothing is sent again. To send again after a refused or expired delivery, use a new key. The same key twice in one batch gives `DUPLICATE_EFFECT_KEY`. The check runs at the proposal and again at the finalize, and it holds after a restart, because the store keeps an index of every key. The deliver, reconcile and preflight commands get the key on stdin as `effectKey`, next to `effectId`, `toolId` and `payload`, so a command can pass it to the recipient as an idempotency key. A compensate command gets the key of its effect with the suffix `/undo` or `/comp`.
+
 The text that a deliver or preflight command prints is not stored, because it may hold a key or the data of a customer. A command names the reason of a refusal with one word in capitals at the start of stderr, such as `INSUFFICIENT_FUNDS`, and only that word reaches the log.
 
 Witness stages run as child processes. The time limit of a stage is the smaller of the manifest budget and the budget that the kernel grants, and a timeout kills the whole process tree. A preflight command runs without holding the write loop, so a human event never waits behind it.
@@ -205,7 +208,11 @@ Witness stages run as child processes. The time limit of a stage is the smaller 
 
 **File watcher.** With `"watch": true`, a file in a declared scope that changes without a matching batch becomes a human edit: it raises the epoch of that scope and evicts a colliding agent lease. A deleted file counts too. Other scopes are not touched. A write that matches the hash declared in a finalized batch is the agent's own and is not reported.
 
-**Offline audit.** `certal verify --offline <db>` replays a copy of the database from the first entry. It compares every stored entry with the replayed one, field by field, checks the chain between entries, compares every stored checkpoint with the replayed state at its position, and compares the operation and approval indexes with the log. It needs no manifest: the operator public keys are stored in the database. A running server starts from its newest checkpoint and does not repeat this audit, so run `verify` on a database that someone else could write. A repeated request with the same operation id is answered from the record of the first one and leaves no log entry. The kernel counts such requests in the state, so the state hash of a running server can differ from the one that `verify` prints, in two counters only. `verify` leaves these two counters out when it compares a checkpoint. `verify` proves that the stored entries are the ones that the stored events give. It does not prove that a field of an event which does not change the outcome, such as a label of the login method, is the one that was first written.
+**The pin of a manual edit.** A human edit also sets a timed pin on its scope and class, so an agent does not write over work in progress. The pin ends after `policy.autoPinTtlMs` milliseconds, 600000 (10 minutes) by default, counted from the last edit in that scope. An agent that meets it gets `PIN_TEMP_BLOCKED` with `nextLegalAction: "wait_for_pin_expiry"`. `certal status` lists the pin with the time left, and `certal unpin <pinId>` ends it at once. A pin that the manifest declares is not removed this way. A subdirectory manifest may make the time longer, not shorter.
+
+**Offline audit.** `certal verify --offline <db>` replays a copy of the database from the first entry. It compares every stored entry with the replayed one, field by field, checks the chain between entries, compares every stored checkpoint with the replayed state at its position, and compares the operation, approval and effect key indexes with the log. A log entry holds a hash of its whole stored envelope: the event, the time, the origin, the roles and the auth method. A change of any of these fields is found as `REPLAY_ENTRY_HASH_MISMATCH`. It needs no manifest: the operator public keys are stored in the database. A running server starts from its newest checkpoint and does not repeat this audit, so run `verify` on a database that someone else could write. A repeated request with the same operation id is answered from the record of the first one. It leaves no log entry and does not change the state, so the state of a running server is always the state that the log gives, and `verify` compares a checkpoint in full.
+
+**Database schema.** A database is read by the schema that wrote it. This version writes schema 2 and refuses a database of 0.1.x with `STORE_SCHEMA_UNSUPPORTED`. See "Upgrade" in the [changelog](CHANGELOG.md). `verify` proves that the stored entries are the ones that the stored events give. It does not prove that a field of an event which does not change the outcome, such as a label of the login method, is the one that was first written.
 
 Limits of this layer:
 
@@ -215,7 +222,8 @@ Limits of this layer:
 - The `sdk` preset accepts every batch at stage `L0` without a check (`"builtin": "accept"`). It is a starting point. Declare a witness command that checks the proposal on stdin before you rely on a verdict.
 - The `destructive-migrations` pin of the `vibeops` preset is a rule on the file name. It covers a file with `drop` or `truncate` in its name in any `migrations` directory. It does not cover `007_cleanup.sql` with a `DROP` inside, or `009_dr0p.sql`. In file mode no check can read the SQL, because the file is written after the verdict. To check the statement itself, send migrations through a tool with a `deliverCommand` and read the SQL in a witness command.
 - The default budget is 20 attempts for a task (`policy.maxAttempts`). A long session reaches it and pauses. Set a higher value in the manifest for long work.
-- An undo of a batch with an applied effect compensates the effect only when its tool declares `"supportsCas": true`. Without it the effect is marked for manual compensation.
+- An undo of a batch with an applied effect compensates the effect only when its tool declares `"supportsCas": true` and has a `compensateCommand`. Without `supportsCas` the effect is marked for manual compensation and the task pauses with `MANUAL_COMPENSATION_REQUIRED`. This holds for every tool, also one declared `REVERSIBLE`.
+- An effect key is compared by tool and key. Two tools may use the same key. A payload is compared after the redaction of secrets, so two payloads that differ only in a redacted secret count as the same.
 - An attempt that waits for approval after its witness verdict pauses the whole task, not one scope. Other agents continue after the approval or a `certal resume`.
 - The key file gets mode `0600`. On Windows the mode has no effect, and the profile directory protects the file.
 - The record of the accepted manifest is safe from a process that can write only the project. A process that can write the operator home can replace it, as it can read the operator key.
@@ -262,30 +270,33 @@ The model in [`formal/CertalKernel/`](formal/README.md) uses Lean 4.34.0 without
 |---|---|
 | `T01`, `R01` | `HALTED` is absorbing. No sequence of events without a human `HumanReset` leaves it. |
 | `T02` | A clock that goes back returns `REJECT` with `CLOCK_REGRESSION` and changes no slots, epoch, status, batches or effects. |
-| `T03`, `T04` | A repeated `opId` with the same payload is an idempotent replay. With another payload it ends in `REJECT` or `HALT`, and nothing is applied. |
+| `T03`, `T04` | A repeated `opId` with the same payload is an idempotent replay that leaves the state as it is. With another payload it ends in `REJECT` or `HALT`, and nothing is applied. |
 | `T05`, `T06` | Finalizing a batch requires a verified attempt, a fresh scope epoch and a matching scope hash. A verdict that does not match the pending verification is rejected. |
 | `T16`, `T23`, `T24` | An accepted human edit leaves no colliding lease, raises the epoch of its own scope by one and does not change the epoch of any other scope. |
 | `T12` | An agent cannot set, replace or remove a hard or timed pin. Every such pin is still in place after the step. |
+| `T25` | A batch that uses an effect key that the state already holds for the same recipient is not finalized. |
+| `T26` | The pin that an accepted human edit sets has an end: the time of the event, otherwise the time of the policy. |
+| `T27` | An applied undo of a batch with a delivered effect queues its compensation or hands it to the operator. It does not report that nothing was needed. |
 | `I01`–`I05` | The same guarantees at every step of a trace of any length: fresh proof at each finalize, single-use approvals, no agent mutation and no delivery in `HALTED`, no re-delivery from an effect transition, and undo that keeps slots written by a human. |
 | `V01`–`V04` | Non-vacuity: the assumptions of the theorems can be satisfied. |
 
-Exact statements of all 34 are in [`Challenge.lean`](formal/CertalKernel/Challenge.lean) and [`Inductive.lean`](formal/CertalKernel/Inductive.lean).
+Exact statements of all 37 are in [`Challenge.lean`](formal/CertalKernel/Challenge.lean) and [`Inductive.lean`](formal/CertalKernel/Inductive.lean).
 
 ### Proof boundaries
 
 Read these before you rely on the formal claims.
 
 - Hashes, identifiers and signature checks enter the Lean model through an oracle. The theorems hold for any oracle. SHA-256, canonical JSON and signature verification are tested in TypeScript, not proven.
-- `T01`–`T24` describe a single step. `R01` and `I01`–`I05` hold along traces of any length under one fixed oracle. The kernel keeps a bounded window of spent approvals, so beyond that window single use of an approval depends on the durable store, which the model sees as the oracle.
-- The model and the TypeScript kernel are compared on 5,005 deterministic vectors that cover all 20 event kinds. That is a test. The TypeScript code is not extracted from the model.
+- `T01`–`T27` describe a single step. `R01` and `I01`–`I05` hold along traces of any length under one fixed oracle. The kernel keeps a bounded window of spent approvals, so beyond that window single use of an approval depends on the durable store, which the model sees as the oracle.
+- The model and the TypeScript kernel are compared on 5,354 deterministic vectors that cover all 20 event kinds. That is a test. The TypeScript code is not extracted from the model.
 
 More limits are listed in [formal/README.md](formal/README.md).
 
 ## Checks
 
 ```bash
-npm run check          # structure, lint, typecheck, 80 tests, 47 mutants
-npm run check:formal   # token scan, clean lake build, axiom audit, 5,005 vectors, 3 model mutations
+npm run check          # structure, lint, typecheck, 94 tests, 60 mutants
+npm run check:formal   # token scan, clean lake build, axiom audit, 5,354 vectors, 6 model mutations
 npm run check:all      # both
 npm run test:bench     # latency of the human lane under agent load
 npm run test:bench:cli # cold start of `certal status --agent` and MCP round trips

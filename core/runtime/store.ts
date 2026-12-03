@@ -2,6 +2,8 @@ import { DatabaseSync } from 'node:sqlite';
 import type { StatementSync } from 'node:sqlite';
 import {
   HASH_ALG,
+  SCHEMA_VERSION,
+  computeEffectPayloadHash,
   computeStateHash,
   createInitialState,
   hashCanonical,
@@ -13,6 +15,7 @@ import type {
   ClusterRecord,
   Decision,
   DeterministicHooks,
+  EffectKeyRecord,
   EffectStatus,
   EventEnvelope,
   Intent,
@@ -33,6 +36,8 @@ export type OutboxRecordStatus =
 
 export interface OutboxRecord {
   readonly effectId: string;
+  /** The key that the agent gave, or the key of a compensation. */
+  readonly effectKey: string;
   readonly effectKind: 'Deliver' | 'Compensate';
   readonly batchId: string;
   readonly scopeId: string;
@@ -46,6 +51,21 @@ export interface OutboxRecord {
   readonly attempts: number;
   readonly nextRetryAtMs: number;
   readonly updatedAtMs: number;
+}
+
+export interface StoredEffectKey extends EffectKeyRecord {
+  readonly recipientId: string;
+  readonly effectKey: string;
+}
+
+/** The effect keys that a step takes: one for each delivery that it starts. */
+export function effectKeysOf(intents: readonly Intent[]): StoredEffectKey[] {
+  const out: StoredEffectKey[] = [];
+  for (const intent of intents) {
+    if (intent.kind !== 'Deliver') continue;
+    out.push({ recipientId: intent.recipientId, effectKey: intent.effectKey, effectId: intent.effectId, payloadHash: computeEffectPayloadHash(intent.payload) });
+  }
+  return out;
 }
 
 export interface StoredLogRow {
@@ -73,6 +93,9 @@ export interface EventStore {
   lookupOpId(opId: string): OpIndexRecord | null;
   isApprovalSpent(approvalId: string): boolean;
   lookupClusterOutcome(toolId: string, clusterId: string): 'CLEAN' | 'VIOLATION' | null;
+  /** The first use of an effect key of a recipient, or null. Kept for every effect, also one that the state dropped. */
+  lookupEffectKey(recipientId: string, effectKey: string): EffectKeyRecord | null;
+  readEffectKeysUpTo(maxSeq: number): readonly StoredEffectKey[];
   readOpIndexUpTo(maxSeq: number): readonly OpIndexRecord[];
   readSpentApprovalsUpTo(maxSeq: number): readonly string[];
   readClustersUpTo(
@@ -124,6 +147,7 @@ function intentsToOutboxRecords(intents: readonly Intent[], nowMs: number): Outb
     if (intent.kind === 'Deliver') {
       out.push({
         effectId: intent.effectId,
+        effectKey: intent.effectKey,
         effectKind: 'Deliver',
         batchId: intent.batchId,
         scopeId: intent.scopeId,
@@ -141,6 +165,7 @@ function intentsToOutboxRecords(intents: readonly Intent[], nowMs: number): Outb
     } else if (intent.kind === 'Compensate') {
       out.push({
         effectId: intent.compensationId,
+        effectKey: intent.effectKey,
         effectKind: 'Compensate',
         batchId: intent.originalEffectId,
         scopeId: '*',
@@ -237,6 +262,7 @@ export class InMemoryStore implements UnifiedStore {
     }
   >();
   private readonly outbox = new Map<string, OutboxRecord>();
+  private readonly effectKeys = new Map<string, StoredEffectKey & { readonly serverSeq: number }>();
   private readonly checkpoints: CheckpointSnapshot[] = [];
   private readonly blobs = new Map<string, string>();
 
@@ -261,6 +287,15 @@ export class InMemoryStore implements UnifiedStore {
     const rec = this.clustersIndex.get(`${toolId}\0${clusterId}`);
     if (!rec) return null;
     return rec.firstViolationSeq !== null ? 'VIOLATION' : 'CLEAN';
+  }
+
+  lookupEffectKey(recipientId: string, effectKey: string): EffectKeyRecord | null {
+    const rec = this.effectKeys.get(`${recipientId}\0${effectKey}`);
+    return rec ? { effectId: rec.effectId, payloadHash: rec.payloadHash } : null;
+  }
+
+  readEffectKeysUpTo(maxSeq: number): readonly StoredEffectKey[] {
+    return [...this.effectKeys.values()].filter((rec) => rec.serverSeq <= maxSeq);
   }
 
   readOpIndexUpTo(maxSeq: number): readonly OpIndexRecord[] {
@@ -366,6 +401,10 @@ export class InMemoryStore implements UnifiedStore {
       if (!this.outbox.has(rec.effectId)) {
         this.outbox.set(rec.effectId, rec);
       }
+    }
+    for (const used of effectKeysOf(intents)) {
+      const id = `${used.recipientId}\0${used.effectKey}`;
+      if (!this.effectKeys.has(id)) this.effectKeys.set(id, { ...used, serverSeq: entry.serverSeq });
     }
   }
 
@@ -508,9 +547,18 @@ export class SQLiteStore implements UnifiedStore {
   private readonly stmtSelectInFlight: StatementSync;
   private readonly stmtRecoverInFlight: StatementSync;
   private readonly stmtMarkInFlight: StatementSync;
+  private readonly stmtInsertEffectKey: StatementSync;
+  private readonly stmtLookupEffectKey: StatementSync;
+  private readonly stmtReadEffectKeysUpTo: StatementSync;
 
   constructor(dbPath: string) {
     this.db = new DatabaseSync(dbPath);
+    // An empty database of schema 1 has an outbox table without the key column. It holds nothing, so it is made again.
+    const outboxColumns = this.db.prepare("SELECT name FROM pragma_table_info('outbox_intents')").all() as { name: string }[];
+    if (outboxColumns.length > 0 && !outboxColumns.some((column) => column.name === 'effect_key')) {
+      const empty = this.db.prepare('SELECT 1 AS found FROM log_entries LIMIT 1').get() === undefined;
+      if (empty) this.db.exec('DROP TABLE outbox_intents');
+    }
     // The busy timeout comes first: the statements below need a lock, and a second process that opens
     // the file while the writer is busy must wait instead of failing with "database is locked".
     this.db.exec(`
@@ -559,6 +607,7 @@ export class SQLiteStore implements UnifiedStore {
 
       CREATE TABLE IF NOT EXISTS outbox_intents (
         effect_id TEXT PRIMARY KEY,
+        effect_key TEXT NOT NULL,
         effect_kind TEXT NOT NULL,
         batch_id TEXT NOT NULL,
         scope_id TEXT NOT NULL,
@@ -572,6 +621,15 @@ export class SQLiteStore implements UnifiedStore {
         attempts INTEGER NOT NULL,
         next_retry_at_ms INTEGER NOT NULL,
         updated_at_ms INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS effect_keys (
+        recipient_id TEXT NOT NULL,
+        effect_key TEXT NOT NULL,
+        effect_id TEXT NOT NULL,
+        payload_hash TEXT NOT NULL,
+        server_seq INTEGER NOT NULL,
+        PRIMARY KEY (recipient_id, effect_key)
       );
 
       CREATE TABLE IF NOT EXISTS checkpoints (
@@ -589,6 +647,21 @@ export class SQLiteStore implements UnifiedStore {
 
       INSERT OR IGNORE INTO meta (key, value) VALUES ('last_persisted_now_ms', '0');
     `);
+
+    // A database is read by the schema that wrote it. Entries of an earlier schema hash differently and
+    // were decided by other rules, so a replay under this version would not give the state that was live.
+    const marker = this.db.prepare("SELECT value FROM meta WHERE key = 'schema_version'").get() as { value: string } | undefined;
+    const hasEntries = this.db.prepare('SELECT 1 AS found FROM log_entries LIMIT 1').get() !== undefined;
+    if (marker === undefined && !hasEntries) {
+      this.db.prepare("INSERT INTO meta (key, value) VALUES ('schema_version', ?)").run(String(SCHEMA_VERSION));
+    } else if (marker?.value !== String(SCHEMA_VERSION)) {
+      const found = marker === undefined ? 'schema 1 (certal 0.1.x)' : `schema ${marker.value}`;
+      this.db.close();
+      throw new Error(
+        `STORE_SCHEMA_UNSUPPORTED: ${dbPath} was written with ${found}, and this version reads schema ${SCHEMA_VERSION} only. ` +
+          'Audit a schema 1 database with `npx certal@0.1.5 verify --offline <dbPath>`, move the state directory away and start again. See "Upgrade" in CHANGELOG.md.',
+      );
+    }
 
     const rowNow = this.db
       .prepare("SELECT value FROM meta WHERE key = 'last_persisted_now_ms'")
@@ -648,9 +721,18 @@ export class SQLiteStore implements UnifiedStore {
     );
     this.stmtInsertOutboxIgnore = this.db.prepare(
       `INSERT OR IGNORE INTO outbox_intents (
-         effect_id, effect_kind, batch_id, scope_id, class_id, recipient_id, supports_cas, payload_json,
+         effect_id, effect_key, effect_kind, batch_id, scope_id, class_id, recipient_id, supports_cas, payload_json,
          scope_hash, approval_expires_at_ms, status, attempts, next_retry_at_ms, updated_at_ms
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    this.stmtInsertEffectKey = this.db.prepare(
+      'INSERT OR IGNORE INTO effect_keys (recipient_id, effect_key, effect_id, payload_hash, server_seq) VALUES (?, ?, ?, ?, ?)',
+    );
+    this.stmtLookupEffectKey = this.db.prepare(
+      'SELECT effect_id, payload_hash FROM effect_keys WHERE recipient_id = ? AND effect_key = ?',
+    );
+    this.stmtReadEffectKeysUpTo = this.db.prepare(
+      'SELECT recipient_id, effect_key, effect_id, payload_hash FROM effect_keys WHERE server_seq <= ?',
     );
     this.stmtUpdateOutboxStatus = this.db.prepare(
       'UPDATE outbox_intents SET status = ?, updated_at_ms = ? WHERE effect_id = ?',
@@ -743,6 +825,16 @@ export class SQLiteStore implements UnifiedStore {
       | undefined;
     if (!row) return null;
     return row.first_violation_seq !== null ? 'VIOLATION' : 'CLEAN';
+  }
+
+  lookupEffectKey(recipientId: string, effectKey: string): EffectKeyRecord | null {
+    const row = this.stmtLookupEffectKey.get(recipientId, effectKey) as { effect_id: string; payload_hash: string } | undefined;
+    return row ? { effectId: row.effect_id, payloadHash: row.payload_hash } : null;
+  }
+
+  readEffectKeysUpTo(maxSeq: number): readonly StoredEffectKey[] {
+    const rows = this.stmtReadEffectKeysUpTo.all(maxSeq) as Array<{ recipient_id: string; effect_key: string; effect_id: string; payload_hash: string }>;
+    return rows.map((row) => ({ recipientId: row.recipient_id, effectKey: row.effect_key, effectId: row.effect_id, payloadHash: row.payload_hash }));
   }
 
   readOpIndexUpTo(maxSeq: number): readonly OpIndexRecord[] {
@@ -845,6 +937,7 @@ export class SQLiteStore implements UnifiedStore {
       for (const rec of intentsToOutboxRecords(intents, nowMs)) {
         this.stmtInsertOutboxIgnore.run(
           rec.effectId,
+          rec.effectKey,
           rec.effectKind,
           rec.batchId,
           rec.scopeId,
@@ -859,6 +952,10 @@ export class SQLiteStore implements UnifiedStore {
           rec.nextRetryAtMs,
           rec.updatedAtMs,
         );
+      }
+
+      for (const used of effectKeysOf(intents)) {
+        this.stmtInsertEffectKey.run(used.recipientId, used.effectKey, used.effectId, used.payloadHash, entry.serverSeq);
       }
 
       this.db.exec('COMMIT');
@@ -919,6 +1016,7 @@ export class SQLiteStore implements UnifiedStore {
   private mapOutboxRow(row: Record<string, unknown>): OutboxRecord {
     return {
       effectId: String(row.effect_id),
+      effectKey: String(row.effect_key),
       effectKind: row.effect_kind as OutboxRecord['effectKind'],
       batchId: String(row.batch_id),
       scopeId: String(row.scope_id),
@@ -1069,10 +1167,14 @@ export function replayFromStore(
   const seenOps = new Map<string, OpIndexRecord>();
   const spentSet = new Set<string>();
   const clusterMap = new Map<string, 'CLEAN' | 'VIOLATION'>();
+  const effectKeys = new Map<string, EffectKeyRecord>();
 
   if (checkpoint) {
     if (checkpoint.hashAlg !== HASH_ALG) {
       throw new Error(`UNSUPPORTED_HASH_ALG: ${String(checkpoint.hashAlg)}`);
+    }
+    if (checkpoint.schemaVersion !== SCHEMA_VERSION) {
+      throw new Error(`UNSUPPORTED_SCHEMA_VERSION: the checkpoint at seq=${checkpoint.serverSeq} has schema ${String(checkpoint.schemaVersion)}`);
     }
     const actualCpHash = computeStateHash(checkpoint.state);
     if (actualCpHash !== checkpoint.stateHash) {
@@ -1088,12 +1190,16 @@ export function replayFromStore(
     for (const cl of store.readClustersUpTo(checkpoint.serverSeq)) {
       clusterMap.set(`${cl.toolId}\0${cl.clusterId}`, cl.outcome);
     }
+    for (const used of store.readEffectKeysUpTo(checkpoint.serverSeq)) {
+      effectKeys.set(`${used.recipientId}\0${used.effectKey}`, { effectId: used.effectId, payloadHash: used.payloadHash });
+    }
   }
 
   const replayHooks: DeterministicHooks = {
     ...hooks,
     lookupOpId: (opId: string) => seenOps.get(opId) ?? null,
     isApprovalSpent: (approvalId: string) => spentSet.has(approvalId),
+    lookupEffectKey: (recipientId: string, effectKey: string) => effectKeys.get(`${recipientId}\0${effectKey}`) ?? null,
     lookupClusterOutcome: (toolId: string, clusterId: string) =>
       clusterMap.get(`${toolId}\0${clusterId}`) ?? null,
   };
@@ -1105,17 +1211,12 @@ export function replayFromStore(
     const stored = checkpointAt.get(state.serverSeq);
     if (!stored) return;
     checkpointAt.delete(state.serverSeq);
-    // A repeated request is answered from the record of the first one and leaves no log entry, but the
-    // kernel counts it, and it counts the secrets that were redacted in it. The log cannot give these two
-    // counters back, so they are left out of the comparison. A live state can only be ahead in them.
-    const withoutReplayCounters = (s: KernelState): string =>
-      computeStateHash({ ...s, metrics: { ...s.metrics, idempotentReplays: 0, redactedSecretsTotal: 0 } });
+    // The state is a function of the log, so the stored snapshot must be the replayed state, field for field.
+    if (stored.schemaVersion !== SCHEMA_VERSION) {
+      throw new Error(`UNSUPPORTED_SCHEMA_VERSION: the checkpoint at seq=${stored.serverSeq} has schema ${String(stored.schemaVersion)}`);
+    }
     const selfConsistent = computeStateHash(stored.state) === stored.stateHash;
-    const sameState = withoutReplayCounters(stored.state) === withoutReplayCounters(state);
-    const countersAhead =
-      stored.state.metrics.idempotentReplays >= state.metrics.idempotentReplays &&
-      stored.state.metrics.redactedSecretsTotal >= state.metrics.redactedSecretsTotal;
-    if (!selfConsistent || !sameState || !countersAhead) {
+    if (!selfConsistent || stored.stateHash !== computeStateHash(state)) {
       throw new Error(`CHECKPOINT_STATE_MISMATCH at seq=${stored.serverSeq}: the stored snapshot is not the state that the log gives`);
     }
   };
@@ -1126,6 +1227,9 @@ export function replayFromStore(
   for (const row of rows) {
     if (row.entry.hashAlg !== HASH_ALG) {
       throw new Error(`UNSUPPORTED_HASH_ALG at seq=${row.entry.serverSeq}`);
+    }
+    if (row.entry.schemaVersion !== SCHEMA_VERSION) {
+      throw new Error(`UNSUPPORTED_SCHEMA_VERSION at seq=${row.entry.serverSeq}: the entry has schema ${String(row.entry.schemaVersion)}`);
     }
     if (row.entry.prevEntryHash !== state.lastEntryHash) {
       throw new Error(
@@ -1160,6 +1264,10 @@ export function replayFromStore(
         clusterMap.set(`${lastCluster.toolId}\0${lastCluster.clusterId}`, lastCluster.outcome);
       }
     }
+    for (const used of effectKeysOf(res.intents)) {
+      const id = `${used.recipientId}\0${used.effectKey}`;
+      if (!effectKeys.has(id)) effectKeys.set(id, { effectId: used.effectId, payloadHash: used.payloadHash });
+    }
     state = res.state;
     checkCheckpoint();
   }
@@ -1175,6 +1283,11 @@ export function replayFromStore(
     }
     if (!sameSet(spentSet, store.readSpentApprovalsUpTo(Number.MAX_SAFE_INTEGER))) {
       throw new Error('INDEX_MISMATCH: the approval index does not hold the same approvals as the log');
+    }
+    const keyLine = (id: string, rec: EffectKeyRecord): string => `${id}\0${rec.effectId}\0${rec.payloadHash}`;
+    const loggedKeys = new Set([...effectKeys].map(([id, rec]) => keyLine(id, rec)));
+    if (!sameSet(loggedKeys, store.readEffectKeysUpTo(Number.MAX_SAFE_INTEGER).map((rec) => keyLine(`${rec.recipientId}\0${rec.effectKey}`, rec)))) {
+      throw new Error('INDEX_MISMATCH: the effect key index does not hold the same keys as the log');
     }
   }
 

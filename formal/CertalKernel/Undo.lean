@@ -82,13 +82,53 @@ def applyUndoOps
               let (s', f', c') := applyUndoOps prevState batch humanOrigin o nextSlots rest
               (s', ref :: f', c')
 
-private def insertEffOrderDesc (e : EffectRecord) : List EffectRecord → List EffectRecord
+def insertEffOrderDesc (e : EffectRecord) : List EffectRecord → List EffectRecord
   | [] => [e]
   | x :: xs => if e.orderIndex ≥ x.orderIndex then e :: x :: xs else x :: insertEffOrderDesc e xs
 
-private def sortEffOrderDesc : List EffectRecord → List EffectRecord
+def sortEffOrderDesc : List EffectRecord → List EffectRecord
   | [] => []
   | x :: xs => insertEffOrderDesc x (sortEffOrderDesc xs)
+
+/-- One delivered effect of an undone batch: its compensation is queued, or, when the tool cannot
+take the effect back, it is handed to the operator. Either way the undo no longer reports `NONE`. -/
+def undoCompStep (o : KernelOracle)
+    (acc : List EffectRecord × List Intent × CompensationMode × Bool) (eff : EffectRecord) :
+    List EffectRecord × List Intent × CompensationMode × Bool :=
+  if !eff.supportsCas then
+    (replaceEffect acc.1 { eff with status := .MANUAL_COMPENSATION_REQUIRED }, acc.2.1, .MANUAL_REQUIRED, true)
+  else
+    let compId := o.compEffectId eff.effectId
+    let compRec : EffectRecord :=
+      {
+        effectId := compId
+        batchId := eff.batchId
+        attemptId := eff.attemptId
+        scopeId := eff.scopeId
+        classId := eff.classId
+        effectKey := eff.effectKey ++ "/undo"
+        recipientId := eff.recipientId
+        supportsCas := eff.supportsCas
+        actionPayload := eff.inversePayload.getD "null"
+        inversePayload := none
+        binding := eff.binding
+        approvalId := none
+        approvalExpiresAtMs := none
+        status := .COMP_INTENT
+        reconcileCount := 0
+        orderIndex := eff.orderIndex
+        compensating := true
+        originalEffectId := some eff.effectId
+      }
+    let compInt : Intent := .Compensate compId (eff.effectKey ++ "/undo") eff.effectId eff.recipientId eff.supportsCas eff.inversePayload
+    (acc.1 ++ [compRec], acc.2.1 ++ [compInt], (if acc.2.2.2 then acc.2.2.1 else .QUEUED), acc.2.2.2)
+
+/-- The compensation of every delivered effect of a batch, in descending order of the effects.
+The declared reversibility of the batch plays no part: the recipient holds a delivered effect either way. -/
+def undoCompensation (o : KernelOracle) (effects : List EffectRecord) (batchId : String) :
+    List EffectRecord × List Intent × CompensationMode × Bool :=
+  (sortEffOrderDesc (effects.filter (fun e => e.batchId == batchId && !e.compensating && e.status == .APPLIED))).foldl
+    (undoCompStep o) (effects, [], .NONE, false)
 
 def handleOriginUndo
     (prevState stateAfterRedact : KernelState)
@@ -130,7 +170,6 @@ def handleOriginUndo
               applyUndoOps prevState batch cleanEnvelope.auth.origin o prevState.slots batch.ops.reverse
             let hasConflict := !skippedConflicts.isEmpty
             let hasCompensableEffect :=
-              batch.reversibility == .COMPENSABLE &&
               prevState.effects.any (fun e => e.batchId == batch.batchId && !e.compensating && e.status == .APPLIED)
             let conflictReport : UndoReport :=
               {
@@ -151,43 +190,7 @@ def handleOriginUndo
                 }
               commitEntry prevState pausedState cleanEnvelope payloadHash false { code := .PAUSE, reason := "UNDO_PARTIAL_CONFLICT_APPROVAL" } [] batch.scopeId "*" none EMPTY_SNAPSHOT_HASH o (some conflictReport) false
             else
-              let (nextEffects, compIntents, compMode, needsManual) :=
-                if batch.reversibility == .COMPENSABLE then
-                  let batchEffects := sortEffOrderDesc
-                    (prevState.effects.filter (fun e => e.batchId == batch.batchId && !e.compensating && e.status == .APPLIED))
-                  -- fold in descending orderIndex
-                  let stepEff := fun (acc : List EffectRecord × List Intent × CompensationMode × Bool) (eff : EffectRecord) =>
-                    let (effs, ints, mode, man) := acc
-                    if !eff.supportsCas then
-                      (replaceEffect effs { eff with status := .MANUAL_COMPENSATION_REQUIRED }, ints, .MANUAL_REQUIRED, true)
-                    else
-                      let compId := o.compEffectId eff.effectId
-                      let compRec : EffectRecord :=
-                        {
-                          effectId := compId
-                          batchId := eff.batchId
-                          attemptId := eff.attemptId
-                          scopeId := eff.scopeId
-                          classId := eff.classId
-                          effectKey := eff.effectKey ++ "/undo"
-                          recipientId := eff.recipientId
-                          supportsCas := eff.supportsCas
-                          actionPayload := eff.inversePayload.getD "null"
-                          inversePayload := none
-                          binding := eff.binding
-                          approvalId := none
-                          approvalExpiresAtMs := none
-                          status := .COMP_INTENT
-                          reconcileCount := 0
-                          orderIndex := eff.orderIndex
-                          compensating := true
-                          originalEffectId := some eff.effectId
-                        }
-                      let compInt : Intent := .Compensate compId eff.effectId eff.recipientId eff.supportsCas eff.inversePayload
-                      (effs ++ [compRec], ints ++ [compInt], (if man then mode else .QUEUED), man)
-                  batchEffects.foldl stepEff (prevState.effects, [], .NONE, false)
-                else
-                  (prevState.effects, [], .NONE, false)
+              let (nextEffects, compIntents, compMode, needsManual) := undoCompensation o prevState.effects batch.batchId
               let undoReport : UndoReport :=
                 {
                   batchId := batch.batchId

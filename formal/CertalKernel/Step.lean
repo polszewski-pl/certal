@@ -19,6 +19,7 @@ def applyPolicyPatch (base : PolicyConfig) (patch : PolicyPatch) : PolicyConfig 
     maxCostMicroUnits := match patch.maxCostMicroUnits with | some v => v.toNat | none => base.maxCostMicroUnits
     maxReconcileAttempts := match patch.maxReconcileAttempts with | some v => v.toNat | none => base.maxReconcileAttempts
     undoWindowTtlMs := match patch.undoWindowTtlMs with | some v => v | none => base.undoWindowTtlMs
+    autoPinTtlMs := match patch.autoPinTtlMs with | some v => v | none => base.autoPinTtlMs
     defaultLeaseTtlMs := match patch.defaultLeaseTtlMs with | some v => v | none => base.defaultLeaseTtlMs
     maxConcurrentPerScope := match patch.maxConcurrentPerScope with | some v => v.toNat | none => base.maxConcurrentPerScope
     resourcePoolCapacity := match patch.resourcePoolCapacity with
@@ -41,7 +42,7 @@ def applyPolicyPatch (base : PolicyConfig) (patch : PolicyPatch) : PolicyConfig 
 
 def createInitialState (policy : PolicyConfig := DEFAULT_POLICY) (o : KernelOracle := dummyOracle) : KernelState :=
   {
-    schemaVersion := 1
+    schemaVersion := SCHEMA_VERSION
     serverSeq := 0
     epoch := 0
     scopeEpochs := []
@@ -66,7 +67,7 @@ def createInitialState (policy : PolicyConfig := DEFAULT_POLICY) (o : KernelOrac
     clusters := []
     recentOps := []
     lastEntryHash := GENESIS_HASH
-    metrics := { idempotentReplays := 0, redactedSecretsTotal := 0, rejectedCount := 0, orphanVerdicts := 0 }
+    metrics := { redactedSecretsTotal := 0, rejectedCount := 0, orphanVerdicts := 0 }
   }
 
 def checkOpsBaseConsistencyAux (state : KernelState) (scopeId : String) (seen : List SlotKey) : List StateOp → Bool
@@ -262,7 +263,7 @@ def applyFinalizeOps
                 originalEffectId := none
               }
             let deliverInt : Intent :=
-              .Deliver effId attempt.attemptId attempt.scopeId attempt.classId ee.recipientId ee.supportsCas bindingVal "" appExp ee.actionPayload
+              .Deliver effId ee.effectKey attempt.attemptId attempt.scopeId attempt.classId ee.recipientId ee.supportsCas bindingVal "" appExp ee.actionPayload
             ([effRec], [deliverInt], [effId], effOrderBase + 1)
       let (slotsFin, restEffs, restInts, restIds, restRev) :=
         applyFinalizeOps attempt agentOrigin consumedApproval o slots' effOrderNext rest
@@ -298,13 +299,9 @@ def step (state : KernelState) (envelope : EventEnvelope) (o : KernelOracle) : S
       match lookupOp state envelope o with
       | some existingOp =>
           if existingOp.payloadHash == payloadHash then
-            let replayedState : KernelState :=
-              {
-                stateAfterRedact with
-                metrics := { stateAfterRedact.metrics with idempotentReplays := stateAfterRedact.metrics.idempotentReplays + 1 }
-              }
+            -- A repeated request writes no log entry, so it leaves the state as it is.
             {
-              state := replayedState
+              state := state
               decision := existingOp.decision
               intents := []
               logEntry := none
@@ -408,7 +405,7 @@ def step (state : KernelState) (envelope : EventEnvelope) (o : KernelOracle) : S
                           classId := evClass
                           ruleId := "human_touch"
                           ownerId := origin.actorId
-                          expiresAtMs := autoPinTtlOpt.map (fun ttl => envelope.nowMs + ttl)
+                          expiresAtMs := some (envelope.nowMs + autoPinTtlOpt.getD state.policy.autoPinTtlMs)
                         }
                       let nextState : KernelState :=
                         {
@@ -669,6 +666,8 @@ def step (state : KernelState) (envelope : EventEnvelope) (o : KernelOracle) : S
                                   if shadowBlocked then
                                     let (nextState, decision) := recordFailStreak stateAfterRedact "AUTONOMY_SHADOW_EXTERNAL_BLOCKED"
                                     commitEntry state nextState envelope payloadHash false decision [] attempt.scopeId attempt.classId none snap.hash o
+                                  else if (effectKeyProblem state ops o).isSome then
+                                    commitEntry state stateAfterRedact envelope payloadHash false { code := .REJECT, reason := (effectKeyProblem state ops o).getD "" } [] attempt.scopeId attempt.classId none snap.hash o
                                   else if !checkOpsBaseConsistency state attempt.scopeId ops then
                                     let (nextState, decision) := recordConflictStreak stateAfterRedact "STALE_BASE"
                                     commitEntry state nextState envelope payloadHash false decision [] attempt.scopeId attempt.classId none snap.hash o
@@ -817,6 +816,8 @@ def step (state : KernelState) (envelope : EventEnvelope) (o : KernelOracle) : S
                                     if shadowBlocked then
                                       let (nextState, decision) := recordFailStreak stateAfterRedact "AUTONOMY_SHADOW_EXTERNAL_BLOCKED"
                                       commitEntry state nextState envelope payloadHash false decision [] attempt.scopeId attempt.classId attempt.diffHash snap.hash o
+                                    else if (effectKeyProblem state attempt.ops o).isSome then
+                                      commitEntry state stateAfterRedact envelope payloadHash false { code := .REJECT, reason := (effectKeyProblem state attempt.ops o).getD "" } [] attempt.scopeId attempt.classId attempt.diffHash snap.hash o
                                     else
                                       let requiresApproval :=
                                         attempt.needsApproval ||
@@ -897,8 +898,8 @@ def step (state : KernelState) (envelope : EventEnvelope) (o : KernelOracle) : S
                                             let intentsWithPostScope :=
                                               rawIntents.map (fun intent =>
                                                 match intent with
-                                                | Intent.Deliver eid bid sid cid rid cas b _ exp p =>
-                                                    Intent.Deliver eid bid sid cid rid cas b postScopeHash exp p
+                                                | Intent.Deliver eid key bid sid cid rid cas b _ exp p =>
+                                                    Intent.Deliver eid key bid sid cid rid cas b postScopeHash exp p
                                                 | other => other)
                                             commitEntry state nextStateDraft envelope payloadHash true { code := .ALLOW, reason := "BATCH_FINALIZED" } intentsWithPostScope attempt.scopeId attempt.classId attempt.diffHash snap.hash o
                         | _, _ =>

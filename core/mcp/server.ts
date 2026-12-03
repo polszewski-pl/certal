@@ -51,6 +51,9 @@ function nextAction(code: Decision['code'], reason: string, onAllow: string): { 
       : { nextLegalAction: 'stop_and_ask_operator', retryable: false };
   }
   if (/PIN_TEMP/.test(reason)) return { nextLegalAction: 'wait_for_pin_expiry', retryable: true };
+  // The effect of this key exists already and is not sent again. Another payload or a second use in one batch is a wrong request.
+  if (/EFFECT_KEY_ALREADY_USED/.test(reason)) return { nextLegalAction: 'stop', retryable: false };
+  if (/EFFECT_KEY/.test(reason)) return { nextLegalAction: 'fix_request', retryable: false };
   if (/STALE|LEASE|CONFLICT|EPOCH|NOT_HELD|CAPACITY|BUSY/.test(reason)) return { nextLegalAction: 'certal_lease_acquire', retryable: true };
   if (/PIN|FORBIDDEN|SCHEMA|UNKNOWN_TOOL|NOT_YOUR|SCOPE_UNDECLARED|CLASS_MISMATCH|OUT_OF_SCOPE|SCOPE_AMBIGUOUS|HARD_LINKED/.test(reason)) return { nextLegalAction: 'stop', retryable: false };
   return { nextLegalAction: 'fix_request', retryable: false };
@@ -77,7 +80,7 @@ export const TOOLS: readonly ToolDefinition[] = [
   },
   {
     name: 'certal_propose_batch',
-    description: 'Open the attempt, submit the changes and run the declared witness stages. Call it before the changes are made.',
+    description: 'Open the attempt, submit the changes and run the declared witness stages. Call it before the changes are made. The key of an effect names one delivery for good: a key that was used before is refused and nothing is sent again.',
     inputSchema: {
       type: 'object',
       properties: {

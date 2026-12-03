@@ -113,6 +113,7 @@ def validatePolicyBounds (patch : PolicyPatch) : Option String :=
   else if invalidNonNegInt patch.maxCostMicroUnits then some "INVALID_POLICY_BOUNDS"
   else if invalidPosInt patch.maxReconcileAttempts then some "INVALID_POLICY_BOUNDS"
   else if invalidNonNegInt patch.undoWindowTtlMs then some "INVALID_POLICY_BOUNDS"
+  else if invalidPosInt patch.autoPinTtlMs then some "INVALID_POLICY_BOUNDS"
   else if invalidPosInt patch.defaultLeaseTtlMs then some "INVALID_POLICY_BOUNDS"
   else if invalidPosInt patch.maxConcurrentPerScope then some "INVALID_POLICY_BOUNDS"
   else if invalidNonNegInt patch.minImprovementMicroUnits then some "INVALID_POLICY_BOUNDS"

@@ -62,7 +62,7 @@ The kernel takes time from `envelope.nowMs` and reaches storage only through `De
 |---|---|
 | [mcp/host.ts](mcp/host.ts) | `CertalHost`: manifest, SQLite log, runtime, outbox, checkpoints, the signed operator endpoint, status |
 | [mcp/server.ts](mcp/server.ts) | `McpGateway` with the five agent tools, JSON-RPC, stdio and HTTP transports |
-| [cli/main.ts](cli/main.ts) | `init`, `mcp`, `status`, `approve`, `undo`, `halt`, `reset`, `resume`, `stop`, `verify --offline`, and the `--agent` output |
+| [cli/main.ts](cli/main.ts) | `init`, `mcp`, `status`, `approve`, `undo`, `halt`, `reset`, `resume`, `unpin`, `stop`, `accept-manifest`, `verify --offline`, and the `--agent` output |
 
 ## Tests
 
@@ -70,9 +70,10 @@ The kernel takes time from `envelope.nowMs` and reaches storage only through `De
 |---|---|
 | [kernel.laws.test.ts](tests/kernel.laws.test.ts) | Kernel laws C1–C7, CN1, CN3, one scenario group per law |
 | [interleavings.bfs.test.ts](tests/interleavings.bfs.test.ts) | All orderings of verdict, human edit and finalize, plus a breadth-first state explorer |
-| [sqlite.replay.test.ts](tests/sqlite.replay.test.ts) | Restart, replay from a checkpoint, crash window between outbox and kernel |
+| [sqlite.replay.test.ts](tests/sqlite.replay.test.ts) | Restart, replay from a checkpoint, crash window between outbox and kernel, the live state against the replayed one after repeated requests, the effect key index |
 | [e2e.sdk.test.ts](tests/e2e.sdk.test.ts) | Full flows through the SDK, including the trust boundary |
 | [manifest.federation.test.ts](tests/manifest.federation.test.ts) | Manifest shape, presets against the schema, and the rule that a subdirectory cannot relax its parents |
+| [integrity.hardening.test.ts](tests/integrity.hardening.test.ts) | A changed field of a stored envelope, a database of an earlier schema, a retry with a used effect key across an unknown outcome and a restart, undo of a delivered effect, the end and the release of the pin of a manual edit |
 | [startup.hardening.test.ts](tests/startup.hardening.test.ts) | A changed manifest is refused until the operator accepts it, command text is not stored, the webhook address, `.gitignore` at init |
 | [ownership.hardening.test.ts](tests/ownership.hardening.test.ts) | A pinned scope wins every overlap, also in 1,500 random manifests; glued `**`, Unicode forms, invisible characters, index columns of the log, manifest messages |
 | [adversarial.hardening.test.ts](tests/adversarial.hardening.test.ts) | Overlapping scopes, pattern syntax, hostile object ids, symbolic and hard links, a changed log entry, a forged checkpoint, HTTP content type |

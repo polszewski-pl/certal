@@ -115,7 +115,7 @@ const TOP_LEVEL_KEYS = ['$schema', 'version', 'profile', 'stateDir', 'operator',
 
 /** Policy fields by the direction in which a subdirectory may change them. */
 const LOWER_ONLY = ['maxAttempts', 'maxFailStreak', 'maxConflictStreak', 'maxCpuMs', 'maxCostMicroUnits', 'maxReconcileAttempts', 'defaultLeaseTtlMs', 'maxConcurrentPerScope', 'maxEventBytes'] as const;
-const RAISE_ONLY = ['minImprovementMicroUnits'] as const;
+const RAISE_ONLY = ['minImprovementMicroUnits', 'autoPinTtlMs'] as const;
 const ENABLE_ONLY = ['escalatePartialToC2', 'denyPartial', 'escalateSoftPinToC2', 'enforceApprovalSignature', 'enforceAutonomyLadder'] as const;
 const FIXED = ['undoWindowTtlMs'] as const;
 const POOL_KEYS = ['inferenceSlots', 'witnessSlots', 'mutationSlots'] as const;

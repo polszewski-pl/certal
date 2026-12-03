@@ -141,6 +141,8 @@ export interface PolicyConfig {
   readonly maxCostMicroUnits: number;
   readonly maxReconcileAttempts: number;
   readonly undoWindowTtlMs: number;
+  /** How long the pin of a human edit holds its scope, when the edit names no time of its own. */
+  readonly autoPinTtlMs: number;
   readonly defaultLeaseTtlMs: number;
   readonly maxConcurrentPerScope: number;
   readonly resourcePoolCapacity: ResourceUnits;
@@ -290,6 +292,8 @@ export type Intent =
   | {
       readonly kind: 'Deliver';
       readonly effectId: string;
+      /** The key that the agent gave. One key of one recipient is delivered once. */
+      readonly effectKey: string;
       readonly batchId: string;
       readonly scopeId: string;
       readonly classId: string;
@@ -309,6 +313,8 @@ export type Intent =
   | {
       readonly kind: 'Compensate';
       readonly compensationId: string;
+      /** The key of the compensation: the key of the original effect with a suffix. */
+      readonly effectKey: string;
       readonly originalEffectId: string;
       readonly recipientId: string;
       readonly supportsCas: boolean;
@@ -330,7 +336,6 @@ export interface BudgetCounters {
 }
 
 export interface KernelMetrics {
-  readonly idempotentReplays: number;
   readonly redactedSecretsTotal: number;
   readonly rejectedCount: number;
   readonly orphanVerdicts: number;
@@ -344,6 +349,8 @@ export interface LogEntry {
   readonly serverSeq: number;
   readonly opId: string;
   readonly payloadHash: string;
+  /** Hash of the whole envelope as it is stored: the event, the time, the auth context and the ingress note. */
+  readonly envelopeHash: string;
   readonly timestampMs: number;
   readonly origin: Origin;
   readonly scopeId: string;
@@ -560,9 +567,17 @@ export interface UndoDependencyPatch {
   readonly restoreValue: unknown;
 }
 
+/** The first use of an effect key of one recipient. */
+export interface EffectKeyRecord {
+  readonly effectId: string;
+  readonly payloadHash: string;
+}
+
 export interface DeterministicHooks {
   readonly signatureVerifier?: SignatureVerifier;
   readonly lookupOpId?: (opId: string) => OpIndexRecord | null;
+  /** Answers for effects that the bounded list in the state no longer holds. */
+  readonly lookupEffectKey?: (recipientId: string, effectKey: string) => EffectKeyRecord | null;
   readonly isApprovalSpent?: (approvalId: string) => boolean;
   readonly lookupClusterOutcome?: (toolId: string, clusterId: string) => 'CLEAN' | 'VIOLATION' | null;
   readonly checkUndoDependencies?: (

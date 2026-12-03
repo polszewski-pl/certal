@@ -5,6 +5,7 @@ import {
   MAX_RETAINED_BATCHES,
   MAX_RETAINED_EFFECTS,
   RECENT_SPENT_APPROVALS_LIMIT,
+  SCHEMA_VERSION,
   activeLeasesAt,
   activePinsAt,
   archiveAttempt,
@@ -22,7 +23,7 @@ import {
   slotKey,
 } from './common.ts';
 import { hashBinding } from './crypto.ts';
-import { handleEffectTransition } from './effects.ts';
+import { effectKeyProblem, handleEffectTransition } from './effects.ts';
 import { hashCanonical, sortDeterministically } from './jcs.ts';
 import { handleAcquireLease, handleReleaseLease, handleRenewLease } from './leases.ts';
 import type {
@@ -52,7 +53,7 @@ import {
   recordClusterOutcome,
 } from './witness.ts';
 
-export { DEFAULT_POLICY, computePolicyHash, computeScopeHash, scopeEpochOf, slotKey };
+export { DEFAULT_POLICY, SCHEMA_VERSION, computePolicyHash, computeScopeHash, scopeEpochOf, slotKey };
 
 const ACTIVE_EFFECT_STATUSES: ReadonlySet<EffectStatus> = new Set([
   'INTENT',
@@ -74,7 +75,7 @@ export function createInitialState(policyOverrides?: Partial<PolicyConfig>): Ker
     },
   };
   return {
-    schemaVersion: 1,
+    schemaVersion: SCHEMA_VERSION,
     serverSeq: 0,
     epoch: 0,
     scopeEpochs: {},
@@ -106,7 +107,6 @@ export function createInitialState(policyOverrides?: Partial<PolicyConfig>): Ker
     recentOps: [],
     lastEntryHash: GENESIS_HASH,
     metrics: {
-      idempotentReplays: 0,
       redactedSecretsTotal: 0,
       rejectedCount: 0,
       orphanVerdicts: 0,
@@ -331,15 +331,10 @@ export function step(
 
   if (existingOp) {
     if (existingOp.payloadHash === payloadHash) {
-      const replayedState: KernelState = {
-        ...stateAfterRedact,
-        metrics: {
-          ...stateAfterRedact.metrics,
-          idempotentReplays: stateAfterRedact.metrics.idempotentReplays + 1,
-        },
-      };
+      // A repeated request writes no log entry, so it must not change the state: the state is a
+      // function of the log. The caller counts repeats from `idempotentReplay`.
       return {
-        state: replayedState,
+        state,
         decision: existingOp.decision,
         intents: [],
         logEntry: null,
@@ -505,7 +500,8 @@ export function step(
         classId: ev.classId,
         ruleId: 'human_touch',
         ownerId: origin.actorId,
-        ...(ev.autoPinTtlMs !== undefined ? { expiresAtMs: envelope.nowMs + ev.autoPinTtlMs } : {}),
+        // The pin always has an end: a timed pin without one would hold the scope until someone removed it by hand.
+        expiresAtMs: envelope.nowMs + (ev.autoPinTtlMs ?? state.policy.autoPinTtlMs),
       };
       const nextState: KernelState = {
         ...stateAfterRedact,
@@ -798,6 +794,12 @@ export function step(
         return commitEntry(state, nextState, envelope, payloadHash, false, decision, [], attempt.scopeId, attempt.classId, null, ev.snapshot.hash);
       }
 
+      // Refused here, before a witness spends its budget. FinalizeBatch asks again: the key may be taken in between.
+      const keyProblem = effectKeyProblem(state, ev.ops, hooks);
+      if (keyProblem !== null) {
+        return commitEntry(state, stateAfterRedact, envelope, payloadHash, false, { code: 'REJECT', reason: keyProblem }, [], attempt.scopeId, attempt.classId, null, ev.snapshot.hash);
+      }
+
       if (!checkOpsBaseConsistency(state, attempt.scopeId, ev.ops)) {
         const { nextState, decision } = recordConflictStreak(stateAfterRedact, 'STALE_BASE');
         return commitEntry(state, nextState, envelope, payloadHash, false, decision, [], attempt.scopeId, attempt.classId, null, ev.snapshot.hash);
@@ -980,6 +982,12 @@ export function step(
         return commitEntry(state, nextState, envelope, payloadHash, false, decision, [], attempt.scopeId, attempt.classId, attempt.diffHash, attempt.snapshot.hash);
       }
 
+      // One key of one recipient is delivered once. A batch that would send it again closes nothing.
+      const keyProblem = effectKeyProblem(state, attempt.ops, hooks);
+      if (keyProblem !== null) {
+        return commitEntry(state, stateAfterRedact, envelope, payloadHash, false, { code: 'REJECT', reason: keyProblem }, [], attempt.scopeId, attempt.classId, attempt.diffHash, attempt.snapshot.hash);
+      }
+
       let nextSpent = state.spentApprovals;
       let consumedApproval: ApprovalToken | null = null;
       const requiresApproval =
@@ -1076,6 +1084,7 @@ export function step(
           intents.push({
             kind: 'Deliver',
             effectId,
+            effectKey: op.externalEffect.effectKey,
             batchId: attempt.attemptId,
             scopeId: attempt.scopeId,
             classId: attempt.classId,

@@ -11,6 +11,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  computeEffectPayloadHash,
   computePolicyHash,
   computeScopeHash,
   computeVerifyId,
@@ -28,6 +29,7 @@ import type {
   AttemptState,
   AuthContext,
   DeterministicHooks,
+  EffectKeyRecord,
   EffectRecord,
   EventEnvelope,
   InputSnapshot,
@@ -300,7 +302,8 @@ function encEnvelope(env: EventEnvelope, override?: LeanEnvelopeOverride): Json 
     auth: plain(env.auth),
     event: encEvent(event),
     dp1RedactedCount: env.dp1Meta?.redactedCount ?? 0,
-    hasFloatInPayload: containsFloat(event),
+    // The kernel hashes the whole envelope, so a float anywhere in it is refused, not only one in the event.
+    hasFloatInPayload: containsFloat(event) || containsFloat({ ...env, event: null }),
     hasValidEnvelopeShape: override?.hasValidEnvelopeShape ?? true,
   };
 }
@@ -335,6 +338,8 @@ interface HookTables {
   readonly spent: ReadonlySet<string>;
   readonly clusterOutcomes: ReadonlyMap<string, 'CLEAN' | 'VIOLATION'>;
   readonly undoBlockedSuffix: string | null;
+  /** The effect key index of a store: `recipientId\0effectKey` to the first use of the key. */
+  readonly effectKeys?: ReadonlyMap<string, EffectKeyRecord>;
 }
 
 const NO_HOOKS: HookTables = {
@@ -360,6 +365,7 @@ function buildHooks(tables: HookTables): DeterministicHooks {
     lookupOpId: (opId) => tables.opIndex.get(opId) ?? null,
     isApprovalSpent: (approvalId) => tables.spent.has(approvalId),
     lookupClusterOutcome: (toolId, clusterId) => tables.clusterOutcomes.get(`${toolId}\0${clusterId}`) ?? null,
+    lookupEffectKey: (recipientId, effectKey) => tables.effectKeys?.get(`${recipientId}\0${effectKey}`) ?? null,
     checkUndoDependencies: (_state, patch) => undoDep(tables, patch.objectId),
   };
 }
@@ -516,11 +522,32 @@ function buildOracle(
 
   const opRec = typeof env.opId === 'string' ? tables.opIndex.get(env.opId) : undefined;
 
+  // The model holds a payload as text. The hash of every payload that a key check may compare comes from here.
+  const payloads = new Map<string, string>();
+  const addPayload = (value: unknown): void => {
+    try {
+      payloads.set(stable(value), computeEffectPayloadHash(value));
+    } catch {
+      // A payload without a canonical form never reaches a key check: the envelope is refused first.
+    }
+  };
+  for (const e of state.effects) addPayload(e.actionPayload);
+  for (const a of attempts) for (const op of a.ops) if (op.externalEffect) addPayload(op.externalEffect.actionPayload);
+  if (ev !== null && ev.kind === 'SubmitBatch' && Array.isArray(ev.ops)) {
+    for (const op of ev.ops) if (op !== null && typeof op === 'object' && op.externalEffect) addPayload(op.externalEffect.actionPayload);
+  }
+
   return {
     scopePre: scopeTable(state),
     scopePost: scopeTable(result.state),
     diffHash: ev !== null && ev.kind === 'SubmitBatch' ? safeHash('diff', ev.ops) : '',
     payloadHash: safeHash('event_payload', env.event),
+    envelopeHash: result.logEntry?.envelopeHash ?? '',
+    effectPayloadHashes: [...payloads.entries()].map(([payload, hash]) => ({ payload, hash })),
+    effectKeys: [...(tables.effectKeys ?? new Map<string, EffectKeyRecord>()).entries()].map(([key, rec]) => {
+      const [recipientId, effectKey] = key.split('\0');
+      return { recipientId: recipientId ?? '', effectKey: effectKey ?? '', effectId: rec.effectId, payloadHash: rec.payloadHash };
+    }),
     policyHash: computePolicyHash(result.state.policy),
     entryHash: result.logEntry?.entryHash ?? '',
     effectIds,
@@ -1032,6 +1059,7 @@ function randomWalk(rng: Rng, ep: Episode): void {
   const opIndex = new Map<string, OpIndexRecord>();
   const spent = new Set<string>();
   const clusterOutcomes = new Map<string, 'CLEAN' | 'VIOLATION'>();
+  const effectKeys = new Map<string, EffectKeyRecord>();
   const pendingVerifies: Extract<Intent, { kind: 'Verify' }>[] = [];
 
   const tables = (): HookTables => ({
@@ -1040,6 +1068,7 @@ function randomWalk(rng: Rng, ep: Episode): void {
     spent: ep.storeHooks ? spent : new Set(),
     clusterOutcomes: ep.storeHooks ? clusterOutcomes : new Map(),
     undoBlockedSuffix: ep.storeHooks ? '-dep' : null,
+    effectKeys: ep.storeHooks ? effectKeys : new Map(),
   });
 
   const newId = (prefix: string): string => `${ep.name}-${prefix}-${nextSeq()}`;
@@ -1060,6 +1089,11 @@ function randomWalk(rng: Rng, ep: Episode): void {
     for (const id of state.spentApprovals) spent.add(id);
     for (const c of state.clusters) clusterOutcomes.set(`${c.toolId}\0${c.clusterId}`, c.outcome);
     for (const intent of res.intents) if (intent.kind === 'Verify') pendingVerifies.push(intent);
+    for (const intent of res.intents) {
+      if (intent.kind !== 'Deliver') continue;
+      const id = `${intent.recipientId}\0${intent.effectKey}`;
+      if (!effectKeys.has(id)) effectKeys.set(id, { effectId: intent.effectId, payloadHash: computeEffectPayloadHash(intent.payload) });
+    }
     return res;
   };
 
@@ -1094,7 +1128,7 @@ function randomWalk(rng: Rng, ep: Episode): void {
         ...(withEffect
           ? {
               externalEffect: {
-                effectKey: rng.pick(['notify', 'sync']),
+                effectKey: `${rng.pick(['notify', 'sync'])}-${rng.int(60)}`,
                 recipientId: rng.pick(['erp', 'crm']),
                 supportsCas: rng.chance(0.7),
                 actionPayload: { v: rng.int(100) },
@@ -1922,6 +1956,201 @@ function ttlBoundaryCases(): void {
 }
 
 // ---------------------------------------------------------------------------
+// Effect keys, undo of a delivered effect, the pin of a human edit, repeated requests
+// ---------------------------------------------------------------------------
+
+function effectKeyAndPinCases(): void {
+  const policy: Partial<PolicyConfig> = { enforceAutonomyLadder: false, enforceApprovalSignature: false, requiredWitnessStages: ['L0'] };
+  const units = { inferenceSlots: 1, witnessSlots: 1, mutationSlots: 1 };
+  let state = createInitialState(policy);
+  let now = 9000;
+  const effectKeys = new Map<string, EffectKeyRecord>();
+  let useStore = false;
+  const tables = (): HookTables => (useStore ? { ...NO_HOOKS, effectKeys } : NO_HOOKS);
+  const advance = (label: string, auth: AuthContext, event: KernelEvent, extra: Partial<EventEnvelope> = {}): StepResult => {
+    now += 3;
+    const res = emit(`keys:${label}`, state, { opId: `keys-${lines.length}`, nowMs: now, auth, event, ...extra }, tables());
+    state = res.state;
+    return res;
+  };
+  const probe = (label: string, at: KernelState, auth: AuthContext, event: KernelEvent, nowMs = now + 1): StepResult =>
+    emit(`keys:${label}`, at, { opId: `keys-${lines.length}`, nowMs, auth, event }, tables());
+  const effect = (key: string, payload: unknown, recipientId = 'erp', supportsCas = true): NonNullable<StateOp['externalEffect']> => ({
+    effectKey: key, recipientId, supportsCas, actionPayload: payload, inversePayload: { undo: key },
+  });
+  const opFor = (objectId: string, opIndex: number, externalEffect?: StateOp['externalEffect'], reversibility: StateOp['reversibility'] = 'REVERSIBLE'): StateOp => {
+    const slot = state.slots[`s1\0style\0${objectId}\0color`];
+    return { opIndex, objectId, classId: 'style', field: 'color', expectedBeforeRev: slot?.rev ?? 0, beforeValue: slot?.value ?? null, afterValue: `v${lines.length}`, reversibility, ...(externalEffect ? { externalEffect } : {}) };
+  };
+  /** Opens an attempt and returns the event that submits `ops`, without sending it. */
+  const opened = (attemptId: string, scopeId = 's1'): { auth: AuthContext; submit: (ops: readonly StateOp[]) => KernelEvent } => {
+    const auth = agent('exec-1', attemptId);
+    const scopeHash = computeScopeHash(state, scopeId, 'style', now + 3);
+    advance(`${attemptId}:acquire`, auth, { kind: 'AcquireLease', leaseId: `lease-${attemptId}`, scopeId, classId: 'style', attemptId, units });
+    advance(`${attemptId}:open`, auth, { kind: 'OpenAttempt', attemptId, taskId: 't1', toolId: 'sdk', clusterId: `c-${attemptId}`, executorId: 'exec-1', scopeId, classId: 'style', expectedScopeHash: scopeHash });
+    const lease = state.leases.find((l) => l.leaseId === `lease-${attemptId}`);
+    return {
+      auth,
+      submit: (ops) => ({ kind: 'SubmitBatch', attemptId, executorId: 'exec-1', leaseId: `lease-${attemptId}`, leaseEpoch: lease?.leaseEpoch ?? 0, expectedScopeHash: scopeHash, ops, snapshot: snapshot(attemptId) }),
+    };
+  };
+  const verify = (attemptId: string, sub: StepResult): void => {
+    const intent = sub.intents.find((i) => i.kind === 'Verify');
+    if (intent && intent.kind === 'Verify') {
+      advance(`${attemptId}:verdict`, SYSTEM, { kind: 'WitnessVerdict', attemptId, verifyId: intent.verifyId, stage: intent.stage, epoch: pendingVerifyEpoch(state, attemptId) ?? state.epoch, scopeHash: intent.binding.scopeHash, inputSnapshotHash: intent.binding.inputSnapshotHash, verdict: 'PASS', cpuMs: 1, nearMissPassed: true });
+    }
+  };
+  const finalize = (attemptId: string, ops: readonly StateOp[], scopeId = 's1'): StepResult => {
+    const a = opened(attemptId, scopeId);
+    verify(attemptId, advance(`${attemptId}:submit`, a.auth, a.submit(ops)));
+    const fin = advance(`${attemptId}:finalize`, a.auth, { kind: 'FinalizeBatch', attemptId });
+    for (const intent of fin.intents) {
+      if (intent.kind === 'Deliver') effectKeys.set(`${intent.recipientId}\0${intent.effectKey}`, { effectId: intent.effectId, payloadHash: computeEffectPayloadHash(intent.payload) });
+    }
+    return fin;
+  };
+  const transition = (effectId: string, outcome: 'IN_FLIGHT' | 'APPLIED' | 'UNKNOWN' | 'REFUSED'): void => {
+    advance(`transition:${outcome}`, SYSTEM, { kind: 'EffectTransition', effectId, outcome });
+  };
+  /** Every way to use a key again, tried on the current state without changing it. */
+  const retries = (label: string, key: string, payload: unknown): void => {
+    const at = state;
+    for (const [name, ops] of [
+      ['same', [opFor('retry', 0, effect(key, payload))]],
+      ['changed', [opFor('retry', 0, effect(key, { other: 1 }))]],
+      ['other-recipient', [opFor('retry', 0, effect(key, payload, 'crm'))]],
+      ['other-key', [opFor('retry', 0, effect(`${key}-b`, payload))]],
+      ['second-op', [opFor('retry', 0), opFor('retry2', 1, effect(key, payload))]],
+      ['twice-in-batch', [opFor('retry', 0, effect(`${key}-c`, payload)), opFor('retry2', 1, effect(`${key}-c`, payload))]],
+      ['twice-two-recipients', [opFor('retry', 0, effect(`${key}-c`, payload)), opFor('retry2', 1, effect(`${key}-c`, payload, 'crm'))]],
+      ['duplicate-and-used', [opFor('retry', 0, effect(key, payload)), opFor('retry2', 1, effect(key, payload))]],
+    ] as const) {
+      const a = opened(`retry-${lines.length}`);
+      probe(`${label}:${name}`, state, a.auth, a.submit(ops));
+      state = at;
+    }
+  };
+
+  // One delivery through every state. In each state the key is tried again.
+  const first = finalize('k-first', [opFor('order', 0, effect('pay-1', { amount: 1 }))]);
+  const firstId = state.effects[0]?.effectId ?? '';
+  if (first.decision.reason !== 'BATCH_FINALIZED' || firstId === '') throw new Error('effectKeyAndPinCases: the first batch did not finalize');
+  retries('intent', 'pay-1', { amount: 1 });
+  transition(firstId, 'IN_FLIGHT');
+  retries('in-flight', 'pay-1', { amount: 1 });
+  const beforeOutcome = state;
+  transition(firstId, 'REFUSED');
+  retries('refused', 'pay-1', { amount: 1 });
+  state = beforeOutcome;
+  transition(firstId, 'UNKNOWN');
+  retries('unknown', 'pay-1', { amount: 1 });
+  transition(firstId, 'APPLIED');
+  retries('applied', 'pay-1', { amount: 1 });
+
+  // The key is taken between the submit and the finalize of another attempt.
+  {
+    const a = opened('k-race-a');
+    const subA = advance('race-a:submit', a.auth, a.submit([opFor('race', 0, effect('pay-race', { n: 1 }))]));
+    verify('k-race-a', subA);
+    const b = opened('k-race-b', 's2');
+    const subB = advance('race-b:submit', b.auth, b.submit([{ ...opFor('race', 0, effect('pay-race', { n: 1 })), expectedBeforeRev: 0, beforeValue: null }]));
+    verify('k-race-b', subB);
+    advance('race-a:finalize', a.auth, { kind: 'FinalizeBatch', attemptId: 'k-race-a' });
+    advance('race-b:finalize', b.auth, { kind: 'FinalizeBatch', attemptId: 'k-race-b' });
+    advance('race-b:finalize-again', b.auth, { kind: 'FinalizeBatch', attemptId: 'k-race-b' });
+  }
+
+  // The store answers for a key that the state does not hold.
+  {
+    useStore = true;
+    const kept = state;
+    state = createInitialState(policy);
+    retries('store', 'pay-1', { amount: 1 });
+    effectKeys.set('erp\0pay-store', { effectId: 'e-store', payloadHash: computeEffectPayloadHash({ amount: 9 }) });
+    const a = opened('k-store');
+    const sub = advance('store:submit-free', a.auth, a.submit([opFor('stored', 0, effect('pay-free', { amount: 9 }))]));
+    verify('k-store', sub);
+    effectKeys.set('erp\0pay-free', { effectId: 'e-free', payloadHash: computeEffectPayloadHash({ amount: 9 }) });
+    advance('store:finalize-taken', a.auth, { kind: 'FinalizeBatch', attemptId: 'k-store' });
+    effectKeys.set('erp\0pay-free', { effectId: 'e-free', payloadHash: computeEffectPayloadHash({ amount: 8 }) });
+    advance('store:finalize-conflict', a.auth, { kind: 'FinalizeBatch', attemptId: 'k-store' });
+    state = kept;
+    useStore = false;
+  }
+
+  // Undo of a batch with a delivered effect, for every declared reversibility and both kinds of tool.
+  for (const reversibility of ['REVERSIBLE', 'COMPENSABLE'] as const) {
+    for (const supportsCas of [true, false]) {
+      for (const outcome of ['APPLIED', 'REFUSED'] as const) {
+        const name = `undo-${reversibility}-${supportsCas ? 'cas' : 'nocas'}-${outcome}`.toLowerCase();
+        const base = state;
+        finalize(`k-${name}`, [opFor(name, 0, effect(`key-${name}`, { n: 1 }, 'erp', supportsCas), reversibility), opFor(`${name}-plain`, 1, undefined, reversibility)]);
+        const effectId = state.effects.find((e) => e.effectKey === `key-${name}`)?.effectId ?? '';
+        probe(`${name}:before-send`, state, HUMAN, { kind: 'OriginUndo', batchId: `k-${name}`, scopeId: 's1', reason: 'r' });
+        transition(effectId, 'IN_FLIGHT');
+        transition(effectId, outcome);
+        const delivered = state;
+        for (const compensationPolicy of [undefined, 'ABORT_ON_CONFLICT', 'FORCE_COMPENSATE'] as const) {
+          probe(`${name}:clean:${compensationPolicy ?? 'default'}`, delivered, HUMAN, { kind: 'OriginUndo', batchId: `k-${name}`, scopeId: 's1', reason: 'r', ...(compensationPolicy ? { compensationPolicy } : {}) });
+        }
+        advance(`${name}:overwrite`, HUMAN, { kind: 'HumanEdit', scopeId: 's1', classId: 'style', objectId: `${name}-plain`, field: 'color', value: 'human', autoPinTtlMs: 1 });
+        for (const compensationPolicy of [undefined, 'ABORT_ON_CONFLICT', 'FORCE_COMPENSATE'] as const) {
+          probe(`${name}:conflict:${compensationPolicy ?? 'default'}`, state, HUMAN, { kind: 'OriginUndo', batchId: `k-${name}`, scopeId: 's1', reason: 'r', ...(compensationPolicy ? { compensationPolicy } : {}) });
+        }
+        advance(`${name}:undo`, HUMAN, { kind: 'OriginUndo', batchId: `k-${name}`, scopeId: 's1', reason: 'r', compensationPolicy: 'FORCE_COMPENSATE' });
+        if (state.taskStatus === 'PAUSED') advance(`${name}:resume`, HUMAN, { kind: 'HumanResume', scopeId: 's1' });
+        // The undone batch is kept for the cases that follow only when it changed nothing for them.
+        if (state.taskStatus !== 'ACTIVE') state = base;
+      }
+    }
+  }
+
+  // The pin of a human edit: the time of the policy, the time of the event, and the edges of both.
+  {
+    state = createInitialState(policy);
+    const edit = (label: string, extra: { autoPinTtlMs?: number } = {}): void => {
+      advance(`pin:${label}`, HUMAN, { kind: 'HumanEdit', scopeId: 's1', classId: 'style', objectId: 'card', field: 'color', value: label, ...extra });
+    };
+    const tryAgent = (label: string, nowMs: number): void => {
+      const at = state;
+      const saved = now;
+      now = nowMs - 9;
+      const a = opened(`pin-${lines.length}`);
+      probe(`pin:${label}`, state, a.auth, a.submit([opFor('other', 0)]), nowMs);
+      state = at;
+      now = saved;
+    };
+    edit('by-policy');
+    const ends = now + 600_000;
+    for (const [name, at] of [['before', ends - 1], ['at', ends], ['after', ends + 1]] as const) tryAgent(`by-policy:${name}`, at);
+    edit('by-event', { autoPinTtlMs: 40 });
+    for (const [name, at] of [['before', now + 39], ['at', now + 40], ['after', now + 41]] as const) tryAgent(`by-event:${name}`, at);
+    edit('zero', { autoPinTtlMs: 0 });
+    tryAgent('zero:same-time', now);
+    for (const value of [1, 50, 0, -1]) advance(`pin:policy-${value}`, HUMAN, { kind: 'PolicyUpdated', policy: { autoPinTtlMs: value } });
+    edit('by-new-policy');
+    for (const [name, at] of [['before', now + 49], ['at', now + 50], ['after', now + 51]] as const) tryAgent(`by-new-policy:${name}`, at);
+    const pinId = state.pins.find((p) => p.kind === 'T')?.pinId ?? '';
+    advance('pin:release', HUMAN, { kind: 'RemovePin', pinId, scopeId: 's1', reason: 'done' });
+    tryAgent('released', now + 1);
+  }
+
+  // A repeated request, with and without redacted secrets: the state stays as it is.
+  {
+    const event: KernelEvent = { kind: 'HumanEdit', scopeId: 's1', classId: 'style', objectId: 'card', field: 'note', value: 'x' };
+    const env: EventEnvelope = { opId: 'keys-repeat', nowMs: now + 5, auth: HUMAN, event, dp1Meta: { redactedCount: 2 } };
+    state = emit('repeat:first', state, env).state;
+    for (const redactedCount of [0, 1, 7]) {
+      state = emit(`repeat:again-${redactedCount}`, state, { ...env, nowMs: env.nowMs + redactedCount, ...(redactedCount > 0 ? { dp1Meta: { redactedCount } } : { dp1Meta: { redactedCount: 0 } }) }).state;
+    }
+    // The envelope hash covers the auth context: the same event from another session is another entry.
+    emit('envelope:other-method', state, { ...env, opId: 'keys-env-1', auth: { ...HUMAN, authMethod: 'manifest' } });
+    emit('envelope:other-roles', state, { ...env, opId: 'keys-env-2', auth: { ...HUMAN, roles: ['operator', 'admin'] } });
+    emit('envelope:float-in-auth', state, { ...env, opId: 'keys-env-3', auth: { ...HUMAN, weight: 0.5 } as AuthContext });
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Entry point
 // ---------------------------------------------------------------------------
 
@@ -1942,6 +2171,7 @@ function main(): void {
   scriptedFlows();
   retentionCases();
   ttlBoundaryCases();
+  effectKeyAndPinCases();
   const edgeCount = lines.length;
   const rng = new Rng(SEED);
   for (const ep of EPISODES) randomWalk(rng, ep);

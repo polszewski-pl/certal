@@ -3,6 +3,7 @@ import { generateKeyPairSync } from 'node:crypto';
 import test from 'node:test';
 import {
   HASH_ALG,
+  computeEffectPayloadHash,
   computeScopeHash,
   computeStateHash,
   computeToolAutonomy,
@@ -310,7 +311,7 @@ test('opId deduplication: idempotent replay, and OP_ID_CONFLICT raises failStrea
   assert.equal(r2.idempotentReplay, true);
   assert.equal(r2.logEntry, null);
   assert.equal(r2.state.serverSeq, 1);
-  assert.equal(r2.state.metrics.idempotentReplays, 1);
+  assert.equal(r2.state, r1.state);
 
   const r3 = frozenStep(r2.state, {
     opId: 'op-dup',
@@ -1786,4 +1787,289 @@ test('SubmitBatch rejects a malformed operation before serverSeq', () => {
     assert.equal(res.decision.reason, 'SCHEMA_INVALID');
   }
   assert.equal(submit([good, { ...good, opIndex: 1, field: 'gap', externalEffect: effect }]).schemaRejected, false);
+});
+
+test('a repeated request leaves the state as it is, also when it carried secrets', () => {
+  const env: EventEnvelope = {
+    opId: 'op-repeat',
+    nowMs: 100,
+    auth: HUMAN_AUTH,
+    event: { kind: 'HumanEdit', scopeId: 's1', classId: 'style', objectId: 'card', field: 'color', value: 'blue' },
+  };
+  const first = frozenStep(createInitialState(), env);
+  assert.equal(first.decision.code, 'ALLOW');
+  const hash = computeStateHash(first.state);
+  let state = first.state;
+  for (let i = 0; i < 50; i += 1) {
+    const again = frozenStep(state, { ...env, nowMs: 100 + i, dp1Meta: { redactedCount: 1 + (i % 3) } });
+    assert.equal(again.idempotentReplay, true);
+    assert.equal(again.logEntry, null);
+    assert.equal(again.decision.reason, 'HUMAN_EDIT_APPLIED');
+    // No log entry, so no change: the state that the log gives stays the live state.
+    assert.equal(again.state, state);
+    assert.equal(computeStateHash(again.state), hash);
+    state = again.state;
+  }
+});
+
+test('a log entry binds the whole envelope: the roles, the auth method and every other field', () => {
+  const base: EventEnvelope = {
+    opId: 'op-bind',
+    nowMs: 100,
+    auth: HUMAN_AUTH,
+    event: { kind: 'HumanEdit', scopeId: 's1', classId: 'style', objectId: 'card', field: 'color', value: 'blue' },
+  };
+  const entryOf = (envelope: EventEnvelope) => {
+    const res = frozenStep(createInitialState(), envelope);
+    assert.ok(res.logEntry);
+    return res.logEntry;
+  };
+  const entry = entryOf(base);
+  assert.equal(entry.schemaVersion, 2);
+  assert.equal(entry.envelopeHash, hashCanonical('envelope', 1, base));
+  const variants: readonly EventEnvelope[] = [
+    { ...base, auth: { ...HUMAN_AUTH, authMethod: 'forged' } },
+    { ...base, auth: { ...HUMAN_AUTH, roles: ['operator', 'admin'] } },
+    { ...base, auth: { ...HUMAN_AUTH, note: 'added' } as AuthContext },
+    { ...base, note: 'added' } as EventEnvelope,
+    { ...base, dp1Meta: { redactedCount: 1 } },
+  ];
+  for (const variant of variants) {
+    const other = entryOf(variant);
+    // The event is the same one, so only the envelope hash tells the two entries apart.
+    assert.equal(other.payloadHash, entry.payloadHash, JSON.stringify(variant));
+    assert.notEqual(other.envelopeHash, entry.envelopeHash, JSON.stringify(variant));
+    assert.notEqual(other.entryHash, entry.entryHash, JSON.stringify(variant));
+  }
+  // A float anywhere in the envelope is refused before the entry is made, as it is inside the event.
+  const withFloat = frozenStep(createInitialState(), { ...base, auth: { ...HUMAN_AUTH, weight: 0.5 } as AuthContext });
+  assert.equal(withFloat.schemaRejected, true);
+  assert.equal(withFloat.decision.reason, 'FLOAT_NOT_ALLOWED');
+});
+
+/** Opens an attempt with a lease and submits a batch. Returns the result of the submit. */
+function submitAttempt(
+  state: KernelState,
+  attemptId: string,
+  ops: readonly StateOp[],
+  nowMs: number,
+  hooks?: DeterministicHooks,
+  scopeId = 's1',
+): StepResult {
+  const auth = agentAuth('exec-1', attemptId);
+  const scopeHash = computeScopeHash(state, scopeId, 'style', nowMs);
+  let st = frozenStep(state, {
+    opId: `${attemptId}:lease`, nowMs, auth,
+    event: { kind: 'AcquireLease', leaseId: `lease:${attemptId}`, scopeId, classId: 'style', attemptId, units: { inferenceSlots: 1, witnessSlots: 1, mutationSlots: 1 } },
+  }).state;
+  const lease = st.leases.find((l) => l.leaseId === `lease:${attemptId}`);
+  assert.ok(lease, `${attemptId}: no lease`);
+  st = frozenStep(st, {
+    opId: `${attemptId}:open`, nowMs, auth,
+    event: { kind: 'OpenAttempt', attemptId, taskId: 't1', toolId: 'sdk', clusterId: 'c1', executorId: 'exec-1', scopeId, classId: 'style', expectedScopeHash: scopeHash },
+  }).state;
+  return frozenStep(st, {
+    opId: `${attemptId}:submit`, nowMs, auth,
+    event: { kind: 'SubmitBatch', attemptId, executorId: 'exec-1', leaseId: `lease:${attemptId}`, leaseEpoch: lease.leaseEpoch, expectedScopeHash: scopeHash, ops, snapshot: makeSnapshot({ attemptId }) },
+  }, hooks);
+}
+
+function effectOp(objectId: string, key: string, payload: unknown, opts?: Partial<StateOp> & { recipientId?: string; supportsCas?: boolean }): StateOp {
+  return makeOp(objectId, 'status', 'sent', {
+    ...opts,
+    externalEffect: { effectKey: key, recipientId: opts?.recipientId ?? 'erp', supportsCas: opts?.supportsCas ?? false, actionPayload: payload, inversePayload: { undo: key } },
+  });
+}
+
+/** Runs one batch to the end of FinalizeBatch and returns that result. */
+function finalizeAttempt(state: KernelState, attemptId: string, ops: readonly StateOp[], nowStart: number, scopeId = 's1'): StepResult {
+  const verified = runAttemptThroughWitness(state, { attemptId, ops, snapshot: makeSnapshot({ attemptId }), nowStart, scopeId });
+  return frozenStep(verified.state, {
+    opId: `${attemptId}:fin`, nowMs: verified.nowMs + 1, auth: agentAuth('exec-1', attemptId),
+    event: { kind: 'FinalizeBatch', attemptId },
+  });
+}
+
+function transition(state: KernelState, effectId: string, outcome: 'IN_FLIGHT' | 'APPLIED' | 'UNKNOWN' | 'REFUSED', nowMs: number): KernelState {
+  const res = frozenStep(state, {
+    opId: `tr:${effectId}:${outcome}:${nowMs}`, nowMs, auth: SYSTEM_AUTH,
+    event: { kind: 'EffectTransition', effectId, outcome },
+  });
+  assert.equal(res.logEntry?.applied, true, `${outcome}: ${res.decision.reason}`);
+  return res.state;
+}
+
+test('an effect key is used once: a later batch with the same key is refused and nothing is sent again', () => {
+  const s0 = createAutonomyBypassState({ requiredWitnessStages: ['L0'] });
+  const first = finalizeAttempt(s0, 'att-1', [effectOp('order', 'pay-1', { amount: 1 })], 1000);
+  assert.equal(first.decision.reason, 'BATCH_FINALIZED');
+  const deliver = first.intents.filter((i) => i.kind === 'Deliver');
+  assert.equal(deliver.length, 1);
+  // The key travels with the intent, so the command that sends the effect can pass it on.
+  assert.equal(deliver[0]?.kind === 'Deliver' && deliver[0].effectKey, 'pay-1');
+  const effectId = first.state.effects[0]!.effectId;
+
+  // The first delivery passes through every state. In each of them a retry with the same key sends nothing.
+  const inFlight = transition(first.state, effectId, 'IN_FLIGHT', 2000);
+  const unknown = transition(inFlight, effectId, 'UNKNOWN', 2010);
+  const applied = transition(unknown, effectId, 'APPLIED', 2020);
+  const refused = transition(inFlight, effectId, 'REFUSED', 2020);
+  const stages: readonly (readonly [string, KernelState])[] = [['INTENT', first.state], ['IN_FLIGHT', inFlight], ['UNKNOWN', unknown], ['APPLIED', applied], ['DELIVERY_FAILED', refused]];
+  for (const [status, state] of stages) {
+    assert.equal(state.effects[0]?.status, status);
+    const fresh = { expectedBeforeRev: 1, beforeValue: 'sent' };
+    const same = submitAttempt(state, `retry-${status}`, [effectOp('order', 'pay-1', { amount: 1 }, fresh)], 3000);
+    assert.equal(same.decision.code, 'REJECT', status);
+    assert.equal(same.decision.reason, 'EFFECT_KEY_ALREADY_USED', status);
+    assert.equal(same.logEntry?.applied, false);
+    assert.deepEqual(same.intents, []);
+    assert.equal(same.state.effects.length, 1, status);
+    // A refusal for a used key is an answer, not a fault of the agent.
+    assert.equal(same.state.budgets.failStreak, state.budgets.failStreak);
+
+    const changed = submitAttempt(state, `conflict-${status}`, [effectOp('order', 'pay-1', { amount: 2 }, fresh)], 3000);
+    assert.equal(changed.decision.reason, 'EFFECT_KEY_CONFLICT', status);
+    assert.deepEqual(changed.intents, []);
+
+    // The key belongs to one recipient. Another recipient and another key are free.
+    assert.equal(submitAttempt(state, `other-tool-${status}`, [effectOp('order', 'pay-1', { amount: 1 }, { ...fresh, recipientId: 'crm' })], 3000).decision.reason, 'VERIFY_DISPATCHED');
+    assert.equal(submitAttempt(state, `other-key-${status}`, [effectOp('order', 'pay-2', { amount: 1 }, fresh)], 3000).decision.reason, 'VERIFY_DISPATCHED');
+  }
+});
+
+test('an effect key is checked again at the end of a batch, in one batch, and against effects that the state no longer holds', () => {
+  const s0 = createAutonomyBypassState({ requiredWitnessStages: ['L0'] });
+
+  // Two attempts in two scopes pass the submit with the same key. Only the first one to finalize sends.
+  const a = runAttemptThroughWitness(s0, { attemptId: 'race-a', scopeId: 's1', ops: [effectOp('order', 'pay-9', { amount: 1 })], snapshot: makeSnapshot({ a: 1 }), nowStart: 1000 });
+  const b = runAttemptThroughWitness(a.state, { attemptId: 'race-b', scopeId: 's2', ops: [effectOp('order', 'pay-9', { amount: 1 })], snapshot: makeSnapshot({ b: 1 }), nowStart: a.nowMs });
+  const finA = frozenStep(b.state, { opId: 'race-a:fin', nowMs: b.nowMs + 1, auth: agentAuth('exec-1', 'race-a'), event: { kind: 'FinalizeBatch', attemptId: 'race-a' } });
+  assert.equal(finA.decision.reason, 'BATCH_FINALIZED');
+  assert.equal(finA.intents.filter((i) => i.kind === 'Deliver').length, 1);
+  const finB = frozenStep(finA.state, { opId: 'race-b:fin', nowMs: b.nowMs + 2, auth: agentAuth('exec-1', 'race-b'), event: { kind: 'FinalizeBatch', attemptId: 'race-b' } });
+  assert.equal(finB.decision.code, 'REJECT');
+  assert.equal(finB.decision.reason, 'EFFECT_KEY_ALREADY_USED');
+  assert.deepEqual(finB.intents, []);
+  assert.equal(finB.state.effects.length, 1);
+  assert.equal(finB.state.batches.length, 1);
+  assert.equal(finB.state.slots['s2\0style\0order\0status'], undefined);
+
+  // The same key twice in one batch.
+  const twice = submitAttempt(s0, 'twice', [effectOp('o1', 'pay-3', { amount: 1 }), effectOp('o2', 'pay-3', { amount: 1 }, { opIndex: 1 })], 1000);
+  assert.equal(twice.decision.code, 'REJECT');
+  assert.equal(twice.decision.reason, 'DUPLICATE_EFFECT_KEY');
+  assert.equal(submitAttempt(s0, 'two-tools', [effectOp('o1', 'pay-3', { amount: 1 }), effectOp('o2', 'pay-3', { amount: 1 }, { opIndex: 1, recipientId: 'crm' })], 1000).decision.reason, 'VERIFY_DISPATCHED');
+
+  // The state keeps a bounded list of effects. The index of the store answers for the older ones.
+  const payloadHash = computeEffectPayloadHash({ amount: 1 });
+  const lookups: string[] = [];
+  const hooks: DeterministicHooks = {
+    lookupEffectKey: (recipientId, effectKey) => {
+      lookups.push(`${recipientId}/${effectKey}`);
+      return recipientId === 'erp' && effectKey === 'pay-old' ? { effectId: 'e-old', payloadHash } : null;
+    },
+  };
+  assert.equal(submitAttempt(s0, 'old-same', [effectOp('order', 'pay-old', { amount: 1 })], 1000, hooks).decision.reason, 'EFFECT_KEY_ALREADY_USED');
+  assert.equal(submitAttempt(s0, 'old-changed', [effectOp('order', 'pay-old', { amount: 2 })], 1000, hooks).decision.reason, 'EFFECT_KEY_CONFLICT');
+  assert.equal(submitAttempt(s0, 'old-free', [effectOp('order', 'pay-new', { amount: 1 })], 1000, hooks).decision.reason, 'VERIFY_DISPATCHED');
+  assert.deepEqual(lookups, ['erp/pay-old', 'erp/pay-old', 'erp/pay-new']);
+  const verified = runAttemptThroughWitness(s0, { attemptId: 'old-late', ops: [effectOp('order', 'pay-old', { amount: 1 })], snapshot: makeSnapshot({ c: 1 }), nowStart: 1000 });
+  const late = frozenStep(verified.state, { opId: 'old-late:fin', nowMs: verified.nowMs + 1, auth: agentAuth('exec-1', 'old-late'), event: { kind: 'FinalizeBatch', attemptId: 'old-late' } }, hooks);
+  assert.equal(late.decision.reason, 'EFFECT_KEY_ALREADY_USED');
+  assert.deepEqual(late.intents, []);
+});
+
+test('undo of a reversible batch with a delivered effect compensates it or hands it to the operator', () => {
+  const s0 = createAutonomyBypassState({ requiredWitnessStages: ['L0'] });
+  const undoOf = (batchId: string, nowMs: number): EventEnvelope => ({ opId: `undo:${batchId}`, nowMs, auth: HUMAN_AUTH, event: { kind: 'OriginUndo', batchId, scopeId: 's1', reason: 'revert' } });
+  const delivered = (attemptId: string, supportsCas: boolean, outcome: 'APPLIED' | 'REFUSED'): KernelState => {
+    const fin = finalizeAttempt(s0, attemptId, [effectOp('order', `key-${attemptId}`, { amount: 1 }, { supportsCas, reversibility: 'REVERSIBLE' })], 1000);
+    assert.equal(fin.state.batches[0]?.reversibility, 'REVERSIBLE');
+    const effectId = fin.state.effects[0]!.effectId;
+    return transition(transition(fin.state, effectId, 'IN_FLIGHT', 2000), effectId, outcome, 2010);
+  };
+
+  // The tool cannot take the effect back: the undo restores the fields and stops for the operator.
+  const manual = frozenStep(delivered('no-cas', false, 'APPLIED'), undoOf('no-cas', 3000));
+  assert.equal(manual.decision.code, 'PAUSE');
+  assert.equal(manual.decision.reason, 'MANUAL_COMPENSATION_REQUIRED');
+  assert.equal(manual.undoReport?.compensationMode, 'MANUAL_REQUIRED');
+  assert.equal(manual.state.effects[0]?.status, 'MANUAL_COMPENSATION_REQUIRED');
+  assert.equal(manual.state.taskStatus, 'PAUSED');
+  assert.deepEqual(manual.intents, []);
+
+  // The tool can take it back: the compensation is queued with a key of its own.
+  const queued = frozenStep(delivered('cas', true, 'APPLIED'), undoOf('cas', 3000));
+  assert.equal(queued.decision.reason, 'ORIGIN_UNDO_APPLIED');
+  assert.equal(queued.undoReport?.compensationMode, 'QUEUED');
+  assert.equal(queued.intents.length, 1);
+  const compensate = queued.intents[0];
+  assert.ok(compensate?.kind === 'Compensate');
+  assert.equal(compensate.effectKey, 'key-cas/undo');
+  assert.deepEqual(compensate.inversePayload, { undo: 'key-cas' });
+  assert.equal(queued.state.effects.at(-1)?.status, 'COMP_INTENT');
+
+  // An effect that the recipient refused left nothing behind, so the undo is a plain success.
+  const nothing = frozenStep(delivered('refused', false, 'REFUSED'), undoOf('refused', 3000));
+  assert.equal(nothing.decision.reason, 'ORIGIN_UNDO_APPLIED');
+  assert.equal(nothing.undoReport?.compensationMode, 'NONE');
+
+  // A field conflict next to a delivered effect waits for the operator, as it does for a compensable batch.
+  const overwritten = frozenStep(delivered('conflict', true, 'APPLIED'), {
+    opId: 'human-over', nowMs: 2500, auth: HUMAN_AUTH,
+    event: { kind: 'HumanEdit', scopeId: 's1', classId: 'style', objectId: 'order', field: 'status', value: 'human', autoPinTtlMs: 1 },
+  }).state;
+  const conflict = frozenStep(overwritten, undoOf('conflict', 3000));
+  assert.equal(conflict.decision.reason, 'UNDO_PARTIAL_CONFLICT_APPROVAL');
+  assert.deepEqual(conflict.intents, []);
+});
+
+test('C3: the pin that a human edit sets always expires, after the time of the policy or of the event', () => {
+  const edit = (state: KernelState, nowMs: number, extra: { autoPinTtlMs?: number } = {}): StepResult =>
+    frozenStep(state, {
+      opId: `edit-${nowMs}`, nowMs, auth: HUMAN_AUTH,
+      event: { kind: 'HumanEdit', scopeId: 's1', classId: 'style', objectId: 'card', field: 'color', value: nowMs, ...extra },
+    });
+  const autoPin = (state: KernelState): PinPolicy | undefined => state.pins.find((p) => p.pinId.startsWith('auto-t:s1:style:'));
+  const agentAt = (state: KernelState, nowMs: number): string =>
+    submitAttempt(state, `agent-${nowMs}`, [makeOp('card', 'gap', 4)], nowMs).decision.reason;
+
+  const s0 = createAutonomyBypassState({ requiredWitnessStages: ['L0'] });
+  assert.equal(s0.policy.autoPinTtlMs, 600_000);
+
+  // No time in the event: the policy gives it. A pin without an end would hold the scope for good.
+  const byPolicy = edit(s0, 1000).state;
+  assert.equal(autoPin(byPolicy)?.kind, 'T');
+  assert.equal(autoPin(byPolicy)?.expiresAtMs, 601_000);
+  assert.equal(agentAt(byPolicy, 2000), 'PIN_TEMP_BLOCKED');
+  assert.equal(agentAt(byPolicy, 600_999), 'PIN_TEMP_BLOCKED');
+  assert.equal(agentAt(byPolicy, 601_000), 'VERIFY_DISPATCHED');
+
+  // The event may name its own time, shorter or longer.
+  assert.equal(autoPin(edit(s0, 1000, { autoPinTtlMs: 5 }).state)?.expiresAtMs, 1005);
+  assert.equal(autoPin(edit(s0, 1000, { autoPinTtlMs: 0 }).state)?.expiresAtMs, 1000);
+  assert.equal(autoPin(edit(s0, 1000, { autoPinTtlMs: 900_000 }).state)?.expiresAtMs, 901_000);
+
+  // The policy value can change, and it is at least one millisecond.
+  const short = createAutonomyBypassState({ requiredWitnessStages: ['L0'], autoPinTtlMs: 50 });
+  assert.equal(autoPin(edit(short, 1000).state)?.expiresAtMs, 1050);
+  const updated = frozenStep(s0, { opId: 'pol', nowMs: 500, auth: HUMAN_AUTH, event: { kind: 'PolicyUpdated', policy: { autoPinTtlMs: 70 } } });
+  assert.equal(updated.decision.reason, 'POLICY_UPDATED');
+  assert.equal(autoPin(edit(updated.state, 1000).state)?.expiresAtMs, 1070);
+  for (const bad of [0, -1]) {
+    const refused = frozenStep(s0, { opId: `pol-${bad}`, nowMs: 500, auth: HUMAN_AUTH, event: { kind: 'PolicyUpdated', policy: { autoPinTtlMs: bad } } });
+    assert.equal(refused.decision.reason, 'INVALID_POLICY_BOUNDS');
+    assert.equal(refused.state.policy.autoPinTtlMs, 600_000);
+  }
+
+  // A second edit replaces the pin, so the time runs from the last edit.
+  const twice = edit(byPolicy, 300_000).state;
+  assert.equal(twice.pins.filter((p) => p.pinId.startsWith('auto-t:s1:style:')).length, 1);
+  assert.equal(autoPin(twice)?.expiresAtMs, 900_000);
+
+  // The human can release the scope before the time is up.
+  const pinId = autoPin(byPolicy)?.pinId as string;
+  const released = frozenStep(byPolicy, { opId: 'unpin', nowMs: 2000, auth: HUMAN_AUTH, event: { kind: 'RemovePin', pinId, scopeId: 's1', reason: 'done editing' } });
+  assert.equal(released.decision.reason, 'PIN_REMOVED');
+  assert.equal(agentAt(released.state, 2001), 'VERIFY_DISPATCHED');
 });
