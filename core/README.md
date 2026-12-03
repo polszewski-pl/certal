@@ -72,7 +72,7 @@ The kernel takes time from `envelope.nowMs` and reaches storage only through `De
 | [interleavings.bfs.test.ts](tests/interleavings.bfs.test.ts) | All orderings of verdict, human edit and finalize, plus a breadth-first state explorer |
 | [sqlite.replay.test.ts](tests/sqlite.replay.test.ts) | Restart, replay from a checkpoint, crash window between outbox and kernel, the live state against the replayed one after repeated requests, the effect key index |
 | [e2e.sdk.test.ts](tests/e2e.sdk.test.ts) | Full flows through the SDK, including the trust boundary |
-| [manifest.federation.test.ts](tests/manifest.federation.test.ts) | Manifest shape, presets against the schema, and the rule that a subdirectory cannot relax its parents |
+| [manifest.federation.test.ts](tests/manifest.federation.test.ts) | Manifest shape, presets against the schema, the compensate command of a tool with `supportsCas`, and the rule that a subdirectory cannot relax its parents |
 | [integrity.hardening.test.ts](tests/integrity.hardening.test.ts) | A changed field of a stored envelope, a database of an earlier schema, a retry with a used effect key across an unknown outcome and a restart, undo of a delivered effect, the end and the release of the pin of a manual edit |
 | [startup.hardening.test.ts](tests/startup.hardening.test.ts) | A changed manifest is refused until the operator accepts it, command text is not stored, the webhook address, `.gitignore` at init |
 | [ownership.hardening.test.ts](tests/ownership.hardening.test.ts) | A pinned scope wins every overlap, also in 1,500 random manifests; glued `**`, Unicode forms, invisible characters, index columns of the log, manifest messages |

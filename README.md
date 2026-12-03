@@ -222,7 +222,7 @@ Limits of this layer:
 - The `sdk` preset accepts every batch at stage `L0` without a check (`"builtin": "accept"`). It is a starting point. Declare a witness command that checks the proposal on stdin before you rely on a verdict.
 - The `destructive-migrations` pin of the `vibeops` preset is a rule on the file name. It covers a file with `drop` or `truncate` in its name in any `migrations` directory. It does not cover `007_cleanup.sql` with a `DROP` inside, or `009_dr0p.sql`. In file mode no check can read the SQL, because the file is written after the verdict. To check the statement itself, send migrations through a tool with a `deliverCommand` and read the SQL in a witness command.
 - The default budget is 20 attempts for a task (`policy.maxAttempts`). A long session reaches it and pauses. Set a higher value in the manifest for long work.
-- An undo of a batch with an applied effect compensates the effect only when its tool declares `"supportsCas": true` and has a `compensateCommand`. Without `supportsCas` the effect is marked for manual compensation and the task pauses with `MANUAL_COMPENSATION_REQUIRED`. This holds for every tool, also one declared `REVERSIBLE`.
+- An undo of a batch with an applied effect compensates the effect only when its tool declares `"supportsCas": true`. Such a tool must name a `compensateCommand`: a manifest with `"supportsCas": true` and no `compensateCommand` is refused. Without `supportsCas` the effect is marked for manual compensation and the task pauses with `MANUAL_COMPENSATION_REQUIRED`. This holds for every tool, also one declared `REVERSIBLE`.
 - An effect key is compared by tool and key. Two tools may use the same key. A payload is compared after the redaction of secrets, so two payloads that differ only in a redacted secret count as the same.
 - An attempt that waits for approval after its witness verdict pauses the whole task, not one scope. Other agents continue after the approval or a `certal resume`.
 - The key file gets mode `0600`. On Windows the mode has no effect, and the profile directory protects the file.
@@ -295,7 +295,7 @@ More limits are listed in [formal/README.md](formal/README.md).
 ## Checks
 
 ```bash
-npm run check          # structure, lint, typecheck, 94 tests, 60 mutants
+npm run check          # structure, lint, typecheck, 95 tests, 60 mutants
 npm run check:formal   # token scan, clean lake build, axiom audit, 5,354 vectors, 6 model mutations
 npm run check:all      # both
 npm run test:bench     # latency of the human lane under agent load

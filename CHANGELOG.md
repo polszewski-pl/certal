@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.2.1
+
+The kernel and the Lean model are unchanged.
+
+### Fixed
+
+- A manifest could declare a tool with `"supportsCas": true` and no `compensateCommand`. An undo of a delivered effect of such a tool queued a compensation that no command could run. It ended as an unknown outcome, and after the reconcile limit the task went to `HALTED`. Since 0.2.0 an undo queues a compensation for every tool with `supportsCas`, so the gap was easier to reach. A manifest with `"supportsCas": true` and no `compensateCommand` is now refused at the start, and the JSON schema states the same rule.
+- The `exchange-firewall` preset declared `cancel-order` that way. It now has `"supportsCas": false`: a cancelled order cannot be taken back by a command, so an undo hands it to the operator.
+- `npm run test:bench:cli` looked for the agent token in the project directory, where it has not been since 0.1.1. It reads the directory that the server prints.
+
+### Upgrade
+
+- A project whose manifest has a tool with `"supportsCas": true` and no `compensateCommand` does not start. Add the command that takes the effect back, or set `"supportsCas": false`. Then run `certal accept-manifest`, because the manifest changed.
+
 ## 0.2.0
 
 The first release since 0.1.0 that changes the kernel and the Lean model. It changes the schema of the state and of the log once, for all three changes below. Read "Upgrade" before you install it over a project that has a state directory.

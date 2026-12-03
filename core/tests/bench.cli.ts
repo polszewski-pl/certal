@@ -37,16 +37,18 @@ fs.writeFileSync(path.join(dir, 'certal.json'), JSON.stringify({
 
 const server = spawn(process.execPath, [CLI, 'mcp', '--transport', 'http', '--listen', '127.0.0.1:0', '--agents', 'bench', '--cwd', dir], { env });
 try {
-  const url = await new Promise<string>((resolve, reject) => {
+  // The server prints its address and the directory of the agent tokens, which is in the operator home.
+  const started = await new Promise<{ readonly url: string; readonly tokenDir: string }>((resolve, reject) => {
     let seen = '';
     const timer = setTimeout(() => reject(new Error(`the server did not start:\n${seen}`)), 20_000);
     server.stderr.on('data', (chunk: Buffer) => {
       seen += chunk.toString('utf8');
-      const match = /certal mcp: (http:\/\/\S+)[\s\S]*agent tokens are in/.exec(seen);
-      if (match) { clearTimeout(timer); resolve(match[1] as string); }
+      const match = /certal mcp: (http:\/\/\S+)[\s\S]*agent tokens are in (.+) \(bench\)/.exec(seen);
+      if (match) { clearTimeout(timer); resolve({ url: match[1] as string, tokenDir: match[2] as string }); }
     });
   });
-  const token = fs.readFileSync(path.join(dir, '.certal', 'agents', 'bench.token'), 'utf8');
+  const url = started.url;
+  const token = fs.readFileSync(path.join(started.tokenDir, 'bench.token'), 'utf8');
   let id = 0;
   const nextId = (): number => {
     id += 1;

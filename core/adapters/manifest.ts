@@ -219,6 +219,11 @@ export function validateManifest(raw: unknown, label = MANIFEST_FILE): string[] 
         for (const key of ['preflightCommand', 'deliverCommand', 'reconcileCommand', 'compensateCommand']) {
           if (t[key] !== undefined && !isCommand(t[key])) bad(`tools.${id}.${key} must be a non-empty list of strings`);
         }
+        // `supportsCas` tells the kernel that an undo may queue a compensation. Without a command that
+        // compensation can only end as an unknown outcome, and repeated unknown outcomes halt the task.
+        if (t.supportsCas === true && t.compensateCommand === undefined) {
+          bad(`tools.${id}: "supportsCas": true needs a "compensateCommand". Declare the command that takes the effect back, or set "supportsCas": false to hand such an effect to the operator`);
+        }
       }
     }
   }
