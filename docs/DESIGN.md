@@ -30,6 +30,7 @@ Constraints apply to every part of the design.
 | CN-hash | One canonical form (RFC 8785) and one hash (`sha256-jcs-v1`) with domain separation. Floats are rejected. |
 | CN-human | A human action never waits for an agent, a lease or a witness. |
 | CN-closed | Missing or unknown input blocks a change that could raise risk. |
+| CN-derived | The state is a function of the log. A step that writes no log entry changes nothing, and a log entry binds the whole envelope that produced it. |
 
 ## Level 1: repository
 
@@ -98,6 +99,8 @@ The kernel is one function, `step(state, envelope, hooks)`. Its modules are orde
 | 7 Undo | X | X | 0 | 0 | 0 | X | X | 0 |
 | 8 Transition | X | X | X | X | X | X | X | X |
 
+An effect key is part of FR6: `effects.ts` decides that one key of one recipient is delivered once, `step.ts` asks it at the submit and at the finalize, and the runtime only keeps the index that answers for effects the state has dropped (`lookupEffectKey`, next to `lookupOpId`). The outbox takes no decision of its own about a key.
+
 The Lean model in `formal/CertalKernel/` has one module per row: `Common`, `Types`, `Validation`, `Leases`, `Witness`, `Effects`, `Undo`, `Step`. Hashing is not modelled. It enters through `Oracle`.
 
 ## Kernel laws
@@ -108,7 +111,7 @@ The laws are the acceptance criteria of FR0. Tests, mutants and theorems refer t
 |---|---|
 | C1 | A batch closes only with a `PASS` verdict on the current scope hash and input snapshot. |
 | C2 | An approval binds one diff, one scope hash and one input snapshot. It is single-use and it expires. |
-| C3 | A hard pin and an active timed pin block a colliding agent change. |
+| C3 | A hard pin and an active timed pin block a colliding agent change. The timed pin of a human edit always has an end. |
 | C4 | Budgets pause the task, a fail streak halts it, and only a human reset leaves `HALTED`. |
 | C5 | Only the witness decides a verdict, and a verdict that does not match the pending verification is rejected. |
 | C6 | The actor of an attempt and the owner of a lease do not change. |
@@ -154,4 +157,5 @@ The import statements in `core/runtime/` and `core/adapters/` follow this order.
 1. Find the functional requirement the change belongs to. If there is none, add a row and a column first.
 2. Change the design parameter of that row. Then review every later row that has an `X` in its column.
 3. A change in `core/kernel/` needs the same change in `formal/CertalKernel/`, or a written reason why the model does not need it. Run `npm run check:all`.
-4. If the change needs a coupling above the diagonal, stop. Reorder the parts or split one of them until the matrix is triangular again.
+4. A change of what the state, a log entry or a checkpoint holds raises `SCHEMA_VERSION` in `core/kernel/common.ts`, once for a release. A store refuses a database of another schema, so the release notes say what an operator does with an existing state directory.
+5. If the change needs a coupling above the diagonal, stop. Reorder the parts or split one of them until the matrix is triangular again.

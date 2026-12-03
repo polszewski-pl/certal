@@ -40,6 +40,7 @@
         "maxEventBytes": { "type": "integer", "minimum": 1024 },
         "minImprovementMicroUnits": { "$ref": "#/$defs/count" },
         "undoWindowTtlMs": { "$ref": "#/$defs/count" },
+        "autoPinTtlMs": { "$ref": "#/$defs/positive", "description": "How long the pin of a manual edit holds its scope, in milliseconds. Default: 600000 (10 minutes)." },
         "escalatePartialToC2": { "type": "boolean" },
         "denyPartial": { "type": "boolean" },
         "escalateSoftPinToC2": { "type": "boolean" },

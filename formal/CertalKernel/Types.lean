@@ -253,6 +253,7 @@ structure PolicyConfig where
   maxCostMicroUnits : Nat
   maxReconcileAttempts : Nat
   undoWindowTtlMs : Int
+  autoPinTtlMs : Int
   defaultLeaseTtlMs : Int
   maxConcurrentPerScope : Nat
   resourcePoolCapacity : ResourceUnits
@@ -282,6 +283,7 @@ structure PolicyPatch where
   maxCostMicroUnits : Option Int := none
   maxReconcileAttempts : Option Int := none
   undoWindowTtlMs : Option Int := none
+  autoPinTtlMs : Option Int := none
   defaultLeaseTtlMs : Option Int := none
   maxConcurrentPerScope : Option Int := none
   resourcePoolCapacity : Option ResourceUnitsPatch := none
@@ -424,6 +426,7 @@ inductive Intent where
       (binding : Binding)
   | Deliver
       (effectId : String)
+      (effectKey : String)
       (batchId : String)
       (scopeId : String)
       (classId : String)
@@ -439,6 +442,7 @@ inductive Intent where
       (attemptNumber : Nat)
   | Compensate
       (compensationId : String)
+      (effectKey : String)
       (originalEffectId : String)
       (recipientId : String)
       (supportsCas : Bool)
@@ -446,14 +450,14 @@ inductive Intent where
   deriving Repr, BEq, DecidableEq
 
 def Intent.isDeliver : Intent → Bool
-  | .Deliver _ _ _ _ _ _ _ _ _ _ => true
+  | .Deliver _ _ _ _ _ _ _ _ _ _ _ => true
   | _ => false
 
 def Intent.sortKey : Intent → String
   | .Verify vid _ _ _ _ _ => "0:" ++ vid
-  | .Deliver eid _ _ _ _ _ _ _ _ _ => "1:" ++ eid
+  | .Deliver eid _ _ _ _ _ _ _ _ _ _ => "1:" ++ eid
   | .Reconcile eid _ _ => "2:" ++ eid
-  | .Compensate cid _ _ _ _ => "3:" ++ cid
+  | .Compensate cid _ _ _ _ _ => "3:" ++ cid
 
 structure Decision where
   code : DecisionCode
@@ -469,7 +473,6 @@ structure BudgetCounters where
   deriving Repr, BEq, DecidableEq
 
 structure KernelMetrics where
-  idempotentReplays : Nat
   redactedSecretsTotal : Nat
   rejectedCount : Nat
   orphanVerdicts : Nat
@@ -582,6 +585,7 @@ structure LogEntry where
   serverSeq : Nat
   opId : String
   payloadHash : String
+  envelopeHash : String
   timestampMs : Int
   origin : Origin
   scopeId : String
@@ -596,6 +600,12 @@ structure LogEntry where
   prevEntryHash : String
   entryHash : String
   undoReport : Option UndoReport := none
+  deriving Repr, BEq, DecidableEq
+
+/-- The first use of an effect key of one recipient. -/
+structure EffectKeyRecord where
+  effectId : String
+  payloadHash : String
   deriving Repr, BEq, DecidableEq
 
 structure OpIndexRecord where

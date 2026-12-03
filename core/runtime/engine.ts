@@ -1,5 +1,6 @@
 import {
   HASH_ALG,
+  SCHEMA_VERSION,
   computeStateHash,
   createInitialState,
   hashCanonical,
@@ -56,6 +57,8 @@ export interface RuntimeMetrics {
   readonly agentDispatches: number;
   readonly aggregatedHaltDrops: number;
   readonly offloadedBlobs: number;
+  /** Requests answered from the record of an earlier one. Counted since this process started. */
+  readonly idempotentReplays: number;
 }
 
 /**
@@ -85,6 +88,7 @@ export class CertalRuntime {
     agentDispatches: 0,
     aggregatedHaltDrops: 0,
     offloadedBlobs: 0,
+    idempotentReplays: 0,
   };
 
   constructor(options: CertalRuntimeOptions) {
@@ -92,6 +96,7 @@ export class CertalRuntime {
     this.hooks = {
       ...options.hooks,
       lookupOpId: (opId: string) => this.store.lookupOpId(opId),
+      lookupEffectKey: (recipientId: string, effectKey: string) => this.store.lookupEffectKey(recipientId, effectKey),
       isApprovalSpent: (approvalId: string) => this.store.isApprovalSpent(approvalId),
       lookupClusterOutcome: (toolId: string, clusterId: string) =>
         this.store.lookupClusterOutcome(toolId, clusterId),
@@ -184,7 +189,7 @@ export class CertalRuntime {
 
   saveCheckpoint(): CheckpointSnapshot {
     const snapshot: CheckpointSnapshot = {
-      schemaVersion: 1,
+      schemaVersion: SCHEMA_VERSION,
       hashAlg: HASH_ALG,
       serverSeq: this.state.serverSeq,
       stateHash: computeStateHash(this.state),
@@ -393,6 +398,9 @@ export class CertalRuntime {
       if (cleanEnvelope.nowMs > this.lastPersistedNowMs) {
         this.lastPersistedNowMs = cleanEnvelope.nowMs;
       }
+    }
+    if (result.idempotentReplay) {
+      this.metrics = { ...this.metrics, idempotentReplays: this.metrics.idempotentReplays + 1 };
     }
     this.state = result.state;
     return result;

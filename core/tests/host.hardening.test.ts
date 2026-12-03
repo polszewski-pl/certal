@@ -136,7 +136,7 @@ test('preflight: a slow command does not hold the event loop', async () => {
       none: { reversibility: 'IRREVERSIBLE' as const, supportsCas: false },
     };
     const check = createCommandPreflight(tools, dir, 5000);
-    const record = (toolId: string): OutboxRecord => ({ effectId: 'e', effectKind: 'Deliver', batchId: 'b', scopeId: 's', classId: 'c', recipientId: toolId, supportsCas: false, payloadJson: '{}', scopeHash: null, approvalExpiresAtMs: null, status: 'INTENT' as OutboxRecord['status'], attempts: 0, nextRetryAtMs: 0, updatedAtMs: 0 });
+    const record = (toolId: string): OutboxRecord => ({ effectId: 'e', effectKey: 'k', effectKind: 'Deliver', batchId: 'b', scopeId: 's', classId: 'c', recipientId: toolId, supportsCas: false, payloadJson: '{}', scopeHash: null, approvalExpiresAtMs: null, status: 'INTENT' as OutboxRecord['status'], attempts: 0, nextRetryAtMs: 0, updatedAtMs: 0 });
     const state = {} as never;
 
     let ticks = 0;

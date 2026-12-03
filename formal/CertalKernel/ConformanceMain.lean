@@ -232,6 +232,7 @@ def dPolicy (j : Json) : D PolicyConfig := do
     maxCostMicroUnits := ← nat j "maxCostMicroUnits"
     maxReconcileAttempts := ← nat j "maxReconcileAttempts"
     undoWindowTtlMs := ← int j "undoWindowTtlMs"
+    autoPinTtlMs := ← int j "autoPinTtlMs"
     defaultLeaseTtlMs := ← int j "defaultLeaseTtlMs"
     maxConcurrentPerScope := ← nat j "maxConcurrentPerScope"
     resourcePoolCapacity := ← enumFld j "resourcePoolCapacity" dUnits
@@ -263,6 +264,7 @@ def dPolicyPatch (j : Json) : D PolicyPatch := do
     maxCostMicroUnits := ← optInt j "maxCostMicroUnits"
     maxReconcileAttempts := ← optInt j "maxReconcileAttempts"
     undoWindowTtlMs := ← optInt j "undoWindowTtlMs"
+    autoPinTtlMs := ← optInt j "autoPinTtlMs"
     defaultLeaseTtlMs := ← optInt j "defaultLeaseTtlMs"
     maxConcurrentPerScope := ← optInt j "maxConcurrentPerScope"
     resourcePoolCapacity := ← optWith j "resourcePoolCapacity" dUnitsPatch
@@ -401,13 +403,13 @@ def dIntent (j : Json) : D Intent := do
       pure (.Verify (← str j "verifyId") (← str j "attemptId") (← enumFld j "stage" dStage)
         (← nat j "budgetCpuMs") (← bool j "requireNearMiss") (← enumFld j "binding" dBinding))
   | "Deliver" =>
-      pure (.Deliver (← str j "effectId") (← str j "batchId") (← str j "scopeId") (← str j "classId")
+      pure (.Deliver (← str j "effectId") (← str j "effectKey") (← str j "batchId") (← str j "scopeId") (← str j "classId")
         (← str j "recipientId") (← bool j "supportsCas") (← enumFld j "binding" dBinding)
         (← str j "postCommitScopeHash") (← optInt j "approvalExpiresAtMs") (← str j "payload"))
   | "Reconcile" =>
       pure (.Reconcile (← str j "effectId") (← str j "recipientId") (← nat j "attemptNumber"))
   | "Compensate" =>
-      pure (.Compensate (← str j "compensationId") (← str j "originalEffectId") (← str j "recipientId")
+      pure (.Compensate (← str j "compensationId") (← str j "effectKey") (← str j "originalEffectId") (← str j "recipientId")
         (← bool j "supportsCas") (← optStr j "inversePayload"))
   | other => .error ("unknown intent kind: " ++ other)
 
@@ -425,7 +427,6 @@ def dBudgets (j : Json) : D BudgetCounters := do
 
 def dMetrics (j : Json) : D KernelMetrics := do
   pure {
-    idempotentReplays := ← nat j "idempotentReplays"
     redactedSecretsTotal := ← nat j "redactedSecretsTotal"
     rejectedCount := ← nat j "rejectedCount"
     orphanVerdicts := ← nat j "orphanVerdicts"
@@ -448,6 +449,7 @@ def dLogEntry (j : Json) : D LogEntry := do
     serverSeq := ← nat j "serverSeq"
     opId := ← str j "opId"
     payloadHash := ← str j "payloadHash"
+    envelopeHash := ← str j "envelopeHash"
     timestampMs := ← int j "timestampMs"
     origin := ← enumFld j "origin" dOrigin
     scopeId := ← str j "scopeId"
@@ -596,9 +598,12 @@ structure OracleTables where
   scopePost : List ScopeEntry
   diffHash : String
   payloadHash : String
+  envelopeHash : String
   policyHash : String
   entryHash : String
   effectIds : List EffectIdEntry
+  effectPayloadHashes : List (String × String)
+  effectKeys : List (String × String × EffectKeyRecord)
   compEffectIds : List (String × String)
   verifyIds : List VerifyIdEntry
   verifySig : List (ApprovalToken × Bool)
@@ -616,7 +621,11 @@ def dOracleTables (j : Json) : D OracleTables := do
     scopePost := ← arr j "scopePost" dScopeEntry
     diffHash := ← str j "diffHash"
     payloadHash := ← str j "payloadHash"
+    envelopeHash := ← str j "envelopeHash"
     policyHash := ← str j "policyHash"
+    effectPayloadHashes := ← arr j "effectPayloadHashes" (fun e => do pure (← str e "payload", ← str e "hash"))
+    effectKeys := ← arr j "effectKeys" (fun e => do
+      pure (← str e "recipientId", ← str e "effectKey", { effectId := ← str e "effectId", payloadHash := ← str e "payloadHash" }))
     entryHash := ← str j "entryHash"
     effectIds := ← arr j "effectIds" (fun e => do
       pure { batchId := ← str e "batchId", opIndex := ← nat e "opIndex", effectKey := ← str e "effectKey", id := ← str e "id" })
@@ -652,6 +661,11 @@ def mkOracle (pre : KernelState) (t : OracleTables) : KernelOracle :=
       | none => "MISSING_SCOPE_HASH:" ++ scopeId ++ ":" ++ classId
     diffHash := fun _ => t.diffHash
     payloadHash := fun _ => t.payloadHash
+    envelopeHash := fun _ => t.envelopeHash
+    effectPayloadHash := fun payload =>
+      match t.effectPayloadHashes.find? (fun e => e.1 == payload) with
+      | some e => e.2
+      | none => "MISSING_EFFECT_PAYLOAD_HASH:" ++ payload
     policyHash := fun _ => t.policyHash
     entryHash := fun _ => t.entryHash
     effectId := fun batchId opIndex effectKey =>
@@ -672,6 +686,10 @@ def mkOracle (pre : KernelState) (t : OracleTables) : KernelOracle :=
       | some e => e.2
       | none => false
     lookupOpId := fun opId => t.opIndex.find? (fun r => r.opId == opId)
+    lookupEffectKey := fun recipientId effectKey =>
+      match t.effectKeys.find? (fun e => e.1 == recipientId && e.2.1 == effectKey) with
+      | some e => some e.2.2
+      | none => none
     isApprovalSpent := fun approvalId => t.spentApprovals.contains approvalId
     lookupClusterOutcome := fun toolId clusterId =>
       match t.clusterOutcomes.find? (fun e => e.1 == toolId && e.2.1 == clusterId) with

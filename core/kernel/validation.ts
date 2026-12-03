@@ -77,8 +77,9 @@ export function validateEnvelopeShape(envelope: EventEnvelope): string | null {
   const ev = envelope.event;
   if (!ev || typeof ev !== 'object' || !isNonEmptyString(ev.kind)) return 'SCHEMA_INVALID';
 
+  // The whole envelope is hashed into the log entry, so a value without a canonical form is refused anywhere in it.
   try {
-    jcs(ev);
+    jcs(envelope);
   } catch (err) {
     const msg = err instanceof Error ? err.message : '';
     if (msg.startsWith('FLOAT_NOT_ALLOWED_IN_HASH')) return 'FLOAT_NOT_ALLOWED';
@@ -234,6 +235,7 @@ export function validatePolicyBounds(policy: Partial<PolicyConfig>): string | nu
   if (policy.maxCostMicroUnits !== undefined && !isNonNegSafeInt(policy.maxCostMicroUnits)) return 'INVALID_POLICY_BOUNDS';
   if (policy.maxReconcileAttempts !== undefined && !isPosSafeInt(policy.maxReconcileAttempts)) return 'INVALID_POLICY_BOUNDS';
   if (policy.undoWindowTtlMs !== undefined && !isNonNegSafeInt(policy.undoWindowTtlMs)) return 'INVALID_POLICY_BOUNDS';
+  if (policy.autoPinTtlMs !== undefined && !isPosSafeInt(policy.autoPinTtlMs)) return 'INVALID_POLICY_BOUNDS';
   if (policy.defaultLeaseTtlMs !== undefined && !isPosSafeInt(policy.defaultLeaseTtlMs)) return 'INVALID_POLICY_BOUNDS';
   if (policy.maxConcurrentPerScope !== undefined && !isPosSafeInt(policy.maxConcurrentPerScope)) return 'INVALID_POLICY_BOUNDS';
   if (policy.minImprovementMicroUnits !== undefined && !isNonNegSafeInt(policy.minImprovementMicroUnits)) return 'INVALID_POLICY_BOUNDS';

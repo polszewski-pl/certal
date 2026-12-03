@@ -10,7 +10,7 @@ Lean 4 model of the decision kernel in [`core/kernel/`](../core/kernel/index.ts)
 | [Oracle.lean](CertalKernel/Oracle.lean) | `KernelOracle`: hashes, identifiers and hooks that the model does not compute itself |
 | [Common.lean](CertalKernel/Common.lean), [Validation.lean](CertalKernel/Validation.lean), [Leases.lean](CertalKernel/Leases.lean), [Witness.lean](CertalKernel/Witness.lean), [Effects.lean](CertalKernel/Effects.lean), [Undo.lean](CertalKernel/Undo.lean) | Counterparts of the kernel modules with the same names |
 | [Step.lean](CertalKernel/Step.lean) | Transition function `step state envelope oracle` |
-| [Challenge.lean](CertalKernel/Challenge.lean) | Statements of `T01`–`T24`, `R01` and `V01`–`V04`. Read this file to see exactly what is proven. |
+| [Challenge.lean](CertalKernel/Challenge.lean) | Statements of `T01`–`T27`, `R01` and `V01`–`V04`. Read this file to see exactly what is proven. |
 | [Proofs.lean](CertalKernel/Proofs.lean) | Proofs of the 29 statements in `Challenge.lean` |
 | [Inductive.lean](CertalKernel/Inductive.lean) | `Reachable`, `ghostTrace` and the trace theorems `I01`–`I05` with their proofs |
 | [PrintAxioms.lean](CertalKernel/PrintAxioms.lean) | Axiom audit of every theorem |
@@ -24,12 +24,15 @@ Every theorem depends only on `propext`, `Classical.choice` and `Quot.sound`. Th
 |---|---|
 | `T01` | Only a human `HumanReset` leaves `HALTED`. Every other event keeps it. |
 | `T02` | A clock that goes back gives `REJECT` with `CLOCK_REGRESSION`. Slots, task status, epoch, batches and effects stay unchanged. |
-| `T03` | A repeated `opId` with the same payload hash is an idempotent replay: no log entry, no intents, no state change. |
+| `T03` | A repeated `opId` with the same payload hash is an idempotent replay: no log entry, no intents, and the state after the step is the state before it, in every field. |
 | `T04` | The same `opId` with another payload ends in `REJECT` or `HALT`, with `applied = false`. |
 | `T05` | An allowed `FinalizeBatch` implies a verified attempt, a fresh scope epoch, a matching scope hash, operations inside the leased class and consistent base revisions. |
 | `T06` | A verdict that does not match the pending verification is rejected as `ORPHAN_VERDICT`. |
 | `T16` | An accepted human edit is allowed, raises the global epoch by one, and leaves no lease that matches the edited scope and class. |
 | `T23`, `T24` | An accepted human edit does not change the epoch of another scope and raises the epoch of its own scope by one. |
+| `T25` | A `FinalizeBatch` of an attempt with an operation whose effect key the state already holds for the same recipient is not allowed. The held effect may be in any state. A compensation has a key of its own and does not count. |
+| `T26` | After an accepted human edit the state holds a timed pin on the edited scope and class whose end is the time of the event plus `autoPinTtlMs` of the event or, without it, of the policy. |
+| `T27` | An applied `OriginUndo` of a batch that has a delivered, non-compensating effect returns an undo report whose compensation mode is not `NONE`, whatever reversibility the batch declared. |
 | `R01` | `HALTED` holds along any sequence of events without a human `HumanReset`. |
 | `I01` | Every finalize that a trace allows had a verified attempt, opened in the current epoch of its scope and bound to the current scope hash. |
 | `I02` | Every allowed finalize with an irreversible operation had a valid, unspent approval and recorded it as spent. The approval does not pass again in the next step. At a later step it does not pass while it is in the kernel window or the oracle reports it as spent. With the autonomy ladder on, a finalize in tier `SHADOW` or `APPROVAL` without an approval does not pass. |
@@ -50,8 +53,10 @@ These limits decide what the proofs and the conformance check actually cover.
 4. Natural numbers. `Nat` fields cannot be negative. The kernel rejects a negative `extraAttempts`, `extraCpuMs`, `extraCostMicroUnits`, `budgetCpuMs` or `costEstimateMicroUnits` as `SCHEMA_INVALID`, and a vector with such a value carries `hasValidEnvelopeShape = false`.
 5. Records and lists. `slots`, `scopeEpochs` and `toolClusterStats` are records in TypeScript and lists of pairs in Lean. The conformance check compares them after sorting by key. Every other list is compared in order.
 6. One constant differs. `EMPTY_SNAPSHOT_HASH` is the string `empty_snapshot_v1` in Lean and a SHA-256 hash in TypeScript. The exporter substitutes this one value in `logEntry.inputSnapshotHash`.
-7. Traces use one oracle. `T01`–`T24` describe a single step. `R01` and `I01`–`I05` hold along traces of any length, but the oracle is one fixed value for the whole trace. The kernel keeps a bounded window of spent approvals, so `I02` needs the oracle to report older approvals as spent. `I04` covers `EffectTransition` only: `FinalizeBatch` and `OriginUndo` emit `Deliver` for effect ids that the oracle issues, and the model does not prove that these ids are new. `I03` leaves out the events that the kernel still processes in `HALTED` from a human or the system: `HumanReset`, `OriginUndo`, `ExpireUndoWindow`, `EffectTransition` and a human `PolicyUpdated`. There is no proof of monotonic `serverSeq`.
+7. Traces use one oracle. `T01`–`T27` describe a single step. `R01` and `I01`–`I05` hold along traces of any length, but the oracle is one fixed value for the whole trace. The kernel keeps a bounded window of spent approvals, so `I02` needs the oracle to report older approvals as spent. `I04` covers `EffectTransition` only: `FinalizeBatch` and `OriginUndo` emit `Deliver` for effect ids that the oracle issues, and the model does not prove that these ids are new. `I03` leaves out the events that the kernel still processes in `HALTED` from a human or the system: `HumanReset`, `OriginUndo`, `ExpireUndoWindow`, `EffectTransition` and a human `PolicyUpdated`. There is no proof of monotonic `serverSeq`.
 8. No theorem covers the undo conflict rule (compensation goes to the operator when a field was skipped). Tests and conformance vectors check it.
+9. `T25` speaks about an effect that the state holds. The state keeps a bounded list of effects, and beyond it the kernel asks the index of the store, which the model sees as the oracle (`lookupEffectKey`). `T25` covers `FinalizeBatch`. The same check at `SubmitBatch`, the comparison of payloads and the refusal of a key used twice in one batch are covered by tests and conformance vectors.
+10. The envelope hash of a log entry comes from the oracle (`envelopeHash`). That the hash covers every field of the stored envelope is a property of the TypeScript code and of its tests.
 
 ## Conformance check
 
@@ -83,10 +88,10 @@ The script uses a local `lake` when it finds one. Otherwise it runs Docker with 
 |---|---|---|
 | 1 | Forbidden tokens in `.lean` files, after comments and strings are removed: `sorry`, `admit`, `sorryAx`, `native_decide`, `axiom`, `unsafe`, `partial`, `implemented_by`, `extern`, `opaque` | Any token is found |
 | 2 | `lake clean` and `lake build`, timed | The build does not succeed |
-| 3 | `PrintAxioms.lean` for 34 theorems | A theorem is missing, or it uses an axiom outside the three allowed |
+| 3 | `PrintAxioms.lean` for 37 theorems | A theorem is missing, or it uses an axiom outside the three allowed |
 | 4 | Vector export and `certal_conformance` | `failed` is not 0, there are fewer than 5,000 vectors, or an event kind has no vector |
 | 5 | A vector with a deliberately changed expected `failStreak` | The binary does not report exactly one mismatch |
-| 6 | Three model mutations in a working copy: another reason for a clock regression, `PAUSED` in place of `HALTED` in `recordFailStreak`, and a human edit that does not raise its scope epoch | The proofs still build |
+| 6 | Six model mutations in a working copy: another reason for a clock regression, `PAUSED` in place of `HALTED` in `recordFailStreak`, a human edit that does not raise its scope epoch, a repeated request that changes the state, a pin of a human edit without an end, and an effect key that is not looked up | The proofs still build |
 
 The script removes its working directory `.tmp-formal/` at the end, also after a failure.
 

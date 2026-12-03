@@ -25,6 +25,7 @@ export const DEFAULT_POLICY: PolicyConfig = {
   maxCostMicroUnits: 10_000_000,
   maxReconcileAttempts: 3,
   undoWindowTtlMs: 3_600_000,
+  autoPinTtlMs: 600_000,
   defaultLeaseTtlMs: 30_000,
   maxConcurrentPerScope: 4,
   resourcePoolCapacity: {
@@ -41,6 +42,9 @@ export const DEFAULT_POLICY: PolicyConfig = {
   maxEventBytes: 65_536,
   requiredWitnessStages: ['L0', 'L1', 'L2', 'L3'],
 };
+
+/** Version of the state, of a log entry and of a checkpoint. One number for the three: they change together. */
+export const SCHEMA_VERSION = 2;
 
 export const GENESIS_HASH = '0'.repeat(64);
 export const EMPTY_SNAPSHOT_HASH = hashCanonical('empty_snapshot', 1, null);
@@ -173,11 +177,12 @@ export function commitEntry(
   const nextSeq = prevState.serverSeq + 1;
   const scopeHash = computeScopeHash(nextStateDraft, scopeId, classId, envelope.nowMs);
   const entryWithoutHash = {
-    schemaVersion: 1,
+    schemaVersion: SCHEMA_VERSION,
     hashAlg: HASH_ALG,
     serverSeq: nextSeq,
     opId: envelope.opId,
     payloadHash,
+    envelopeHash: hashCanonical('envelope', 1, envelope),
     timestampMs: envelope.nowMs,
     origin: envelope.auth.origin,
     scopeId,
@@ -192,7 +197,7 @@ export function commitEntry(
     prevEntryHash: prevState.lastEntryHash,
     ...(undoReport !== undefined ? { undoReport } : {}),
   };
-  const entryHash = hashCanonical('log_entry', 1, entryWithoutHash);
+  const entryHash = hashCanonical('log_entry', SCHEMA_VERSION, entryWithoutHash);
   const logEntry: LogEntry = {
     ...entryWithoutHash,
     entryHash,

@@ -182,8 +182,8 @@ export function handleOriginUndo(
   // compensation. The event's policy decides: abort, hand the case to the operator, or force it.
   const policy = ev.compensationPolicy ?? 'COMPENSATE_ONLY_IF_ALL_REVERTED';
   const hasConflict = skippedConflicts.length > 0;
+  // A delivered effect counts whatever the batch declared: the recipient holds it either way.
   const hasCompensableEffect =
-    batch.reversibility === 'COMPENSABLE' &&
     prevState.effects.some((e) => e.batchId === batch.batchId && !e.compensating && e.status === 'APPLIED');
   const conflictReport: UndoReport = {
     batchId: batch.batchId,
@@ -209,7 +209,10 @@ export function handleOriginUndo(
   let compMode: UndoReport['compensationMode'] = 'NONE';
   let needsManual = false;
 
-  if (batch.reversibility === 'COMPENSABLE') {
+  // Every delivered effect of the batch is compensated or handed to the operator. A batch that was
+  // declared REVERSIBLE gets no pass: an undo that left its effect in place would report a success
+  // while the recipient keeps the value.
+  {
     const batchEffects = prevState.effects
       .filter((e) => e.batchId === batch.batchId && !e.compensating && e.status === 'APPLIED')
       .sort((a, b) => b.orderIndex - a.orderIndex);
@@ -246,6 +249,7 @@ export function handleOriginUndo(
         compIntents.push({
           kind: 'Compensate',
           compensationId: compId,
+          effectKey: `${eff.effectKey}/undo`,
           originalEffectId: eff.effectId,
           recipientId: eff.recipientId,
           supportsCas: eff.supportsCas,

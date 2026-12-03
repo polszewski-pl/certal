@@ -24,6 +24,9 @@ import CertalKernel.Inductive
 #print axioms CertalKernel.T22
 #print axioms CertalKernel.T23
 #print axioms CertalKernel.T24
+#print axioms CertalKernel.T25
+#print axioms CertalKernel.T26
+#print axioms CertalKernel.T27
 #print axioms CertalKernel.R01
 #print axioms CertalKernel.I01
 #print axioms CertalKernel.I02

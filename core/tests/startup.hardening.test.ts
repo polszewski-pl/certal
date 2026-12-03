@@ -209,7 +209,7 @@ test('certal verify: a repeated request, which leaves no log entry, does not fai
     const entries = host.runtime.getState().serverSeq;
     assert.equal((await host.operatorCommand('grant', { token })).reason, 'APPROVAL_GRANTED');
     assert.equal(host.runtime.getState().serverSeq, entries);
-    assert.equal(host.runtime.getState().metrics.idempotentReplays, 1);
+    assert.equal(host.runtime.getMetrics().idempotentReplays, 1);
     host.close();
 
     const audit = await cli(['verify', '--offline', dbPath, '--agent']);

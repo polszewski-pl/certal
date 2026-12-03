@@ -190,7 +190,9 @@ function outcomeOf(result: CommandResult): DeliveryAdapterOutcome {
 function recordInput(record: OutboxRecord): unknown {
   let payload: unknown = null;
   try { payload = JSON.parse(record.payloadJson); } catch { payload = record.payloadJson; }
-  return { effectId: record.effectId, effectKind: record.effectKind, batchId: record.batchId, scopeId: record.scopeId, classId: record.classId, toolId: record.recipientId, payload };
+  // `effectKey` is the key that the agent gave. It names one delivery, so a command can pass it to the
+  // recipient as an idempotency key. A compensation has the key of its effect with the suffix `/undo` or `/comp`.
+  return { effectId: record.effectId, effectKey: record.effectKey, effectKind: record.effectKind, batchId: record.batchId, scopeId: record.scopeId, classId: record.classId, toolId: record.recipientId, payload };
 }
 
 /**

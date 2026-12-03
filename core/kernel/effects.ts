@@ -7,14 +7,57 @@ import {
 } from './common.ts';
 import { hashCanonical } from './jcs.ts';
 import type {
+  DeterministicHooks,
   EffectRecord,
   EffectStatus,
   EventEnvelope,
   Intent,
   KernelEvent,
   KernelState,
+  StateOp,
   StepResult,
 } from './types.ts';
+
+/** Identity of what an effect sends. Two uses of one effect key are the same delivery only with the same hash. */
+export function computeEffectPayloadHash(actionPayload: unknown): string {
+  return hashCanonical('effect_payload', 1, actionPayload ?? null);
+}
+
+/**
+ * An effect key of one recipient names one delivery, for good. Returns the reason to refuse a batch
+ * whose effects break that rule, or null.
+ *
+ * - DUPLICATE_EFFECT_KEY: two operations of the batch use the same key for the same recipient.
+ * - EFFECT_KEY_CONFLICT: the key was used before with another payload.
+ * - EFFECT_KEY_ALREADY_USED: the key was used before with this payload. The first delivery stands,
+ *   whatever its outcome, and nothing is sent again. A new delivery needs a new key.
+ */
+export function effectKeyProblem(
+  state: KernelState,
+  ops: readonly StateOp[],
+  hooks?: DeterministicHooks,
+): 'DUPLICATE_EFFECT_KEY' | 'EFFECT_KEY_CONFLICT' | 'EFFECT_KEY_ALREADY_USED' | null {
+  const seen = new Set<string>();
+  for (const op of ops) {
+    if (!op.externalEffect) continue;
+    const id = `${op.externalEffect.recipientId}\0${op.externalEffect.effectKey}`;
+    if (seen.has(id)) return 'DUPLICATE_EFFECT_KEY';
+    seen.add(id);
+  }
+  for (const op of ops) {
+    const effect = op.externalEffect;
+    if (!effect) continue;
+    const held = state.effects.find(
+      (e) => !e.compensating && e.recipientId === effect.recipientId && e.effectKey === effect.effectKey,
+    );
+    const usedHash = held
+      ? computeEffectPayloadHash(held.actionPayload)
+      : (hooks?.lookupEffectKey?.(effect.recipientId, effect.effectKey)?.payloadHash ?? null);
+    if (usedHash === null) continue;
+    return usedHash === computeEffectPayloadHash(effect.actionPayload) ? 'EFFECT_KEY_ALREADY_USED' : 'EFFECT_KEY_CONFLICT';
+  }
+  return null;
+}
 
 export function handleEffectTransition(
   prevState: KernelState,
@@ -354,6 +397,7 @@ export function handleEffectTransition(
         compIntents.push({
           kind: 'Compensate',
           compensationId: compId,
+          effectKey: compRec.effectKey,
           originalEffectId: prevEff.effectId,
           recipientId: prevEff.recipientId,
           supportsCas: prevEff.supportsCas,

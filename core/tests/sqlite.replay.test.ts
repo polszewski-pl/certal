@@ -7,8 +7,8 @@ import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { InMemoryReferenceAdapter } from '../adapters/index.ts';
-import { computeScopeHash, hashCanonical, pendingVerifyEpoch } from '../kernel/index.ts';
-import { InMemoryStore, SQLiteStore, CertalRuntime } from '../runtime/index.ts';
+import { computeEffectPayloadHash, computeScopeHash, computeStateHash, hashCanonical, pendingVerifyEpoch } from '../kernel/index.ts';
+import { InMemoryStore, SQLiteStore, CertalRuntime, replayFromStore } from '../runtime/index.ts';
 
 test('SQLiteStore WAL: no secrets in envelope_json, buffered per-field offload, crash-window recovery and replay from a checkpoint', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'certal-sqlite-'));
@@ -398,6 +398,64 @@ test('SQLiteStore WAL: no secrets in envelope_json, buffered per-field offload, 
   }
 });
 
+test('the live state is the state that the log gives, also after repeated requests with redacted secrets', async () => {
+  const human = { origin: { kind: 'Human' as const, actorId: 'pawel' }, roles: ['operator'], authMethod: 'session' };
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'certal-derived-'));
+  let open: { close(): void } | null = null;
+  try {
+    for (const kind of ['memory', 'sqlite'] as const) {
+      const dbPath = path.join(tmp, 'certal.db');
+      let store = kind === 'memory' ? new InMemoryStore() : new SQLiteStore(dbPath);
+      open = store;
+      let now = 1000;
+      let rt = new CertalRuntime({ store, clock: () => (now += 7) });
+      // The same scenario many times: one pass can hide a counter that drifts only on some orders of events.
+      for (let round = 0; round < 25; round += 1) {
+        const event = {
+          kind: 'HumanEdit' as const,
+          scopeId: 's1',
+          classId: 'style',
+          objectId: `card-${round % 4}`,
+          field: 'note',
+          value: { apiKey: 'sk-live-0123456789abcdef0123456789abcdef', round },
+        };
+        const first = await rt.submit(`edit-${round}`, human, event);
+        assert.equal(first.decision.code, 'ALLOW');
+        for (let repeat = 0; repeat <= round % 3; repeat += 1) {
+          const again = await rt.submit(`edit-${round}`, human, event);
+          assert.equal(again.idempotentReplay, true);
+          assert.equal(again.logEntry, null);
+        }
+        if (round % 5 === 0) rt.saveCheckpoint();
+        const audited = replayFromStore(store, undefined, { fromGenesis: true, audit: true });
+        assert.equal(audited.stateHash, rt.getStateHash(), `${kind}: round ${round}`);
+        assert.equal(store.replay().stateHash, rt.getStateHash(), `${kind}: round ${round}, from the checkpoint`);
+        if (kind === 'sqlite' && round % 6 === 5) {
+          // A restart in the middle: the state after the restart is the state before it.
+          const before = rt.getStateHash();
+          store.close();
+          store = new SQLiteStore(dbPath);
+          open = store;
+          rt = new CertalRuntime({ store, clock: () => (now += 7) });
+          assert.equal(rt.getStateHash(), before, `round ${round}, after a restart`);
+        }
+      }
+      assert.ok(rt.getState().metrics.redactedSecretsTotal >= 25);
+      assert.ok(rt.getMetrics().idempotentReplays >= 1);
+      // A stored snapshot that differs from the replayed state in one field is found, whatever the field.
+      const taken = rt.saveCheckpoint();
+      const forged = { ...taken.state, epoch: taken.state.epoch + 1 };
+      store.saveCheckpoint({ ...taken, state: forged, stateHash: computeStateHash(forged) });
+      assert.throws(() => replayFromStore(store, undefined, { fromGenesis: true, audit: true }), /CHECKPOINT_STATE_MISMATCH/, kind);
+      store.close();
+      open = null;
+    }
+  } finally {
+    open?.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 test('the starting policy is the first log entry, and a replay without overrides rebuilds the same state', async () => {
   const human = { origin: { kind: 'Human' as const, actorId: 'pawel' }, roles: ['operator'], authMethod: 'session' };
   const overrides = { maxFailStreak: 7, requiredWitnessStages: ['L0' as const], enforceAutonomyLadder: false };
@@ -446,4 +504,106 @@ test('the starting policy is the first log entry, and a replay without overrides
   assert.equal(m2.getState().policy.maxFailStreak, 7);
   assert.equal(m2.getStateHash(), m1.getStateHash());
   assert.throws(() => new CertalRuntime({ store: mem, policyOverrides: { maxFailStreak: 9 } }), /GENESIS_POLICY_MISMATCH/);
+});
+
+test('the store keeps every effect key: a restart and an audit find it, and a retry is refused from the index', async () => {
+  const system = { origin: { kind: 'System' as const, actorId: 'oracle' }, roles: ['witness'], authMethod: 'internal' };
+  const agentOf = (attemptId: string) => ({ origin: { kind: 'Agent' as const, actorId: 'exec-1', taskId: 't1', attemptId }, roles: ['executor'], authMethod: 'sdk' });
+  const policy = { enforceAutonomyLadder: false, enforceApprovalSignature: false, requiredWitnessStages: ['L0' as const], maxAttempts: 1000 };
+  /** Runs one batch with one effect to the end of FinalizeBatch and returns the last decision. */
+  const batch = async (rt: CertalRuntime, attemptId: string, key: string, payload: unknown): Promise<string> => {
+    const auth = agentOf(attemptId);
+    const scopeHash = computeScopeHash(rt.getState(), 's1', 'style', rt.getNowMs());
+    await rt.submit(`${attemptId}:lease`, auth, { kind: 'AcquireLease', leaseId: `l-${attemptId}`, scopeId: 's1', classId: 'style', attemptId, units: { inferenceSlots: 1, witnessSlots: 1, mutationSlots: 1 } });
+    await rt.submit(`${attemptId}:open`, auth, { kind: 'OpenAttempt', attemptId, taskId: 't1', toolId: 'sdk', clusterId: 'c1', executorId: 'exec-1', scopeId: 's1', classId: 'style', expectedScopeHash: scopeHash });
+    const lease = rt.getState().leases.find((l) => l.leaseId === `l-${attemptId}`);
+    const slot = rt.getState().slots[`s1\0style\0${key}\0status`];
+    const submitted = await rt.submit(`${attemptId}:submit`, auth, {
+      kind: 'SubmitBatch', attemptId, executorId: 'exec-1', leaseId: `l-${attemptId}`, leaseEpoch: lease?.leaseEpoch ?? 0, expectedScopeHash: scopeHash,
+      ops: [{ opIndex: 0, objectId: key, classId: 'style', field: 'status', expectedBeforeRev: slot?.rev ?? 0, beforeValue: slot?.value ?? null, afterValue: 'sent', reversibility: 'REVERSIBLE', externalEffect: { effectKey: key, recipientId: 'erp', supportsCas: false, actionPayload: payload } }],
+      snapshot: { schemaVersion: 1, dataRef: 'mem://s', hash: hashCanonical('snap', 1, attemptId), capturedAtMs: 1, confidence: 'exact' },
+    });
+    if (submitted.decision.code !== 'ALLOW') {
+      await rt.submit(`${attemptId}:cancel`, auth, { kind: 'CancelAttempt', attemptId, reason: 'refused' });
+      return submitted.decision.reason;
+    }
+    const verify = submitted.intents.find((i) => i.kind === 'Verify');
+    assert.ok(verify && verify.kind === 'Verify');
+    await rt.submit(`${attemptId}:verdict`, system, { kind: 'WitnessVerdict', attemptId, verifyId: verify.verifyId, stage: verify.stage, epoch: pendingVerifyEpoch(rt.getState(), attemptId) ?? 0, scopeHash: verify.binding.scopeHash, inputSnapshotHash: verify.binding.inputSnapshotHash, verdict: 'PASS', cpuMs: 1, nearMissPassed: true });
+    return (await rt.submit(`${attemptId}:finalize`, auth, { kind: 'FinalizeBatch', attemptId })).decision.reason;
+  };
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'certal-keys-'));
+  const dbPath = path.join(tmp, 'certal.db');
+  let open: { close(): void } | null = null;
+  try {
+    for (const kind of ['memory', 'sqlite'] as const) {
+      let store = kind === 'memory' ? new InMemoryStore() : new SQLiteStore(dbPath);
+      open = store;
+      let now = 1000;
+      let rt = new CertalRuntime({ store, policyOverrides: policy, clock: () => (now += 5) });
+      assert.equal(await batch(rt, 'a1', 'pay-1', { amount: 1 }), 'BATCH_FINALIZED');
+      const effectId = rt.getState().effects[0]?.effectId;
+      assert.deepEqual(store.lookupEffectKey('erp', 'pay-1'), { effectId, payloadHash: computeEffectPayloadHash({ amount: 1 }) });
+      assert.equal(store.lookupEffectKey('erp', 'pay-2'), null);
+      assert.equal(store.lookupEffectKey('crm', 'pay-1'), null);
+      assert.equal(store.getOutboxRecord(effectId as string)?.effectKey, 'pay-1');
+
+      // The state keeps a bounded list of effects. After many more deliveries the first one is gone from it.
+      // The file store writes every entry to disk, so the long run uses the memory store. Both share the kernel.
+      for (let i = 0; i < (kind === 'memory' ? 258 : 0); i += 1) {
+        assert.equal(await batch(rt, `fill-${i}`, `fill-${i}`, { i }), 'BATCH_FINALIZED', `fill ${i}`);
+        const filled = rt.getState().effects.find((e) => e.effectKey === `fill-${i}`);
+        assert.ok(filled);
+        for (const outcome of ['IN_FLIGHT', 'APPLIED'] as const) {
+          await rt.submit(`fill-${i}:${outcome}`, system, { kind: 'EffectTransition', effectId: filled.effectId, outcome });
+        }
+        if (i === 0) {
+          for (const outcome of ['IN_FLIGHT', 'APPLIED'] as const) {
+            await rt.submit(`a1:${outcome}`, system, { kind: 'EffectTransition', effectId: effectId as string, outcome });
+          }
+          // Past the undo window the old batches may leave the state, and their effects with them.
+          now += 2 * 3_600_000;
+        }
+      }
+      assert.equal(rt.getState().effects.some((e) => e.effectKey === 'pay-1'), kind !== 'memory');
+      if (kind === 'sqlite') {
+        rt.saveCheckpoint();
+        store.close();
+        store = new SQLiteStore(dbPath);
+        open = store;
+        rt = new CertalRuntime({ store, clock: () => (now += 5) });
+        // The index is on disk: the store that was opened again still has the key.
+        assert.deepEqual(store.lookupEffectKey('erp', 'pay-1'), { effectId, payloadHash: computeEffectPayloadHash({ amount: 1 }) });
+      }
+      // In the memory run only the index of the store still knows the key. It refuses the retry and the changed payload.
+      assert.equal(await batch(rt, 'retry-same', 'pay-1', { amount: 1 }), 'EFFECT_KEY_ALREADY_USED');
+      assert.equal(await batch(rt, 'retry-changed', 'pay-1', { amount: 2 }), 'EFFECT_KEY_CONFLICT');
+      assert.equal(await batch(rt, 'fresh', 'pay-2', { amount: 1 }), 'BATCH_FINALIZED');
+
+      // A replay from the first entry and a replay from the checkpoint give the live state, with the same refusals.
+      const audited = replayFromStore(store, undefined, { fromGenesis: true, audit: true });
+      assert.equal(audited.stateHash, rt.getStateHash());
+      assert.equal(store.replay().stateHash, rt.getStateHash());
+      store.close();
+      open = null;
+    }
+
+    // The audit compares the index with the log: a missing key and a changed one are both found.
+    for (const sql of ["DELETE FROM effect_keys WHERE effect_key = 'pay-1'", "UPDATE effect_keys SET payload_hash = 'x' WHERE effect_key = 'pay-1'"]) {
+      const copy = path.join(tmp, 'tampered.db');
+      fs.copyFileSync(dbPath, copy);
+      const raw = new DatabaseSync(copy);
+      raw.exec(sql);
+      raw.close();
+      const tampered = new SQLiteStore(copy);
+      open = tampered;
+      assert.throws(() => replayFromStore(tampered, undefined, { fromGenesis: true, audit: true }), /INDEX_MISMATCH|REPLAY_ENTRY/, sql);
+      tampered.close();
+      open = null;
+    }
+  } finally {
+    open?.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });

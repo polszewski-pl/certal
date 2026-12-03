@@ -495,7 +495,7 @@ theorem T01 : T01_stmt := by
       | some rec =>
           dsimp only
           by_cases hph : (rec.payloadHash == o.payloadHash env.event) = true
-          · simp only [hph, ↓reduceIte]; exact redact_halted s env.dp1RedactedCount hs
+          · simp only [hph, ↓reduceIte]; exact hs
           · simp only [hph, Bool.false_eq_true, ↓reduceIte, commitEntry_taskStatus]
             exact recordFailStreak_halted _ _ (redact_halted s env.dp1RedactedCount hs)
       | none =>
@@ -666,6 +666,7 @@ theorem T05 : T05_stmt := by
               obtain ⟨_, hallow⟩ := ite_allow_elim commit_fail_ne_allow hallow
               obtain ⟨_, hallow⟩ := ite_allow_elim commit_conflict_ne_allow hallow
               obtain ⟨_, hallow⟩ := ite_allow_elim commit_fail_ne_allow hallow
+              obtain ⟨_, hallow⟩ := ite_allow_elim commit_reject_ne_allow hallow
               have hbase : checkOpsBaseConsistency s attempt.scopeId attempt.ops = true := by
                 split at hallow
                 · rename_i dec isPause heq
@@ -841,6 +842,7 @@ theorem T07 : T07_stmt := by
               obtain ⟨hNotHard, hallow⟩ := ite_allow_elim commit_fail_ne_allow hallow
               obtain ⟨hNotTemp, hallow⟩ := ite_allow_elim commit_conflict_ne_allow hallow
               obtain ⟨hNotShadow, hallow⟩ := ite_allow_elim commit_fail_ne_allow hallow
+              obtain ⟨hNotKey, hallow⟩ := ite_allow_elim commit_reject_ne_allow hallow
               refine ⟨attempt, hmem, haid, ?_⟩
               intro ⟨op, hopMem, hopIrrev⟩
               have hAny : attempt.ops.any (fun op => op.reversibility == Reversibility.IRREVERSIBLE) = true := by
@@ -881,7 +883,7 @@ theorem T07 : T07_stmt := by
                   refine ⟨appr, bind, rfl, hbind, hAttEq, hExpLe, hSpentNotOracle, hSpentNotList, hBindEq, hSigProp, ?_⟩
                   unfold step
                   simp only [hval, hlu, hclk, ↓reduceIte, hev, hNotHalt, hNotPause, hfind, hbind, hsnap,
-                    hNotVer, hNotOrig, hNotClass, hNotEpoch, hNotScope, hNotHard, hNotTemp, hNotShadow,
+                    hNotVer, hNotOrig, hNotClass, hNotEpoch, hNotScope, hNotHard, hNotTemp, hNotShadow, hNotKey,
                     hAny, Bool.true_or, Bool.or_true, Bool.not_true, Bool.false_eq_true, happ]
                   rcases hAppIdOk with rfl | ⟨aid, rfl, hne⟩
                   · simp only [Bool.false_eq_true, ↓reduceIte, hchk, hNotStaleBase, commitEntry_spentApprovals, appendSpentApproval]
@@ -955,6 +957,7 @@ theorem T08 : T08_stmt := by
                 refine ite_ne_allow_of_left commit_fail_ne_allow ?_
                 refine ite_ne_allow_of_left commit_conflict_ne_allow ?_
                 refine ite_ne_allow_of_left commit_fail_ne_allow ?_
+                refine ite_ne_allow_of_left commit_reject_ne_allow ?_
                 simp only [Option.isSome, Bool.or_true, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
                 cases happ : att.approval with
                 | none => simp [happ, commitEntry_decision]
@@ -1085,6 +1088,7 @@ theorem T10 : T10_stmt := by
               refine ite_ne_allow_of_left commit_fail_ne_allow ?_
               refine ite_ne_allow_of_left commit_conflict_ne_allow ?_
               refine ite_ne_allow_of_left commit_fail_ne_allow ?_
+              refine ite_ne_allow_of_left commit_reject_ne_allow ?_
               have hTierOr := (hnoapp att hmem haid).1
               have hNone := (hnoapp att hmem haid).2
               rcases hTierOr with hsh | hap
@@ -1726,6 +1730,204 @@ theorem T22 : T22_stmt := by
     simp [hbad, commitEntry_applied]
 
 -- =============================================================================
+-- T25–T27: effect keys, the pin of a human edit, undo of a delivered effect
+-- =============================================================================
+
+private theorem ite_ne_allow_of_pos {c : Prop} [Decidable c] {a b : StepResult}
+    (hc : c) (ha : a.decision.code ≠ .ALLOW) :
+    (if c then a else b).decision.code ≠ .ALLOW := by
+  simp [hc, ha]
+
+private theorem firstUsedEffectKey_of_held (s : KernelState) (o : KernelOracle) :
+    ∀ (ops : List StateOp), usesHeldEffectKey s ops → (firstUsedEffectKey s o ops).isSome = true
+  | [], h => by
+      obtain ⟨op, hop, _⟩ := h
+      cases hop
+  | op :: rest, h => by
+      simp only [firstUsedEffectKey]
+      cases hee : op.externalEffect with
+      | none =>
+          dsimp only
+          apply firstUsedEffectKey_of_held s o rest
+          obtain ⟨op', hop', ee, hee', hrest⟩ := h
+          rcases List.mem_cons.mp hop' with heq | hin
+          · subst heq; rw [hee] at hee'; cases hee'
+          · exact ⟨op', hin, ee, hee', hrest⟩
+      | some ee0 =>
+          dsimp only
+          cases hused : usedEffectPayloadHash s o ee0 with
+          | some used => dsimp only; split <;> rfl
+          | none =>
+              dsimp only
+              apply firstUsedEffectKey_of_held s o rest
+              obtain ⟨op', hop', ee, hee', held, hheld, hc, hr, hk⟩ := h
+              rcases List.mem_cons.mp hop' with heq | hin
+              · exfalso
+                subst heq
+                have hfindNone : s.effects.find? (fun e => !e.compensating && e.recipientId == ee0.recipientId && e.effectKey == ee0.effectKey) = none := by
+                  unfold usedEffectPayloadHash at hused
+                  split at hused
+                  · cases hused
+                  · assumption
+                have heeEq : ee = ee0 := by
+                  rw [hee] at hee'; exact (Option.some.inj hee').symm
+                subst heeEq
+                have hall := List.find?_eq_none.mp hfindNone held hheld
+                simp [hc, hr, hk] at hall
+              · exact ⟨op', hin, ee, hee', held, hheld, hc, hr, hk⟩
+
+private theorem effectKeyProblem_of_held (s : KernelState) (o : KernelOracle) (ops : List StateOp)
+    (h : usesHeldEffectKey s ops) : (effectKeyProblem s ops o).isSome = true := by
+  unfold effectKeyProblem
+  split
+  · rfl
+  · exact firstUsedEffectKey_of_held s o ops h
+
+theorem T25 : T25_stmt := by
+  intro s env o attemptId appIdOpt hlu hev hused
+  unfold step
+  cases hval : validateEnvelopeShape env with
+  | some _ => simp only [↓reduceIte]; decide
+  | none =>
+      dsimp only; rw [hlu]; dsimp only
+      by_cases hclk : env.nowMs < s.lastNowMs
+      · simp only [hclk, ↓reduceIte, commitEntry_decision]; decide
+      · simp only [hclk, ↓reduceIte, hev]
+        refine ite_ne_allow_of_left commit_halt_ne_allow ?_
+        refine ite_ne_allow_of_left commit_pause_ne_allow ?_
+        cases hf : s.activeAttempts.find? (fun x => x.attemptId == attemptId) with
+        | none => simp only [commitEntry_decision]; decide
+        | some att =>
+            have hmem := List.mem_of_find?_eq_some hf
+            have haid : att.attemptId = attemptId := by
+              have h := List.find?_some hf; simpa [BEq.beq] using h
+            have hkey : (effectKeyProblem s att.ops o).isSome = true :=
+              effectKeyProblem_of_held s o att.ops (hused att hmem haid)
+            dsimp only
+            cases att.binding <;> cases att.snapshot
+            · simp only [commitEntry_decision]; decide
+            · simp only [commitEntry_decision]; decide
+            · simp only [commitEntry_decision]; decide
+            · refine ite_ne_allow_of_left commit_reject_ne_allow ?_
+              refine ite_ne_allow_of_left commit_fail_ne_allow ?_
+              refine ite_ne_allow_of_left commit_fail_ne_allow ?_
+              refine ite_ne_allow_of_left commit_conflict_ne_allow ?_
+              refine ite_ne_allow_of_left commit_conflict_ne_allow ?_
+              refine ite_ne_allow_of_left commit_fail_ne_allow ?_
+              refine ite_ne_allow_of_left commit_conflict_ne_allow ?_
+              refine ite_ne_allow_of_left commit_fail_ne_allow ?_
+              exact ite_ne_allow_of_pos hkey commit_reject_ne_allow
+
+theorem T26 : T26_stmt := by
+  intro s env o sc cl obj fld val par ttl hval hhum hlu hclk hnotHalt hev
+  unfold step
+  have hnotclk : ¬(env.nowMs < s.lastNowMs) := by omega
+  have hbh : (s.taskStatus == TaskStatus.HALTED) = false := by
+    cases hs : s.taskStatus with
+    | ACTIVE => rfl
+    | PAUSED => rfl
+    | HALTED => exact absurd hs hnotHalt
+  simp only [hval, hlu, hnotclk, ↓reduceIte, hbh, Bool.false_and, hev, Bool.not_true, Bool.and_false,
+    Bool.false_eq_true, hhum, commitEntry_pins]
+  exact ⟨_, mem_sortByKey_of_mem _ _ _ (List.mem_append_right _ (List.mem_singleton.mpr rfl)), rfl, rfl, rfl, rfl⟩
+
+private theorem undoCompStep_spec (o : KernelOracle)
+    (acc : List EffectRecord × List Intent × CompensationMode × Bool) (e : EffectRecord)
+    (hinv : acc.2.2.2 = true → acc.2.2.1 ≠ .NONE) :
+    (undoCompStep o acc e).2.2.1 ≠ .NONE ∧
+    ((undoCompStep o acc e).2.2.2 = true → (undoCompStep o acc e).2.2.1 ≠ .NONE) := by
+  obtain ⟨effs, ints, mode, man⟩ := acc
+  unfold undoCompStep
+  cases hcas : e.supportsCas
+  · simp
+  · cases man
+    · simp
+    · have hm : mode ≠ .NONE := hinv rfl
+      simp [hm]
+
+private theorem undoComp_foldl_ne_none (o : KernelOracle) :
+    ∀ (l : List EffectRecord) (acc : List EffectRecord × List Intent × CompensationMode × Bool),
+      acc.2.2.1 ≠ .NONE → (acc.2.2.2 = true → acc.2.2.1 ≠ .NONE) →
+      (l.foldl (undoCompStep o) acc).2.2.1 ≠ .NONE
+  | [], _, h, _ => h
+  | e :: rest, acc, _, hinv => by
+      have hs := undoCompStep_spec o acc e hinv
+      exact undoComp_foldl_ne_none o rest (undoCompStep o acc e) hs.1 hs.2
+
+private theorem insertEffOrderDesc_ne_nil (e : EffectRecord) (l : List EffectRecord) :
+    insertEffOrderDesc e l ≠ [] := by
+  cases l with
+  | nil => simp [insertEffOrderDesc]
+  | cons x xs => unfold insertEffOrderDesc; split <;> simp
+
+private theorem sortEffOrderDesc_ne_nil : ∀ (l : List EffectRecord), l ≠ [] → sortEffOrderDesc l ≠ []
+  | [], h => absurd rfl h
+  | x :: xs, _ => by unfold sortEffOrderDesc; exact insertEffOrderDesc_ne_nil _ _
+
+private theorem undoCompensation_ne_none (o : KernelOracle) (effects : List EffectRecord) (bid : String)
+    (eff : EffectRecord) (hmem : eff ∈ effects) (hb : eff.batchId = bid)
+    (hc : eff.compensating = false) (hs : eff.status = .APPLIED) :
+    (undoCompensation o effects bid).2.2.1 ≠ .NONE := by
+  unfold undoCompensation
+  have hne : sortEffOrderDesc (effects.filter (fun e => e.batchId == bid && !e.compensating && e.status == .APPLIED)) ≠ [] := by
+    apply sortEffOrderDesc_ne_nil
+    intro hnil
+    have hin : eff ∈ effects.filter (fun e => e.batchId == bid && !e.compensating && e.status == .APPLIED) := by
+      rw [List.mem_filter]
+      refine ⟨hmem, ?_⟩
+      simp [hb, hc, hs, show (EffectStatus.APPLIED == EffectStatus.APPLIED) = true from rfl]
+    rw [hnil] at hin
+    cases hin
+  generalize sortEffOrderDesc (effects.filter (fun e => e.batchId == bid && !e.compensating && e.status == .APPLIED)) = l at hne ⊢
+  cases l with
+  | nil => exact absurd rfl hne
+  | cons e rest =>
+      have hs0 := undoCompStep_spec o (effects, [], .NONE, false) e (by intro h; cases h)
+      exact undoComp_foldl_ne_none o rest _ hs0.1 hs0.2
+
+private theorem handleOriginUndo_applied_mode
+    (p sa : KernelState) (env : EventEnvelope) (ph bid sid rsn : String) (pol : CompensationPolicy)
+    (batch : CommittedBatchRecord) (eff : EffectRecord) (o : KernelOracle)
+    (hfind : p.batches.find? (fun b => b.batchId == bid) = some batch)
+    (hmem : eff ∈ p.effects) (hb : eff.batchId = batch.batchId)
+    (hc : eff.compensating = false) (hst : eff.status = .APPLIED)
+    (happ : (handleOriginUndo p sa env ph bid sid rsn pol o).logEntry.map LogEntry.applied = some true) :
+    ∃ ur, (handleOriginUndo p sa env ph bid sid rsn pol o).undoReport = some ur ∧ ur.compensationMode ≠ .NONE := by
+  unfold handleOriginUndo at happ ⊢
+  cases hhum : env.auth.origin.isHuman
+  · simp [hhum, commitEntry_applied] at happ
+  · simp only [hhum, Bool.not_true, Bool.false_eq_true, ↓reduceIte, hfind] at happ ⊢
+    by_cases hund : batch.undone = true
+    · simp [hund, commitEntry_applied] at happ
+    · simp only [hund, Bool.false_eq_true, ↓reduceIte] at happ ⊢
+      by_cases hwin : env.nowMs - batch.committedAtMs > p.policy.undoWindowTtlMs
+      · simp [hwin, commitEntry_applied] at happ
+      · simp only [hwin, ↓reduceIte] at happ ⊢
+        by_cases hirr : (batch.reversibility == Reversibility.IRREVERSIBLE) = true
+        · simp [hirr, commitEntry_applied] at happ
+        · simp only [hirr, Bool.false_eq_true, ↓reduceIte] at happ ⊢
+          by_cases hact : (p.effects.any (fun e => e.batchId == batch.batchId && isActiveEffectStatus e.status)) = true
+          · simp [hact, commitEntry_applied] at happ
+          · simp only [hact, Bool.false_eq_true, ↓reduceIte] at happ ⊢
+            split at happ
+            · simp [commitEntry_applied] at happ
+            · rename_i hAbort
+              split at happ
+              · simp [commitEntry_applied] at happ
+              · rename_i hPause
+                simp only [hAbort, hPause, ↓reduceIte, commitEntry_undoReport]
+                exact ⟨_, rfl, undoCompensation_ne_none o p.effects batch.batchId eff hmem hb hc hst⟩
+
+theorem T27 : T27_stmt := by
+  intro s env o bid sid reason pol batch eff hval hlu hev hfind hmem hb hc hst happ
+  unfold step at happ ⊢
+  simp only [hval, hlu] at happ ⊢
+  by_cases hclk : env.nowMs < s.lastNowMs
+  · simp [hclk, commitEntry_applied] at happ
+  · simp only [hclk, ↓reduceIte, hev, Bool.not_true, Bool.and_false, Bool.false_eq_true] at happ ⊢
+    exact handleOriginUndo_applied_mode s _ env _ bid sid reason pol batch eff o hfind hmem hb hc hst happ
+
+-- =============================================================================
 -- Anti-Vacuity Lemmas V01–V04 (zero sorry, zero native_decide)
 -- =============================================================================
 
@@ -1748,6 +1950,8 @@ private def cycleOracle : KernelOracle :=
     scopeHash := fun _ _ _ _ => "sh"
     diffHash := fun _ => "dh"
     payloadHash := fun _ => "ph"
+    envelopeHash := fun _ => "env"
+    effectPayloadHash := fun payload => payload
     policyHash := fun _ => "pol"
     entryHash := fun pre => "e:" ++ toString pre.serverSeq
     effectId := fun b i k => b ++ ":" ++ toString i ++ ":" ++ k
@@ -1755,6 +1959,7 @@ private def cycleOracle : KernelOracle :=
     verifyId := fun aid _ _ _ => aid
     verifySig := fun _ => true
     lookupOpId := fun _ => none
+    lookupEffectKey := fun _ _ => none
     isApprovalSpent := fun _ => false
     lookupClusterOutcome := fun _ _ => none
     checkUndoDependencies := fun _ _ _ _ _ => { blocked := false }
@@ -2086,7 +2291,7 @@ private theorem preWitness_of_inv
       hs2Epoch, scopeEpochOf, lookupScopeEpoch, Nat.add_zero, show ("s1" == "*") = false by decide, hs2Pins, activePinsAt, evaluatePinsForOps, evalPinsOpsLoop, evalPinsForSingleOp,
       hs2Pol, h.policyEq, pAuto, DEFAULT_POLICY,
       hs2Stats, h.statsOk, computeToolAutonomy,
-      checkOpsBaseConsistency, checkOpsBaseConsistencyAux, List.contains, List.elem, List.contains_nil, List.elem_nil,
+      effectKeyProblem, hasDuplicateEffectKey, firstUsedEffectKey, checkOpsBaseConsistency, checkOpsBaseConsistencyAux, List.contains, List.elem, List.contains_nil, List.elem_nil,
       hs2Slots, hSlotNone, hs2Bdg, h.costOk, h.cpuOk, ls, op, snap, bind]
     simp only [cycleOracle, bne,
       Nat.not_lt_zero, Bool.or_false, Bool.and_true, Bool.not_true, Bool.not_false, Bool.false_or,
@@ -2370,7 +2575,7 @@ private theorem oneCycle_preserves
       hs5Pol, h.policyEq, pAuto, DEFAULT_POLICY,
       hs5Stats, h.statsOk, computeToolAutonomy, lookupToolStats,
       checkApprovalValidity, hNotSpent, mkAppr,
-      checkOpsBaseConsistency, checkOpsBaseConsistencyAux, List.contains, List.elem, List.contains_nil, List.elem_nil,
+      effectKeyProblem, hasDuplicateEffectKey, firstUsedEffectKey, checkOpsBaseConsistency, checkOpsBaseConsistencyAux, List.contains, List.elem, List.contains_nil, List.elem_nil,
       Option.isSome, Option.isNone, Option.getD,
       hs5Slots, hSlotNone,
       hs5Spent, hs5Leases, activeLeasesAt,
@@ -2400,7 +2605,7 @@ private theorem oneCycle_preserves
         Bool.false_eq_true, ↓reduceIte, bne, beq_self_eq_true, Bool.not_true]
     have hClusNone' : st.clusters.find? (fun c => c.toolId == "sdk" && c.clusterId == tagStr n) = none := by
       rw [← hs5Clusters]; exact hClusNone
-    simp [hBaseOk, applyFinalizeOps, recordClusterOutcome, hClusNone', h.statsOk, h.cpuOk, h.costOk,
+    simp [hBaseOk, hasDuplicateEffectKey, firstUsedEffectKey, applyFinalizeOps, recordClusterOutcome, hClusNone', h.statsOk, h.cpuOk, h.costOk,
       hSlotNone, hSpentC, hNotMemSpent, newSlot, op, snap, bind, t, ls,
       evalPinsOpsLoop, evalPinsForSingleOp,
       show (AttemptStatus.VERIFIED == AttemptStatus.VERIFIED) = true by rfl,
@@ -2533,7 +2738,7 @@ private theorem v01_part1_aux
       hMidStatus, hMidPause, hMidEpoch, scopeEpochOf, lookupScopeEpoch, Nat.add_zero, show ("s1" == "*") = false by decide, hMidPol',
       pAuto, DEFAULT_POLICY, hMidAtts, List.find?, beq_self_eq_true,
       hasOutOfLeaseClass, hMidPins, activePinsAt, evaluatePinsForOps, evalPinsOpsLoop, evalPinsForSingleOp,
-      hAut, checkOpsBaseConsistency, checkOpsBaseConsistencyAux, bne, hSlotNone,
+      hAut, effectKeyProblem, hasDuplicateEffectKey, firstUsedEffectKey, checkOpsBaseConsistency, checkOpsBaseConsistencyAux, bne, hSlotNone,
       hMidLeases, activeLeasesAt, archiveAttempt, hMidSpent, recordClusterOutcome, hClusNone,
       hMidEffs, hMidBdg, List.contains, List.elem, cycleOracle,
       show (TaskStatus.ACTIVE == TaskStatus.HALTED) = false by rfl,
@@ -2672,7 +2877,7 @@ private theorem v01_part2_aux
       hgPol, pAuto, DEFAULT_POLICY,
       hgStats, computeToolAutonomy, lookupToolStats,
       checkApprovalValidity, hgSpent, mkAppr,
-      checkOpsBaseConsistency, checkOpsBaseConsistencyAux, List.contains, List.elem, List.contains_nil, List.elem_nil,
+      effectKeyProblem, hasDuplicateEffectKey, firstUsedEffectKey, checkOpsBaseConsistency, checkOpsBaseConsistencyAux, List.contains, List.elem, List.contains_nil, List.elem_nil,
       Option.isSome, Option.isNone, Option.getD,
       hgSlots, lookupSlot,
       hgLeases, activeLeasesAt,
@@ -2701,7 +2906,7 @@ private theorem v01_part2_aux
     have hBaseOk0 : checkOpsBaseConsistencyAux gRes.state "s1" [] [op0] = true := by
       simp only [checkOpsBaseConsistencyAux, hgSlots, lookupSlot, op0, List.contains_nil,
         Bool.false_eq_true, ↓reduceIte, bne, beq_self_eq_true, Bool.not_true]
-    simp [hBaseOk0, applyFinalizeOps, checkOpsBaseConsistency, hgSlots, lookupSlot,
+    simp [hBaseOk0, hasDuplicateEffectKey, firstUsedEffectKey, applyFinalizeOps, checkOpsBaseConsistency, hgSlots, lookupSlot,
       newSlot0, op0, snap0, bind0, t0, ls0, evalPinsOpsLoop, evalPinsForSingleOp,
       show (AttemptStatus.VERIFIED == AttemptStatus.VERIFIED) = true by rfl,
       show (PinBlockKind.none == PinBlockKind.hard) = false by rfl,

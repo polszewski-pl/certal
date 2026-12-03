@@ -3,10 +3,10 @@
 // Steps:
 //   1. scan formal/**/*.lean for forbidden tokens (comments and string literals removed first),
 //   2. clean, timed build (`lake clean && lake build`),
-//   3. axiom audit (`PrintAxioms.lean`) of T01–T24, R01, I01–I05 and V01–V04,
+//   3. axiom audit (`PrintAxioms.lean`) of T01–T27, R01, I01–I05 and V01–V04,
 //   4. differential conformance: export vectors from TypeScript, run `certal_conformance` (failed == 0),
 //   5. negative control: a corrupted vector must be detected,
-//   6. three model mutations in .tmp-formal/mut1, mut2 and mut3: the proof build must fail.
+//   6. six model mutations in .tmp-formal/mut1 to mut6: the proof build must fail.
 //
 // Runner: a local `lake`, otherwise Docker with a Lean image and `--network none`.
 // Environment: CERTAL_LEAN_RUNNER=local|docker, CERTAL_LEAN_IMAGE=<image>.
@@ -21,7 +21,7 @@ const formalDir = path.join(root, 'formal');
 const tmpDir = path.join(root, '.tmp-formal');
 const IMAGE = process.env.CERTAL_LEAN_IMAGE ?? 'certal-lean:4.34.0';
 const EXPECTED_THEOREMS = [
-  ...Array.from({ length: 24 }, (_, i) => `CertalKernel.T${String(i + 1).padStart(2, '0')}`),
+  ...Array.from({ length: 27 }, (_, i) => `CertalKernel.T${String(i + 1).padStart(2, '0')}`),
   'CertalKernel.R01',
   ...Array.from({ length: 5 }, (_, i) => `CertalKernel.I${String(i + 1).padStart(2, '0')}`),
   ...Array.from({ length: 4 }, (_, i) => `CertalKernel.V${String(i + 1).padStart(2, '0')}`),
@@ -205,6 +205,27 @@ const MUTATIONS = [
     describe: 'HumanEdit does not raise the epoch of its own scope (breaks T24)',
     from: 'scopeEpochs := bumpScopeEpoch state.scopeEpochs evScope',
     to: 'scopeEpochs := state.scopeEpochs',
+  },
+  {
+    id: 'mut4',
+    file: 'CertalKernel/Step.lean',
+    describe: 'a repeated request counts its redacted secrets in the state (breaks T03)',
+    from: '              state := state\n              decision := existingOp.decision',
+    to: '              state := stateAfterRedact\n              decision := existingOp.decision',
+  },
+  {
+    id: 'mut5',
+    file: 'CertalKernel/Step.lean',
+    describe: 'the pin of a human edit has no end unless the event names one (breaks T26)',
+    from: 'expiresAtMs := some (envelope.nowMs + autoPinTtlOpt.getD state.policy.autoPinTtlMs)',
+    to: 'expiresAtMs := autoPinTtlOpt.map (fun ttl => envelope.nowMs + ttl)',
+  },
+  {
+    id: 'mut6',
+    file: 'CertalKernel/Effects.lean',
+    describe: 'a used effect key is not looked up (breaks T25)',
+    from: '  else firstUsedEffectKey state o ops',
+    to: '  else none',
   },
 ];
 

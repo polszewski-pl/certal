@@ -31,6 +31,7 @@ const HELP = `certal ${packageVersion()}
   certal halt <scopeId> --reason "..."
   certal reset <scopeId> --reason "..."
   certal resume <scopeId>
+  certal unpin <pinId> [--reason "..."]
   certal stop
   certal accept-manifest
   certal verify --offline <dbPath>
@@ -268,6 +269,7 @@ function cmdStatus(cwd: string, out: Output): number {
       scopeEpochs: status.scopeEpochs,
       leases: status.leases.map((l) => `${l.scopeId}/${l.classId}:${l.ownerId}`),
       pendingApprovals: status.pendingApprovals.map((p) => p.attemptId),
+      pins: status.pins.map((p) => ({ pinId: p.pinId, kind: p.kind, scopeId: p.scopeId, declared: p.declared, expiresInMs: p.expiresInMs })),
     });
     return 0;
   }
@@ -284,6 +286,8 @@ function printStatus(status: HostStatus, live: boolean, out: Output): void {
   for (const l of status.leases) out.line(`  ${l.scopeId}/${l.classId}  owner ${l.ownerId}  attempt ${l.attemptId}  epoch ${l.leaseEpoch}  expires in ${Math.ceil(l.expiresInMs / 1000)} s`);
   out.line(`autonomy    ${status.autonomy.length === 0 ? 'no tools' : ''}`);
   for (const a of status.autonomy) out.line(`  ${a.toolId}  ${a.tier}  to APPROVAL ${a.toApproval}  to AUTO ${a.toAuto}  violations ${a.violations}`);
+  out.line(`pins        ${status.pins.length === 0 ? 'none' : ''}`);
+  for (const p of status.pins) out.line(`  ${p.pinId}  ${p.kind}  ${p.scopeId}/${p.classId}  ${p.declared ? 'declared in the manifest' : p.expiresInMs === null ? 'no end' : `ends in ${Math.ceil(p.expiresInMs / 1000)} s`}`);
   out.line(`approvals   ${status.pendingApprovals.length === 0 ? 'none waiting' : ''}`);
   for (const p of status.pendingApprovals) out.line(`  ${p.attemptId}  scope ${p.scopeId}  tool ${p.toolId}  ${p.reason ?? 'APPROVAL_REQUIRED'}  [${p.diffSummary.join(', ')}]`);
 }
@@ -330,6 +334,14 @@ async function cmdScope(cwd: string, command: 'halt' | 'reset' | 'resume', parse
   return printReply(out, await operatorCall(cwd, command, { scopeId, reason }), cwd, scopeId, 'done');
 }
 
+/** Ends a pin before its time. Meant for the pin that a manual edit sets: `certal status` lists it. */
+async function cmdUnpin(cwd: string, parsed: Parsed, out: Output): Promise<number> {
+  const pinId = parsed.positional[0];
+  if (!pinId) throw new UsageError('usage: certal unpin <pinId> [--reason "..."]');
+  const reply = await operatorCall(cwd, 'unpin', { pinId, reason: typeof parsed.flags.reason === 'string' ? parsed.flags.reason : '' });
+  return printReply(out, reply, cwd, '*', 'done', { pinId });
+}
+
 /**
  * Audits a database file on its own: the hash chain of the log and a full replay from the first
  * entry. It reads a private copy, so the audited file is not touched, and it needs no manifest:
@@ -346,8 +358,9 @@ function cmdVerify(parsed: Parsed, out: Output): number {
       if (fs.existsSync(dbPath + suffix)) fs.copyFileSync(dbPath + suffix, copy + suffix);
     }
     const keys = readStoredOperatorKeys(copy);
-    const store = new SQLiteStore(copy);
+    let store: SQLiteStore | null = null;
     try {
+      store = new SQLiteStore(copy);
       const replayed = replayFromStore(store, { signatureVerifier: createKeyringSignatureVerifier({ ed25519PublicKeysPem: keys }) }, { fromGenesis: true, audit: true });
       const report = { entries: replayed.replayedEntries, lastEntryHash: replayed.lastEntryHash, stateHash: replayed.stateHash, taskStatus: replayed.state.taskStatus, operatorKeys: Object.keys(keys) };
       if (out.agent) out.json({ decision: 'ALLOW', reason: 'LOG_VERIFIED', ...report });
@@ -366,7 +379,7 @@ function cmdVerify(parsed: Parsed, out: Output): number {
       else out.line(`FAILED: ${reason}`);
       return 1;
     } finally {
-      store.close();
+      store?.close();
     }
   } finally {
     fs.rmSync(work, { recursive: true, force: true });
@@ -391,6 +404,7 @@ export async function main(argv: readonly string[]): Promise<number> {
       case 'approve': return await cmdApprove(cwd, parsed, out);
       case 'undo': return await cmdUndo(cwd, parsed, out);
       case 'halt': case 'reset': case 'resume': return await cmdScope(cwd, parsed.command, parsed, out);
+      case 'unpin': return await cmdUnpin(cwd, parsed, out);
       case 'stop': return printReply(out, await operatorCall(cwd, 'shutdown', {}), cwd, '*', 'done');
       case 'accept-manifest': return cmdAcceptManifest(cwd, out);
       case 'verify': return cmdVerify(parsed, out);

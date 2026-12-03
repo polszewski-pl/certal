@@ -4,6 +4,41 @@ import CertalKernel.Common
 
 namespace CertalKernel
 
+/-- True when two operations of a batch use the same effect key for the same recipient. -/
+def hasDuplicateEffectKey (seen : List (String × String)) : List StateOp → Bool
+  | [] => false
+  | op :: rest =>
+      match op.externalEffect with
+      | none => hasDuplicateEffectKey seen rest
+      | some ee =>
+          if seen.contains (ee.recipientId, ee.effectKey) then true
+          else hasDuplicateEffectKey ((ee.recipientId, ee.effectKey) :: seen) rest
+
+/-- The payload hash of the first use of an effect key: from the effects that the state holds,
+otherwise from the index of the store. -/
+def usedEffectPayloadHash (state : KernelState) (o : KernelOracle) (ee : ExternalEffectSpec) : Option String :=
+  match state.effects.find? (fun e => !e.compensating && e.recipientId == ee.recipientId && e.effectKey == ee.effectKey) with
+  | some held => some (o.effectPayloadHash held.actionPayload)
+  | none => (o.lookupEffectKey ee.recipientId ee.effectKey).map EffectKeyRecord.payloadHash
+
+def firstUsedEffectKey (state : KernelState) (o : KernelOracle) : List StateOp → Option String
+  | [] => none
+  | op :: rest =>
+      match op.externalEffect with
+      | none => firstUsedEffectKey state o rest
+      | some ee =>
+          match usedEffectPayloadHash state o ee with
+          | none => firstUsedEffectKey state o rest
+          | some used =>
+              if used == o.effectPayloadHash ee.actionPayload then some "EFFECT_KEY_ALREADY_USED"
+              else some "EFFECT_KEY_CONFLICT"
+
+/-- An effect key of one recipient names one delivery, for good. The reason to refuse a batch whose
+effects break that rule, or none. -/
+def effectKeyProblem (state : KernelState) (ops : List StateOp) (o : KernelOracle) : Option String :=
+  if hasDuplicateEffectKey [] ops then some "DUPLICATE_EFFECT_KEY"
+  else firstUsedEffectKey state o ops
+
 def insertOrderDesc (e : EffectRecord) : List EffectRecord → List EffectRecord
   | [] => [e]
   | x :: xs => if e.orderIndex ≥ x.orderIndex then e :: x :: xs else x :: insertOrderDesc e xs
@@ -45,7 +80,7 @@ def buildPrefixCompensation
             originalEffectId := some prevEff.effectId
           }
         let compIntent : Intent :=
-          .Compensate compId prevEff.effectId prevEff.recipientId prevEff.supportsCas prevEff.inversePayload
+          .Compensate compId (prevEff.effectKey ++ "/comp") prevEff.effectId prevEff.recipientId prevEff.supportsCas prevEff.inversePayload
         (effsTail ++ [compRec], compIntent :: intsTail, reqManualTail)
 
 def handleEffectTransition
