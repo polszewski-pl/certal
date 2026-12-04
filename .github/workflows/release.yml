@@ -4,7 +4,8 @@ name: Release
 # The publish step uses npm trusted publishing: npm accepts the short-lived OIDC identity of this
 # workflow, so the repository holds no npm token. The package carries a provenance attestation
 # that ties it to this commit and this workflow.
-# Needs a trusted publisher for this repository and this file in the package settings on npmjs.com.
+# Needs a trusted publisher for this repository, this file and the environment `npm` in the package
+# settings on npmjs.com, and an environment with that name in the settings of this repository.
 # The notes of the release are the section of CHANGELOG.md for the version of the tag.
 
 on:
@@ -57,6 +58,8 @@ jobs:
     name: publish to npm
     needs: verify
     runs-on: ubuntu-latest
+    # The rules of this environment decide which tags may publish and who must approve.
+    environment: npm
     timeout-minutes: 10
     permissions:
       contents: read
