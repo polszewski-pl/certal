@@ -449,13 +449,20 @@ const MUTATIONS: readonly MutationSpec[] = [
     before: "    this.db.exec('PRAGMA busy_timeout = 5000');\n",
     after: '',
   },
+  {
+    id: 'M62',
+    file: 'mcp/server.ts',
+    name: 'the proposed value of an agent does not reach the operation',
+    before: '      afterValue: op.value,\n      reversibility: tool.reversibility,',
+    after: '      afterValue: null,\n      reversibility: tool.reversibility,',
+  },
 ];
 
 /**
  * Maps each mutant to the kernel laws it attacks.
  * C1 fresh proof, C2 consent on content, C3 pins, C4 budget and HALTED, C5 independent witness,
  * C6 stable actor and owner, C7 2D isolation and hashes, CN1 human priority, CN3 fail closed.
- * Other tags name a subsystem: EFFECTS, UNDO, REPLAY, CLOCK, TRUST, SCOPE, INGRESS, DET (determinism).
+ * Other tags name a subsystem: EFFECTS, UNDO, REPLAY, CLOCK, TRUST, SCOPE, INGRESS, WITNESS, DET (determinism).
  */
 const LAWS: Readonly<Record<string, readonly string[]>> = {
   M01: ['C1'],
@@ -519,6 +526,7 @@ const LAWS: Readonly<Record<string, readonly string[]>> = {
   M59: ['EFFECTS'],
   M60: ['REPLAY'],
   M61: ['REPLAY'],
+  M62: ['WITNESS'],
 };
 
 /** The law test that must fail for each mutant. Any other failing test does not count. */
@@ -584,6 +592,7 @@ const EXPECTED_LAW_TEST: Readonly<Record<string, string>> = {
   M59: "the store keeps every effect key: a restart and an audit find it, and a retry is refused from the index",
   M60: "the live state is the state that the log gives, also after repeated requests with redacted secrets",
   M61: 'a store that opens while another process holds the database waits for it',
+  M62: 'witness document: an operation of an agent reaches the witness with the value, the effect and the normal form of its object',
 };
 
 const REQUIRED_LAWS: readonly string[] = ['C1', 'C2', 'C3', 'C4', 'C5', 'C6', 'C7', 'CN1', 'CN3', 'EFFECTS'];

@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.3.0
+
+The kernel and the Lean model are unchanged.
+
+### Added
+
+- `certal witness-input --tool <id> --scope <id> --ops <file.json>` prints the JSON document that a witness command would read on stdin for a batch, without a batch. The file holds the `ops` list of `certal_propose_batch`. The command is a dry run: it starts no check, writes nothing to the log or to the state directory, and needs no server. With `--agent` the document is one line, so it can be piped into the check. `--stage` selects a stage other than the first required one.
+- The dry run uses the check and the mapping of operations of the agent gate, and the function that builds the document for a live attempt. A batch that the gate would refuse is refused with the same reason and exit code 1.
+- Fields that only a live attempt has hold the text `"dry-run"`: `verifyId`, `attemptId` and the three hashes of `binding`. The state is not read, so `beforeValue` is `null` and `expectedBeforeRev` is `0` in every operation. The README lists these differences.
+
+### Changed
+
+- A test compares the field tables of the README part "What a command reads" with the document that the code builds. The two cannot differ without a failed test.
+- A version tag now also creates the GitHub Release. Its notes are the section of this file for that version.
+
+### Upgrade
+
+- Nothing to change. No command, no answer and no stdin document of 0.2.2 is different.
+
 ## 0.2.2
 
 The kernel and the Lean model are unchanged.

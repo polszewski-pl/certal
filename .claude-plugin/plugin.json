@@ -1,6 +1,6 @@
 {
   "name": "certal",
-  "version": "0.2.2",
+  "version": "0.3.0",
   "description": "Work through the Certal gate: leases, verified batches and operator approvals for every change.",
   "author": { "name": "Paweł Olszewski" },
   "repository": "https://github.com/polszewski-pl/certal",

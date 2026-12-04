@@ -3,18 +3,20 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createKeyringSignatureVerifier } from '../kernel/index.ts';
-import type { CompensationPolicy, UndoReport } from '../kernel/index.ts';
+import type { CompensationPolicy, UndoReport, WitnessStage } from '../kernel/index.ts';
 import { SQLiteStore, replayFromStore } from '../runtime/index.ts';
+import { witnessInput } from '../adapters/commands.ts';
 import { MANIFEST_FILE, ManifestError, changedSections, loadManifest, manifestFingerprint } from '../adapters/manifest.ts';
 import { agentTokenDir, ensureOperatorKey, loadOperatorKey, operatorKeyPath, signApprovalToken, signOperatorCommand } from '../adapters/operator-auth.ts';
 import { CertalHost, DB_FILE, readManifestPin, readRuntimeInfo, readStatus, readStoredOperatorKeys, writeManifestPin } from '../mcp/host.ts';
 import type { HostStatus, OperatorReply } from '../mcp/host.ts';
-import { AGENT_ID_PATTERN, McpGateway, packageVersion, serveHttp, serveStdio } from '../mcp/server.ts';
+import { AGENT_ID_PATTERN, McpGateway, checkAgentOps, packageVersion, serveHttp, serveStdio, toStateOps } from '../mcp/server.ts';
 
 /**
  * The `certal` command line. Operator commands (`approve`, `undo`, `halt`, `reset`, `resume`)
  * go to the running server as requests signed with the operator key, or run in this process
  * when no server owns the state directory. With `--agent` every command prints one JSON line.
+ * `witness-input` is a dry run: it reads the manifest and a file, and it prints a document.
  */
 
 const PRESETS: Readonly<Record<string, string>> = { sdk: 'sdk.json', exchange: 'exchange-firewall.json', vibeops: 'vibeops.json', solver: 'solver.json' };
@@ -35,8 +37,17 @@ const HELP = `certal ${packageVersion()}
   certal stop
   certal accept-manifest
   certal verify --offline <dbPath>
+  certal witness-input --tool <id> --scope <id> --ops <file.json> [--stage L0]
 
-Options for every command: --agent (one JSON line per answer), --cwd <dir>, --help`;
+Options for every command: --agent (one JSON line per answer), --cwd <dir>, --help
+
+witness-input prints the JSON document that a witness command would read on stdin for a batch.
+It is a dry run: it starts no command, writes nothing and needs no server. The file holds the
+"ops" list of certal_propose_batch. A batch that the gate would refuse is refused here with the
+same reason. Three fields exist only in a live attempt and hold the text "dry-run": verifyId,
+attemptId and the three hashes of binding. The state is not read, so every operation has
+beforeValue null and expectedBeforeRev 0, as for a new slot. budgetCpuMs and requireNearMiss
+come from the manifest; a live run can give a stage less time.`;
 
 interface Parsed {
   readonly command: string;
@@ -386,6 +397,67 @@ function cmdVerify(parsed: Parsed, out: Output): number {
   }
 }
 
+/** What a dry run puts in a field that only a live attempt has. */
+const DRY_RUN = 'dry-run';
+
+/**
+ * Prints the stdin document of a witness command for a batch that is not proposed. The operations
+ * pass the check and the mapping of the agent gate, and `witnessInput` builds the document, as for
+ * a live attempt. Nothing is written and no command starts.
+ */
+function cmdWitnessInput(cwd: string, flags: Parsed['flags'], out: Output): number {
+  const toolId = typeof flags.tool === 'string' ? flags.tool : '';
+  const scopeId = typeof flags.scope === 'string' ? flags.scope : '';
+  const opsFile = typeof flags.ops === 'string' ? flags.ops : '';
+  if (!toolId || !scopeId || !opsFile) throw new UsageError('usage: certal witness-input --tool <id> --scope <id> --ops <file.json> [--stage L0]');
+  if (!fs.existsSync(opsFile)) throw new UsageError(`no such file: ${opsFile}`);
+  let rawOps: unknown;
+  try {
+    rawOps = JSON.parse(fs.readFileSync(opsFile, 'utf8'));
+  } catch {
+    throw new UsageError(`${opsFile} is not a JSON file. It must hold the "ops" list of certal_propose_batch.`);
+  }
+  const manifest = loadManifest(cwd);
+  const stage = (typeof flags.stage === 'string' ? flags.stage : (manifest.policy.requiredWitnessStages?.[0] ?? 'L0')) as WitnessStage;
+  const declared = manifest.witness[stage];
+  if (declared === undefined) throw new UsageError(`the manifest declares no witness stage ${stage}`);
+
+  const refuse = (reason: string, detail?: string): number => {
+    if (out.agent) out.json({ decision: 'REJECT', reason, scopeId, scopeEpoch: 0, nextLegalAction: 'stop', retryable: false, ...(detail !== undefined ? { detail } : {}) });
+    else process.stderr.write(`The gate refuses this batch: ${reason}${detail !== undefined ? ` (${detail})` : ''}\n`);
+    return 1;
+  };
+  // The order of the gate: the scope of the lease, the tool, then the operations.
+  const scope = manifest.scopes.find((s) => s.id === scopeId);
+  if (manifest.scopes.length > 0 && !scope) return refuse('SCOPE_UNDECLARED');
+  const tool = manifest.tools[toolId];
+  if (!tool) return refuse('UNKNOWN_TOOL');
+  const checked = checkAgentOps(manifest, scopeId, rawOps);
+  if (!checked.ok) return refuse(checked.reason, checked.detail);
+
+  const classId = scope?.classId ?? 'default';
+  // The state is not read: every slot counts as new.
+  const ops = toStateOps(rawOps as Record<string, unknown>[], checked.objectIds, classId, toolId, tool, () => undefined);
+  const document = witnessInput(
+    {
+      verifyId: DRY_RUN,
+      attemptId: DRY_RUN,
+      stage,
+      binding: { diffHash: DRY_RUN, scopeHash: DRY_RUN, inputSnapshotHash: DRY_RUN },
+      scopeId,
+      classId,
+      toolId,
+      ops,
+      budgetCpuMs: declared.budgetCpuMs,
+      requireNearMiss: declared.requireNearMiss,
+    },
+    declared.budgetCpuMs,
+  );
+  if (out.agent) out.json(document);
+  else out.line(JSON.stringify(document, null, 2));
+  return 0;
+}
+
 export async function main(argv: readonly string[]): Promise<number> {
   const parsed = parseArgs(argv);
   const agent = parsed.flags.agent === true;
@@ -408,6 +480,7 @@ export async function main(argv: readonly string[]): Promise<number> {
       case 'stop': return printReply(out, await operatorCall(cwd, 'shutdown', {}), cwd, '*', 'done');
       case 'accept-manifest': return cmdAcceptManifest(cwd, out);
       case 'verify': return cmdVerify(parsed, out);
+      case 'witness-input': return cmdWitnessInput(cwd, parsed.flags, out);
       default: throw new UsageError(`unknown command: ${parsed.command}\n\n${HELP}`);
     }
   } catch (err) {

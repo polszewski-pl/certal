@@ -5,7 +5,9 @@ import path from 'node:path';
 import test from 'node:test';
 import { AgentGateway, EmbeddedToolSdk, InMemoryReferenceAdapter, OperatorConsole } from '../adapters/index.ts';
 import type { ApprovalSigner } from '../adapters/index.ts';
+import { witnessInput } from '../adapters/commands.ts';
 import { createKeyringSignatureVerifier, signApprovalHmac } from '../kernel/index.ts';
+import { checkAgentOps, toStateOps } from '../mcp/server.ts';
 import { OutboxWorker, InMemoryStore, SQLiteStore, CertalRuntime } from '../runtime/index.ts';
 
 const OPERATOR_SECRET = 'operator-hmac-secret-e2e';
@@ -746,4 +748,35 @@ test('trust boundary: the agent port rejects human events, and approval needs th
   const resSigned = await sdk.executeToolCall(irreversibleCall('att-signed'), { approvalId: 'appr-signed', humanId: 'pawel', ttlMs: 60_000 });
   assert.equal(resSigned.finalized, true);
   assert.equal(resSigned.state.spentApprovals.includes('appr-signed'), true);
+});
+
+test('witness document: an operation of an agent reaches the witness with the value, the effect and the normal form of its object', () => {
+  const tool = { reversibility: 'COMPENSABLE' as const, supportsCas: true };
+  const rawOps = [
+    { objectId: 'orders/./o1', field: 'qty', value: { n: 2 }, effect: { key: 'pay-7', payload: { amount: 7 }, inversePayload: { refund: 7 } } },
+    { objectId: 'orders/o2', field: 'qty', value: 0 },
+  ];
+  const checked = checkAgentOps({ baseDir: process.cwd(), scopes: [], pins: [] }, 'orders', rawOps);
+  assert.ok(checked.ok, JSON.stringify(checked));
+  assert.deepEqual(checked.objectIds, ['orders/o1', 'orders/o2']);
+  const ops = toStateOps(rawOps, checked.objectIds, 'order', 'pay', tool, (objectId) => (objectId === 'orders/o2' ? { rev: 4, value: 9 } : undefined));
+  assert.deepEqual(ops, [
+    {
+      opIndex: 0, objectId: 'orders/o1', classId: 'order', field: 'qty', expectedBeforeRev: 0, beforeValue: null, afterValue: { n: 2 }, reversibility: 'COMPENSABLE',
+      externalEffect: { effectKey: 'pay-7', recipientId: 'pay', supportsCas: true, actionPayload: { amount: 7 }, inversePayload: { refund: 7 } },
+    },
+    { opIndex: 1, objectId: 'orders/o2', classId: 'order', field: 'qty', expectedBeforeRev: 4, beforeValue: 9, afterValue: 0, reversibility: 'COMPENSABLE' },
+  ]);
+  const document = witnessInput({
+    verifyId: 'v', attemptId: 'a', stage: 'L0', binding: { diffHash: 'd', scopeHash: 's', inputSnapshotHash: 'i' },
+    scopeId: 'orders', classId: 'order', toolId: 'pay', ops, budgetCpuMs: 9, requireNearMiss: false,
+  }, 5) as { budgetCpuMs: number; ops: Record<string, unknown>[] };
+  assert.equal(document.budgetCpuMs, 5);
+  assert.deepEqual([document.ops[0]?.value, document.ops[0]?.effect], [{ n: 2 }, { key: 'pay-7', payload: { amount: 7 }, inversePayload: { refund: 7 } }]);
+  // A value of zero is a value: the document has it under both names, and an operation without an effect has no `effect`.
+  assert.deepEqual([document.ops[1]?.value, document.ops[1]?.afterValue, 'effect' in (document.ops[1] as object)], [0, 0, false]);
+
+  // The same check refuses what the gate refuses, before any operation is built.
+  assert.deepEqual(checkAgentOps({ baseDir: process.cwd(), scopes: [], pins: [] }, 'orders', [{ objectId: 'o1', field: 'qty' }]), { ok: false, reason: 'SCHEMA_OPS_INVALID' });
+  assert.deepEqual(checkAgentOps({ baseDir: process.cwd(), scopes: [], pins: [] }, 'orders', 'no list'), { ok: false, reason: 'SCHEMA_OPS_INVALID' });
 });

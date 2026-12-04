@@ -167,7 +167,7 @@ These parts turn a declared setup into a running runtime. They decide nothing ab
 | 5 | Run a declared command as a witness stage or as a step of an effect, inside a time limit | `adapters/commands.ts` |
 | 6 | Own one state directory and connect the log, the outbox, the watcher and the operator endpoint | `mcp/host.ts` |
 | 7 | Give an agent five tools over stdio and HTTP | `mcp/server.ts` |
-| 8 | Give the operator one command for every operator action | `cli/main.ts` |
+| 8 | Give the operator one command for every operator action, and show what a declared command would read | `cli/main.ts` |
 
 | FR \ DP | operator-auth | approval-channel | file-watcher | manifest | commands | host | server | main |
 |---|---|---|---|---|---|---|---|---|
@@ -178,9 +178,11 @@ These parts turn a declared setup into a running runtime. They decide nothing ab
 | 5 Declared commands | 0 | 0 | 0 | X | X | 0 | 0 | 0 |
 | 6 Host | X | X | X | X | X | X | 0 | 0 |
 | 7 Agent tools | 0 | 0 | X | X | 0 | X | X | 0 |
-| 8 Operator commands | X | 0 | 0 | X | 0 | X | X | X |
+| 8 Operator commands | X | 0 | 0 | X | X | X | X | X |
 
 The path rules come before the manifest. `file-watcher.ts` owns the shape of a scope that it needs (`ScopePaths`), and the manifest declares scopes of that shape, so the two modules do not depend on each other.
+
+The command line uses one function of `commands.ts`: `witnessInput`, which builds the stdin document of a witness command. `certal witness-input` prints that document for a batch that nobody proposed. It takes the check and the mapping of the operations from `server.ts`, so a dry run and a live attempt cannot differ in them, and it starts no command.
 
 | Zero | Change that would refute it |
 |---|---|
