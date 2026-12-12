@@ -40,6 +40,12 @@ jobs:
       - run: npm run lint
       - run: npm run typecheck
       - run: npm test
+        if: runner.os != 'Windows'
+      # Each Windows witness starts PowerShell and compiles a Job Object launcher.
+      # Keep the per-command deadlines intact while avoiding competing test files.
+      - name: Run test files sequentially on Windows
+        if: runner.os == 'Windows'
+        run: node --test --test-concurrency=1 "core/tests/*.test.ts"
       - run: npm run test:mutations
       - run: npm run build
 
