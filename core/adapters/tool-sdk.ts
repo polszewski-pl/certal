@@ -416,7 +416,7 @@ export class EmbeddedToolSdk {
         getNowMs: () => this.runtime.getNowMs(),
         dispatch: (env) => this.runtime.dispatch(env),
       },
-      { baseBackoffMs: 0, maxBackoffMs: 0, blobStore: runtime.getStore(), ...opts.outbox },
+      { blobStore: runtime.getStore(), ...opts.outbox },
     );
     this.operator = new OperatorConsole(runtime.createPort(['Human']), opts.approvalSigner);
     this.witness = new WitnessService(runtime.createPort(['System']), adapter);
@@ -446,7 +446,17 @@ export class EmbeddedToolSdk {
   private async drainOutbox(): Promise<void> {
     for (let guard = 0; guard < 10; guard += 1) {
       const count = await this.outbox.processOnce();
-      if (count === 0) break;
+      const due = this.runtime.getStore().nextActionAt?.();
+      if (due == null) {
+        if (count === 0) break;
+        continue;
+      }
+      const now = this.runtime.getNowMs();
+      if (due > now) {
+        await new Promise((resolve) => setTimeout(resolve, Math.min(5000, due - now)));
+        // A caller may own a frozen simulation clock. Never spin on it.
+        if (this.runtime.getNowMs() <= now) break;
+      }
     }
   }
 

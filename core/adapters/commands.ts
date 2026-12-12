@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
+import path from 'node:path';
 import type { Binding, KernelState, StateOp, WitnessStage } from '../kernel/index.ts';
 import type { DeliveryAdapterOutcome, OutboxPreflightCheck, OutboxRecord, OutboxTransport } from '../runtime/index.ts';
 import type { WitnessStageExecution } from './contracts.ts';
@@ -22,23 +23,75 @@ export interface CommandResult {
 const OUTPUT_LIMIT = 64 * 1024;
 const DEFAULT_TIMEOUT_MS = 60_000;
 
-/** Kills a process with everything it started. A plain kill would leave grandchildren running. */
-function killTree(child: ChildProcess): void {
-  if (child.pid === undefined) return;
-  if (process.platform === 'win32') {
-    spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true }).on('error', () => child.kill());
-    return;
+// The fixed launcher joins its own Job Object before starting a witness. Only the launcher
+// owns the handle. On exit or cancellation Windows closes it and terminates the job, including
+// children whose immediate parent has already exited. No command text is evaluated by PowerShell.
+const JOB_LAUNCHER = `
+$ErrorActionPreference = 'Stop'
+try {
+  Add-Type -TypeDefinition @'
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class WitnessJob {
+  [StructLayout(LayoutKind.Sequential)]
+  struct Basic {
+    public long ProcessTime, JobTime;
+    public uint Flags;
+    public UIntPtr MinSet, MaxSet;
+    public uint ActiveLimit;
+    public UIntPtr Affinity;
+    public uint Priority, Schedule;
   }
-  try {
-    // The child leads its own process group (see `detached` below), so the negative pid addresses the group.
-    process.kill(-child.pid, 'SIGKILL');
-  } catch {
-    child.kill('SIGKILL');
+  [StructLayout(LayoutKind.Sequential)]
+  struct Extended {
+    public Basic Limits;
+    public ulong ReadOps, WriteOps, OtherOps, ReadBytes, WriteBytes, OtherBytes;
+    public UIntPtr ProcessLimit, JobLimit, PeakProcess, PeakJob;
+  }
+  [DllImport("kernel32.dll")] static extern IntPtr CreateJobObjectW(IntPtr attrs, IntPtr name);
+  [DllImport("kernel32.dll")] static extern bool SetInformationJobObject(IntPtr job, int kind, ref Extended data, uint length);
+  [DllImport("kernel32.dll")] static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+  public static int Run() {
+    IntPtr job = CreateJobObjectW(IntPtr.Zero, IntPtr.Zero);
+    Extended settings = new Extended();
+    settings.Limits.Flags = 0x2000; // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    if (job == IntPtr.Zero ||
+        !SetInformationJobObject(job, 9, ref settings, (uint)Marshal.SizeOf(settings)) ||
+        !AssignProcessToJobObject(job, Process.GetCurrentProcess().Handle)) return 250;
+    var input = new StreamReader(Console.OpenStandardInput(), Encoding.UTF8);
+    Directory.SetCurrentDirectory(Encoding.UTF8.GetString(Convert.FromBase64String(input.ReadLine())));
+    string exe = Encoding.UTF8.GetString(Convert.FromBase64String(input.ReadLine()));
+    string args = Encoding.UTF8.GetString(Convert.FromBase64String(input.ReadLine()));
+    byte[] data = Encoding.UTF8.GetBytes(input.ReadToEnd());
+    var start = new ProcessStartInfo(exe, args);
+    start.UseShellExecute = false;
+    start.RedirectStandardInput = true;
+    start.CreateNoWindow = true;
+    using (var child = Process.Start(start)) {
+      try {
+        using (var stdin = child.StandardInput.BaseStream) { stdin.Write(data, 0, data.Length); }
+      } catch (IOException) { /* A checker may finish without reading its input. */ }
+      child.WaitForExit();
+      return child.ExitCode;
+    }
   }
 }
+'@
+  exit [WitnessJob]::Run()
+} catch { exit 250 }
+`;
 
-/** Kills what a command that has ended left in its process group. Only POSIX has such a group. */
-function killLeftovers(child: ChildProcess): void {
+/** Win32 quoting for ProcessStartInfo.Arguments, including quotes and trailing backslashes. */
+function quoteArgument(value: string): string {
+  const escaped = value.replace(/(\\*)"/g, '$1$1\\"').replace(/\\+$/, '$&$&');
+  return `"${escaped}"`;
+}
+
+/** End the entire process group on POSIX. Closing the Job handle does this on Windows. */
+function killGroup(child: ChildProcess): void {
   if (child.pid === undefined || process.platform === 'win32') return;
   try {
     process.kill(-child.pid, 'SIGKILL');
@@ -52,12 +105,25 @@ function killLeftovers(child: ChildProcess): void {
  * killed and the call returns as soon as the process is gone, also when a grandchild still holds
  * the output pipes.
  *
- * A command that ends in time takes its background processes with it on POSIX, where the command
- * leads a process group. On Windows such a process cannot be found after its parent is gone: it
- * keeps running, but it does not hold the caller, because the output pipes are closed here.
+ * POSIX commands lead process groups. Windows commands use a Job Object for each invocation.
  */
-export function runCommand(command: Command, input: unknown, cwd: string, timeoutMs: number): Promise<CommandResult> {
+export function runCommand(command: Command, input: unknown, cwd: string, timeoutMs: number, signal?: AbortSignal): Promise<CommandResult> {
   return new Promise((resolve) => {
+    if (signal?.aborted) {
+      resolve({ exitCode: null, timedOut: false, wallMs: 0, stdout: '', stderr: '' });
+      return;
+    }
+    const job = process.platform === 'win32';
+    const launcher = path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+    const program = job ? launcher : (command[0] as string);
+    const args = job ? ['-NoProfile', '-NonInteractive', '-Command', JOB_LAUNCHER] : command.slice(1);
+    const packet = JSON.stringify(input);
+    const body = job ? [
+      Buffer.from(path.resolve(cwd)).toString('base64'),
+      Buffer.from(command[0] as string).toString('base64'),
+      Buffer.from(command.slice(1).map(quoteArgument).join(' ')).toString('base64'),
+      packet,
+    ].join('\n') : packet;
     const started = performance.now();
     let stdout = '';
     let stderr = '';
@@ -67,30 +133,40 @@ export function runCommand(command: Command, input: unknown, cwd: string, timeou
     const finish = (exitCode: number | null): void => {
       if (settled) return;
       settled = true;
+      signal?.removeEventListener('abort', cancel);
       clearTimeout(timer);
       if (drain) clearTimeout(drain);
-      resolve({ exitCode: timedOut ? null : exitCode, timedOut, wallMs: Math.round(performance.now() - started), stdout, stderr });
+      const failed = timedOut || signal?.aborted || (job && exitCode === 250);
+      resolve({ exitCode: failed ? null : exitCode, timedOut, wallMs: Math.round(performance.now() - started), stdout, stderr });
     };
-    const child = spawn(command[0] as string, command.slice(1), {
-      cwd,
+    const child = spawn(program, args, {
+      // Add-Type's short-lived compiler must not keep the project directory open on cancellation.
+      cwd: job ? path.dirname(launcher) : cwd,
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
       detached: process.platform !== 'win32',
     });
-    const timer = setTimeout(() => {
-      timedOut = true;
-      killTree(child);
+    const cancel = (): void => {
+      if (settled || child.exitCode !== null || child.signalCode !== null) return;
+      clearTimeout(timer);
+      if (job) child.kill();
+      else killGroup(child);
       child.stdout.destroy();
       child.stderr.destroy();
       // Normally `exit` follows at once. This is the last resort for a process that cannot be killed.
       drain = setTimeout(() => finish(null), 1000);
+    };
+    const timer = setTimeout(() => {
+      timedOut = true;
+      cancel();
     }, Math.max(1, timeoutMs));
+    signal?.addEventListener('abort', cancel, { once: true });
     child.stdout.on('data', (chunk: Buffer) => { if (stdout.length < OUTPUT_LIMIT) stdout += chunk.toString('utf8'); });
     child.stderr.on('data', (chunk: Buffer) => { if (stderr.length < OUTPUT_LIMIT) stderr += chunk.toString('utf8'); });
     child.on('error', (err) => { stderr += String(err); finish(null); });
     child.on('exit', (code) => {
-      if (timedOut) { finish(null); return; }
-      killLeftovers(child);
+      killGroup(child);
+      if (timedOut || signal?.aborted) { finish(null); return; }
       // `close` brings the rest of the output. A process that keeps the pipes open must not hold the answer,
       // and the open pipes must not keep the event loop of the caller alive.
       if (!drain) {
@@ -103,7 +179,7 @@ export function runCommand(command: Command, input: unknown, cwd: string, timeou
     });
     child.on('close', (code) => finish(code));
     child.stdin.on('error', () => {});
-    child.stdin.end(JSON.stringify(input));
+    child.stdin.end(body);
   });
 }
 
@@ -155,10 +231,11 @@ export function witnessInput(ctx: WitnessContext, budgetCpuMs: number): unknown 
  * never looser than the CPU time. Exit code 0 is PASS, 1 is FAIL. A timeout, a crash or any other
  * exit code is UNKNOWN, which the kernel does not accept as proof.
  *
- * A near-miss proof is needed when the manifest or the kernel asks for it. Without a passing
- * probe the stage reports FAIL, also where only the manifest asked.
+ * A required near-miss probe must pass. An explicit rejection gives FAIL. Cancellation,
+ * exhausted time and a command that fails to start give UNKNOWN.
  */
 export class CommandWitness {
+  private readonly active = new Set<AbortController>();
   private readonly stages: Partial<Readonly<Record<WitnessStage, ManifestWitnessStage>>>;
   private readonly cwd: string;
 
@@ -172,9 +249,23 @@ export class CommandWitness {
     return this.stages[stage]?.requireNearMiss === true;
   }
 
-  async runStage(ctx: WitnessContext): Promise<WitnessStageExecution> {
+  cancelAll(): void {
+    for (const controller of this.active) controller.abort();
+  }
+
+  async runStage(ctx: WitnessContext, signal?: AbortSignal): Promise<WitnessStageExecution> {
+    const controller = new AbortController();
+    this.active.add(controller);
+    try {
+      return await this.execute(ctx, signal ? AbortSignal.any([controller.signal, signal]) : controller.signal);
+    } finally {
+      this.active.delete(controller);
+    }
+  }
+
+  private async execute(ctx: WitnessContext, signal: AbortSignal): Promise<WitnessStageExecution> {
     const cfg = this.stages[ctx.stage];
-    if (cfg === undefined) return { verifyId: ctx.verifyId, stage: ctx.stage, verdict: 'UNKNOWN', cpuMs: 0, nearMissPassed: false };
+    if (!cfg || signal.aborted) return { verifyId: ctx.verifyId, stage: ctx.stage, verdict: 'UNKNOWN', cpuMs: 0, nearMissPassed: false };
     const needsNearMiss = cfg.requireNearMiss || ctx.requireNearMiss;
     if (cfg.command === undefined) {
       // `accept` has no check, so it cannot show a near miss.
@@ -182,17 +273,19 @@ export class CommandWitness {
     }
     const budget = Math.min(cfg.budgetCpuMs, ctx.budgetCpuMs);
     if (budget <= 0) return { verifyId: ctx.verifyId, stage: ctx.stage, verdict: 'UNKNOWN', cpuMs: 0, nearMissPassed: false };
-    const main = await runCommand(cfg.command, witnessInput(ctx, budget), this.cwd, budget);
+    const main = await runCommand(cfg.command, witnessInput(ctx, budget), this.cwd, budget, signal);
     let verdict: WitnessStageExecution['verdict'] = main.timedOut ? 'UNKNOWN' : main.exitCode === 0 ? 'PASS' : main.exitCode === 1 ? 'FAIL' : 'UNKNOWN';
     let spent = Math.min(main.wallMs, budget);
     let nearMissPassed = false;
     if (verdict === 'PASS' && needsNearMiss) {
       if (cfg.nearMissProbeCommand !== undefined && spent < budget) {
-        const probe = await runCommand(cfg.nearMissProbeCommand, witnessInput(ctx, budget - spent), this.cwd, budget - spent);
+        const probe = await runCommand(cfg.nearMissProbeCommand, witnessInput(ctx, budget - spent), this.cwd, budget - spent, signal);
         nearMissPassed = !probe.timedOut && probe.exitCode === 0;
+        if (!nearMissPassed) verdict = probe.exitCode === 1 ? 'FAIL' : 'UNKNOWN';
         spent = Math.min(budget, spent + probe.wallMs);
+      } else {
+        verdict = cfg.nearMissProbeCommand === undefined ? 'FAIL' : 'UNKNOWN';
       }
-      if (!nearMissPassed) verdict = 'FAIL';
     }
     return { verifyId: ctx.verifyId, stage: ctx.stage, verdict, cpuMs: spent, nearMissPassed };
   }

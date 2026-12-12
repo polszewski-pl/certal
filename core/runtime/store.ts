@@ -128,6 +128,7 @@ export interface EventStore {
 
 export interface OutboxStore {
   listActionable(nowMs: number): readonly OutboxRecord[];
+  nextActionAt?(): number | null;
   getOutboxRecord(effectId: string): OutboxRecord | null;
   recoverInFlight(nowMs: number): readonly OutboxRecord[];
   transitionToInFlight(effectId: string, nowMs: number): OutboxRecord | null;
@@ -426,6 +427,14 @@ export class InMemoryStore implements UnifiedStore {
 
   findLogColumnMismatch(): string | null {
     return null;
+  }
+
+  nextActionAt(): number | null {
+    let first: number | null = null;
+    for (const rec of this.outbox.values()) {
+      if ((rec.status === 'INTENT' || rec.status === 'UNKNOWN') && (first === null || rec.nextRetryAtMs < first)) first = rec.nextRetryAtMs;
+    }
+    return first;
   }
 
   listActionable(nowMs: number): readonly OutboxRecord[] {
@@ -1035,6 +1044,11 @@ export class SQLiteStore implements UnifiedStore {
       nextRetryAtMs: Number(row.next_retry_at_ms),
       updatedAtMs: Number(row.updated_at_ms),
     };
+  }
+
+  nextActionAt(): number | null {
+    const row = this.db.prepare("SELECT MIN(next_retry_at_ms) AS due FROM outbox_intents WHERE status IN ('INTENT','UNKNOWN')").get();
+    return row?.due == null ? null : Number(row.due);
   }
 
   listActionable(nowMs: number): readonly OutboxRecord[] {
