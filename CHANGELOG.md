@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.5.1
+
+- Test delayed receipt lookup on both sides of the retry deadline using an injected clock. Verify recovery across restart and a single delivery in each case.
+- Add opt-in Windows launcher timing diagnostics without extending command deadlines.
+
+### Upgrade
+
+Existing projects keep their manifest and SQLite schema. Windows command timings are disabled by default. Adapter callers can pass `{ timings: true }` to `runCommand` to inspect completed launcher phases.
+
 ## 0.5.0
 
 - Add versioned JSON witness results, checked path applicability, and versioned batch evidence.

@@ -299,6 +299,8 @@ export function readStatus(cwd: string): { readonly status: HostStatus; readonly
 
 export interface HostOptions {
   readonly cwd: string;
+  /** Epoch milliseconds for the runtime. Its persisted monotonic clamp still applies. */
+  readonly clock?: () => number;
   readonly watch?: boolean;
   /** Start the signed operator endpoint and take ownership of the state directory. Default: true. */
   readonly serveOperator?: boolean;
@@ -362,7 +364,7 @@ export class CertalHost {
       const store = new SQLiteStore(dbPath);
       try {
         const fresh = store.getLastServerSeq() === 0;
-        runtime = new CertalRuntime({ store, hooks: hooksFor(keys), ...(fresh ? { policyOverrides: manifest.policy } : {}) });
+        runtime = new CertalRuntime({ store, hooks: hooksFor(keys), ...(options.clock ? {clock: options.clock} : {}), ...(fresh ? { policyOverrides: manifest.policy } : {}) });
       } catch (err) {
         store.close();
         throw err;

@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import type { Binding, KernelState, StateOp, WitnessStage } from '../kernel/index.ts';
 import type { DeliveryAdapterOutcome, OutboxPreflightCheck, OutboxRecord, OutboxTransport } from '../runtime/index.ts';
@@ -20,6 +21,15 @@ export interface CommandResult {
   readonly stdout: string;
   readonly stdoutTruncated?: boolean;
   readonly stderr: string;
+  /** Opt-in diagnostics only. A missing duration means that phase did not report completion. */
+  readonly windowsTimings?: WindowsTimings;
+}
+
+export interface WindowsTimings {
+  readonly powerShellMs?: number;
+  readonly compileMs?: number;
+  readonly launchMs?: number;
+  readonly commandMs?: number;
 }
 
 const OUTPUT_LIMIT = 64 * 1024;
@@ -31,7 +41,12 @@ const DEFAULT_TIMEOUT_MS = 60_000;
 const JOB_LAUNCHER = `
 $ErrorActionPreference = 'Stop'
 try {
-  Add-Type -TypeDefinition @'
+  $clock = $null
+  if ($marker) {
+    [Console]::Error.Write($marker + ':ready;')
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+  }
+  Microsoft.PowerShell.Utility\\Add-Type -TypeDefinition @'
 using System;
 using System.Diagnostics;
 using System.IO;
@@ -56,7 +71,7 @@ public static class WitnessJob {
   [DllImport("kernel32.dll")] static extern IntPtr CreateJobObjectW(IntPtr attrs, IntPtr name);
   [DllImport("kernel32.dll")] static extern bool SetInformationJobObject(IntPtr job, int kind, ref Extended data, uint length);
   [DllImport("kernel32.dll")] static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
-  public static int Run() {
+  public static int Run(Stopwatch clock, string marker) {
     IntPtr job = CreateJobObjectW(IntPtr.Zero, IntPtr.Zero);
     Extended settings = new Extended();
     settings.Limits.Flags = 0x2000; // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
@@ -73,18 +88,38 @@ public static class WitnessJob {
     start.RedirectStandardInput = true;
     start.CreateNoWindow = true;
     using (var child = Process.Start(start)) {
+      if (clock != null) Console.Error.Write(marker + ":launched:" + clock.ElapsedMilliseconds + ";");
       try {
         using (var stdin = child.StandardInput.BaseStream) { stdin.Write(data, 0, data.Length); }
       } catch (IOException) { /* A checker may finish without reading its input. */ }
       child.WaitForExit();
+      if (clock != null) Console.Error.Write(marker + ":exited:" + clock.ElapsedMilliseconds + ";");
       return child.ExitCode;
     }
   }
 }
 '@
-  exit [WitnessJob]::Run()
+  if ($marker) { [Console]::Error.Write($marker + ':compiled:' + $clock.ElapsedMilliseconds + ';') }
+  exit [WitnessJob]::Run($clock, $marker)
 } catch { exit 250 }
 `;
+
+// Only the fixed launcher emits timing records, never witness data or arguments. The
+// per-call marker lets a command write arbitrary text without colliding with other calls.
+function extractTimings(text: string, marker: string, readyMs: number): { stderr: string; windowsTimings: WindowsTimings } {
+  const compiled = text.match(new RegExp(`${marker}:compiled:(\\d+);`));
+  const launched = text.match(new RegExp(`${marker}:launched:(\\d+);`));
+  const exited = text.match(new RegExp(`${marker}:exited:(\\d+);`));
+  return {
+    stderr: text.replace(new RegExp(`${marker}:(?:ready|(?:compiled|launched|exited):\\d+);`, 'g'), '').slice(0, OUTPUT_LIMIT),
+    windowsTimings: {
+      ...(text.includes(`${marker}:ready;`) ? { powerShellMs: readyMs } : {}),
+      ...(compiled ? { compileMs: Number(compiled[1]) } : {}),
+      ...(compiled && launched ? { launchMs: Number(launched[1]) - Number(compiled[1]) } : {}),
+      ...(launched && exited ? { commandMs: Number(exited[1]) - Number(launched[1]) } : {}),
+    },
+  };
+}
 
 /** Win32 quoting for ProcessStartInfo.Arguments, including quotes and trailing backslashes. */
 function quoteArgument(value: string): string {
@@ -109,7 +144,7 @@ function killGroup(child: ChildProcess): void {
  *
  * POSIX commands lead process groups. Windows commands use a Job Object for each invocation.
  */
-export function runCommand(command: Command, input: unknown, cwd: string, timeoutMs: number, signal?: AbortSignal): Promise<CommandResult> {
+export function runCommand(command: Command, input: unknown, cwd: string, timeoutMs: number, signal?: AbortSignal, options?: { timings?: boolean }): Promise<CommandResult> {
   return new Promise((resolve) => {
     if (signal?.aborted) {
       resolve({ exitCode: null, timedOut: false, wallMs: 0, stdout: '', stderr: '' });
@@ -118,7 +153,8 @@ export function runCommand(command: Command, input: unknown, cwd: string, timeou
     const job = process.platform === 'win32';
     const launcher = path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
     const program = job ? launcher : (command[0] as string);
-    const args = job ? ['-NoProfile', '-NonInteractive', '-Command', JOB_LAUNCHER] : command.slice(1);
+    const trace = job && options?.timings ? randomUUID() : '';
+    const args = job ? ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', `$marker = '${trace}'\n${JOB_LAUNCHER}`] : command.slice(1);
     const packet = JSON.stringify(input);
     const body = job ? [
       Buffer.from(path.resolve(cwd)).toString('base64'),
@@ -130,6 +166,7 @@ export function runCommand(command: Command, input: unknown, cwd: string, timeou
     let stdout = '';
     let stdoutBytes = 0;
     let stderr = '';
+    let readyMs = 0;
     let timedOut = false;
     let settled = false;
     let drain: NodeJS.Timeout | null = null;
@@ -140,7 +177,8 @@ export function runCommand(command: Command, input: unknown, cwd: string, timeou
       clearTimeout(timer);
       if (drain) clearTimeout(drain);
       const failed = timedOut || signal?.aborted || (job && exitCode === 250);
-      resolve({ exitCode: failed ? null : exitCode, timedOut, wallMs: Math.round(performance.now() - started), stdout, stderr,
+      resolve({ exitCode: failed ? null : exitCode, timedOut, wallMs: Math.round(performance.now() - started), stdout,
+        ...(trace ? extractTimings(stderr, trace, readyMs) : { stderr }),
         ...(stdoutBytes > OUTPUT_LIMIT ? { stdoutTruncated: true } : {}) });
     };
     const child = spawn(program, args, {
@@ -170,7 +208,11 @@ export function runCommand(command: Command, input: unknown, cwd: string, timeou
       stdoutBytes += Buffer.byteLength(chunk);
       if (stdoutBytes <= OUTPUT_LIMIT) stdout += chunk;
     });
-    child.stderr.on('data', (chunk: Buffer) => { if (stderr.length < OUTPUT_LIMIT) stderr += chunk.toString('utf8'); });
+    child.stderr.setEncoding('utf8');
+    child.stderr.on('data', (chunk: string) => {
+      if (trace && !stderr) readyMs = Math.round(performance.now() - started);
+      if (stderr.length < OUTPUT_LIMIT + (trace ? 256 : 0)) stderr += chunk;
+    });
     child.on('error', (err) => { stderr += String(err); finish(null); });
     child.on('exit', (code) => {
       killGroup(child);

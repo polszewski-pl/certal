@@ -157,25 +157,27 @@ test('mcp over HTTP: the agent is the owner of the token, not the name in a head
 });
 
 test('commands: a timeout kills the whole process tree and returns at once', async (t) => {
+  const stages = ({ windowsTimings }: Awaited<ReturnType<typeof runCommand>>) =>
+    windowsTimings ? `, windowsTimings=${JSON.stringify(windowsTimings)}` : '';
   // Verify a complete launch before deliberately interrupting one. Windows
   // includes PowerShell startup and Add-Type compilation in each deadline.
-  const quick = await runCommand([node, '-e', "process.stdin.resume(); process.stdin.on('end', () => { console.log('done'); process.exit(3); })"], { a: 1 }, os.tmpdir(), 5000);
-  t.diagnostic(`initial command: ${quick.wallMs} ms, timedOut=${quick.timedOut}, exit=${quick.exitCode}`);
+  const quick = await runCommand([node, '-e', "process.stdin.resume(); process.stdin.on('end', () => { console.log('done'); process.exit(3); })"], { a: 1 }, os.tmpdir(), 5000, undefined, { timings: true });
+  t.diagnostic(`initial command: ${quick.wallMs} ms, timedOut=${quick.timedOut}, exit=${quick.exitCode}${stages(quick)}`);
   assert.deepEqual([quick.timedOut, quick.exitCode, quick.stdout.trim()], [false, 3, 'done']);
 
   const grandchild = "setTimeout(() => {}, 300000)";
   const child = `const { spawn } = require('node:child_process'); const g = spawn(process.execPath, ['-e', ${JSON.stringify(grandchild)}], { stdio: 'inherit' }); console.log(g.pid); setTimeout(() => {}, 300000);`;
   // The call returns close to the limit, although a grandchild holds the output pipes.
   const started = performance.now();
-  const fast = await runCommand([node, '-e', child], {}, os.tmpdir(), 500);
+  const fast = await runCommand([node, '-e', child], {}, os.tmpdir(), 500, undefined, { timings: true });
   const elapsed = performance.now() - started;
-  t.diagnostic(`short deadline: ${Math.round(elapsed)} ms, timedOut=${fast.timedOut}`);
+  t.diagnostic(`short deadline: ${Math.round(elapsed)} ms, timedOut=${fast.timedOut}${stages(fast)}`);
   assert.deepEqual([fast.timedOut, fast.exitCode], [true, null]);
   assert.ok(elapsed < 2000, `returned after ${Math.round(elapsed)} ms`);
 
   // With time to start, the child reports the grandchild, and the grandchild is gone after the timeout.
-  const result = await runCommand([node, '-e', child], {}, os.tmpdir(), 3000);
-  t.diagnostic(`process tree: ${result.wallMs} ms, timedOut=${result.timedOut}, outputBytes=${Buffer.byteLength(result.stdout)}`);
+  const result = await runCommand([node, '-e', child], {}, os.tmpdir(), 3000, undefined, { timings: true });
+  t.diagnostic(`process tree: ${result.wallMs} ms, timedOut=${result.timedOut}, outputBytes=${Buffer.byteLength(result.stdout)}${stages(result)}`);
   assert.equal(result.timedOut, true);
   const pid = Number(result.stdout.trim());
   assert.ok(Number.isInteger(pid) && pid > 0, `the child reported the grandchild pid: ${result.stdout}`);
@@ -185,9 +187,22 @@ test('commands: a timeout kills the whole process tree and returns at once', asy
   }
   assert.equal(alive, false, `the grandchild ${pid} is still running`);
 
-  const missing = await runCommand(['certal-no-such-program'], {}, os.tmpdir(), 1000);
-  t.diagnostic(`missing program: ${missing.wallMs} ms, timedOut=${missing.timedOut}, exit=${missing.exitCode}`);
+  const missing = await runCommand(['certal-no-such-program'], {}, os.tmpdir(), 1000, undefined, { timings: true });
+  t.diagnostic(`missing program: ${missing.wallMs} ms, timedOut=${missing.timedOut}, exit=${missing.exitCode}${stages(missing)}`);
   assert.deepEqual([missing.timedOut, missing.exitCode], [false, null]);
+});
+
+test('commands: opt-in launcher timing keeps the command streams and exit code intact', async () => {
+  const command = [node, '-e', "process.stdout.write('out'); process.stderr.write('err'); process.exitCode = 4"] as const;
+  const result = await runCommand(command, {}, os.tmpdir(), 5000, undefined, { timings: true });
+  assert.deepEqual([result.stdout, result.stderr, result.exitCode], ['out', 'err', 4]);
+  if (process.platform === 'win32') {
+    const stages = result.windowsTimings;
+    assert.ok(stages);
+    for (const ms of [stages.powerShellMs, stages.compileMs, stages.launchMs, stages.commandMs]) {
+      assert.ok(typeof ms === 'number' && ms >= 0);
+    }
+  } else assert.equal(result.windowsTimings, undefined);
 });
 
 test('certal mcp: a bad --listen or a busy port ends the process with code 1 and leaves no owner file', async () => {
