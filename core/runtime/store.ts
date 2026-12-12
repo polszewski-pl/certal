@@ -87,7 +87,16 @@ export interface CommitStepExtras {
   readonly effectStatusAfter?: EffectStatus | null;
 }
 
+type CheckpointIndex = Required<Pick<DeterministicHooks, 'lookupOpId' | 'isApprovalSpent' | 'lookupEffectKey' | 'lookupClusterOutcome'>>;
+
+function clusterAt(maxSeq: number, clean: number | null, violation: number | null): 'CLEAN' | 'VIOLATION' | null {
+  if (violation !== null && violation <= maxSeq) return 'VIOLATION';
+  return clean !== null && clean <= maxSeq ? 'CLEAN' : null;
+}
+
 export interface EventStore {
+  /** Point lookups limited to the checkpoint prefix. Older stores may provide only the bulk readers below. */
+  checkpointIndex?(maxSeq: number): CheckpointIndex;
   getLastPersistedNowMs(): number;
   getLastServerSeq(): number;
   lookupOpId(opId: string): OpIndexRecord | null;
@@ -293,6 +302,27 @@ export class InMemoryStore implements UnifiedStore {
   lookupEffectKey(recipientId: string, effectKey: string): EffectKeyRecord | null {
     const rec = this.effectKeys.get(`${recipientId}\0${effectKey}`);
     return rec ? { effectId: rec.effectId, payloadHash: rec.payloadHash } : null;
+  }
+
+  checkpointIndex(maxSeq: number): CheckpointIndex {
+    return {
+      lookupOpId: (opId) => {
+        const rec = this.opIndex.get(opId);
+        return rec && rec.serverSeq <= maxSeq ? rec : null;
+      },
+      isApprovalSpent: (id) => {
+        const seq = this.spentApprovals.get(id);
+        return seq !== undefined && seq <= maxSeq;
+      },
+      lookupClusterOutcome: (toolId, clusterId) => {
+        const rec = this.clustersIndex.get(`${toolId}\0${clusterId}`);
+        return rec ? clusterAt(maxSeq, rec.firstCleanSeq, rec.firstViolationSeq) : null;
+      },
+      lookupEffectKey: (recipientId, effectKey) => {
+        const rec = this.effectKeys.get(`${recipientId}\0${effectKey}`);
+        return rec && rec.serverSeq <= maxSeq ? { effectId: rec.effectId, payloadHash: rec.payloadHash } : null;
+      },
+    };
   }
 
   readEffectKeysUpTo(maxSeq: number): readonly StoredEffectKey[] {
@@ -844,6 +874,31 @@ export class SQLiteStore implements UnifiedStore {
     return row ? { effectId: row.effect_id, payloadHash: row.payload_hash } : null;
   }
 
+  checkpointIndex(maxSeq: number): CheckpointIndex {
+    const op = this.db.prepare(
+      'SELECT op_id, payload_hash, decision_json, applied, server_seq, undo_report_json FROM op_index WHERE op_id = ? AND server_seq <= ?',
+    );
+    const spent = this.db.prepare('SELECT 1 FROM spent_approvals WHERE approval_id = ? AND server_seq <= ?');
+    const key = this.db.prepare('SELECT effect_id, payload_hash FROM effect_keys WHERE recipient_id = ? AND effect_key = ? AND server_seq <= ?');
+    return {
+      lookupOpId: (opId) => {
+        const row = op.get(opId, maxSeq) as Parameters<typeof this.mapOpIndexRow>[0] | undefined;
+        return row ? this.mapOpIndexRow(row) : null;
+      },
+      isApprovalSpent: (id) => spent.get(id, maxSeq) !== undefined,
+      lookupClusterOutcome: (toolId, clusterId) => {
+        const row = this.stmtLookupCluster.get(toolId, clusterId) as
+          | { first_clean_seq: number | null; first_violation_seq: number | null }
+          | undefined;
+        return row ? clusterAt(maxSeq, row.first_clean_seq, row.first_violation_seq) : null;
+      },
+      lookupEffectKey: (recipientId, effectKey) => {
+        const row = key.get(recipientId, effectKey, maxSeq) as { effect_id: string; payload_hash: string } | undefined;
+        return row ? { effectId: row.effect_id, payloadHash: row.payload_hash } : null;
+      },
+    };
+  }
+
   readEffectKeysUpTo(maxSeq: number): readonly StoredEffectKey[] {
     const rows = this.stmtReadEffectKeysUpTo.all(maxSeq) as Array<{ recipient_id: string; effect_key: string; effect_id: string; payload_hash: string }>;
     return rows.map((row) => ({ recipientId: row.recipient_id, effectKey: row.effect_key, effectId: row.effect_id, payloadHash: row.payload_hash }));
@@ -1197,7 +1252,12 @@ export function replayFromStore(
     if (actualCpHash !== checkpoint.stateHash) {
       throw new Error('CHECKPOINT_HASH_MISMATCH');
     }
-    // Read straight from the op_index, spent_approvals and clusters_index tables. No readLogFrom(0).
+  }
+
+  const rows = store.readLogFrom(state.serverSeq);
+  const prefix = checkpoint && rows.length > 0 ? store.checkpointIndex?.(checkpoint.serverSeq) : undefined;
+  if (checkpoint && rows.length > 0 && !prefix) {
+    // Compatibility path for external stores without sequence-bounded point lookups.
     for (const rec of store.readOpIndexUpTo(checkpoint.serverSeq)) {
       seenOps.set(rec.opId, rec);
     }
@@ -1212,13 +1272,16 @@ export function replayFromStore(
     }
   }
 
+  // Operations and effect keys keep their first record, even on a later conflict. A cluster,
+  // in contrast, may change from CLEAN to VIOLATION in the replayed tail.
   const replayHooks: DeterministicHooks = {
     ...hooks,
-    lookupOpId: (opId: string) => seenOps.get(opId) ?? null,
-    isApprovalSpent: (approvalId: string) => spentSet.has(approvalId),
-    lookupEffectKey: (recipientId: string, effectKey: string) => effectKeys.get(`${recipientId}\0${effectKey}`) ?? null,
+    lookupOpId: (opId: string) => prefix?.lookupOpId(opId) ?? seenOps.get(opId) ?? null,
+    isApprovalSpent: (approvalId: string) => spentSet.has(approvalId) || (prefix?.isApprovalSpent(approvalId) ?? false),
+    lookupEffectKey: (recipientId: string, effectKey: string) =>
+      prefix?.lookupEffectKey(recipientId, effectKey) ?? effectKeys.get(`${recipientId}\0${effectKey}`) ?? null,
     lookupClusterOutcome: (toolId: string, clusterId: string) =>
-      clusterMap.get(`${toolId}\0${clusterId}`) ?? null,
+      clusterMap.get(`${toolId}\0${clusterId}`) ?? prefix?.lookupClusterOutcome(toolId, clusterId) ?? null,
   };
 
   const audit = options?.fromGenesis === true && options.audit === true;
@@ -1240,7 +1303,6 @@ export function replayFromStore(
   const loggedOps = new Set<string>();
   checkCheckpoint();
 
-  const rows = store.readLogFrom(state.serverSeq);
   for (const row of rows) {
     if (row.entry.hashAlg !== HASH_ALG) {
       throw new Error(`UNSUPPORTED_HASH_ALG at seq=${row.entry.serverSeq}`);

@@ -147,8 +147,17 @@
       "additionalProperties": false,
       "required": ["budgetCpuMs", "requireNearMiss"],
       "oneOf": [{ "required": ["command"] }, { "required": ["builtin"] }],
+      "allOf": [
+        { "if": { "required": ["resultMode"] }, "then": { "required": ["command"] } },
+        { "if": { "required": ["whenPathsMatch"] }, "then": { "required": ["resultMode"], "properties": { "resultMode": { "const": "json-v1" } } } }
+      ],
       "properties": {
         "command": { "$ref": "#/$defs/command" },
+        "resultMode": { "enum": ["exit-code", "json-v1"], "default": "exit-code" },
+        "whenPathsMatch": {
+          "type": "array", "minItems": 1, "items": { "type": "string", "minLength": 1 },
+          "description": "Path applicability for a required stage. The JSON witness must still acknowledge the decision."
+        },
         "builtin": { "const": "accept" },
         "budgetCpuMs": { "$ref": "#/$defs/count" },
         "requireNearMiss": { "type": "boolean" },

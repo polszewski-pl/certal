@@ -53,6 +53,9 @@ export interface WitnessStageExecution {
   readonly verdict: WitnessVerdictCode;
   readonly cpuMs: number;
   readonly nearMissPassed: boolean;
+  readonly evidenceDigest?: string;
+  readonly probeEvidenceDigest?: string;
+  readonly applicability?: 'REQUIRED' | 'NOT_APPLICABLE';
   readonly optimization?: OptimizationVector;
 }
 

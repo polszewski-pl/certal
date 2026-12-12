@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
-import { patternProblem } from './file-watcher.ts';
+import { matchGlob, normalizeObjectPath, patternProblem } from './file-watcher.ts';
 import type { ScopePaths } from './file-watcher.ts';
 import path from 'node:path';
 import { DEFAULT_POLICY, validatePolicyBounds } from '../kernel/index.ts';
@@ -49,6 +49,19 @@ export interface ManifestWitnessStage {
   readonly budgetCpuMs: number;
   readonly requireNearMiss: boolean;
   readonly nearMissProbeCommand?: Command;
+  readonly resultMode?: 'exit-code' | 'json-v1';
+  readonly whenPathsMatch?: readonly string[];
+}
+
+/** Only complete evidence for the proposed objects can mark a stage as inapplicable. */
+export function witnessApplies(patterns: readonly string[], paths: readonly string[], proposed: readonly string[]): boolean {
+  if (!paths.length || !patterns.length || !proposed.length) return true;
+  if (patterns.some((p) => patternProblem(p) !== null)) return true;
+  const actual = new Set(paths.map(normalizeObjectPath));
+  const expected = new Set(proposed.map(normalizeObjectPath));
+  if (actual.has(null) || expected.has(null) || expected.size !== actual.size) return true;
+  for (const p of expected) if (!p || !actual.has(p) || patterns.some((pattern) => matchGlob(pattern, p))) return true;
+  return false;
 }
 
 export interface ManifestOperator {
@@ -239,6 +252,14 @@ export function validateManifest(raw: unknown, label = MANIFEST_FILE): string[] 
         if (hasCommand && !isCommand(w.command)) bad(`witness.${stage}.command must be a non-empty list of strings`);
         if (w.builtin !== undefined && w.builtin !== 'accept') bad(`witness.${stage}.builtin must be "accept"`);
         if (w.nearMissProbeCommand !== undefined && !isCommand(w.nearMissProbeCommand)) bad(`witness.${stage}.nearMissProbeCommand must be a non-empty list of strings`);
+        if (w.resultMode !== undefined && w.resultMode !== 'exit-code' && w.resultMode !== 'json-v1') bad(`witness.${stage}.resultMode must be "exit-code" or "json-v1"`);
+        if (w.resultMode !== undefined && !hasCommand) bad(`witness.${stage}.resultMode needs a command`);
+        if (w.whenPathsMatch !== undefined) {
+          if (w.resultMode !== 'json-v1') bad(`witness.${stage}.whenPathsMatch needs json-v1`);
+          if (!Array.isArray(w.whenPathsMatch) || w.whenPathsMatch.length === 0 || !w.whenPathsMatch.every((p) => isText(p) && patternProblem(p) === null)) {
+            bad(`witness.${stage}.whenPathsMatch needs a non-empty list of relative path patterns`);
+          }
+        }
       }
     }
   }
@@ -354,6 +375,8 @@ function mergeLayer(parent: Layer, child: CertalManifest, label: string, violati
       no(`witness.${stage} is declared by a parent and its commands cannot change`);
     } else if (cfg.budgetCpuMs > existing.budgetCpuMs) no(`witness.${stage}.budgetCpuMs = ${cfg.budgetCpuMs} raises the parent budget ${existing.budgetCpuMs}`);
     else if (existing.requireNearMiss && !cfg.requireNearMiss) no(`witness.${stage}.requireNearMiss cannot be switched off in a subdirectory`);
+    else if ((existing.resultMode ?? 'exit-code') !== (cfg.resultMode ?? 'exit-code')) no(`witness.${stage}.resultMode cannot change in a subdirectory`);
+    else if (cfg.whenPathsMatch !== undefined && !same(existing.whenPathsMatch, cfg.whenPathsMatch)) no(`witness.${stage}.whenPathsMatch cannot narrow an inherited stage`);
     else witness[stage] = cfg;
   }
 

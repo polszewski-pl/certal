@@ -4,12 +4,20 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_call:
+    outputs:
+      package_id:
+        description: Immutable artifact containing the tested npm package
+        value: ${{ jobs.package.outputs.package_id }}
+      package_sha256:
+        description: SHA-256 of the tested tarball
+        value: ${{ jobs.package.outputs.package_sha256 }}
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -33,6 +41,25 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: npm run test:mutations
+      - run: npm run build
+
+  compatibility:
+    name: compatibility (node ${{ matrix.node }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ['24.0.0', '26']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - run: node tools/check-sqlite.mjs
+      - run: npm ci
+      - run: npm run check
       - run: npm run build
 
   formal-gate:
@@ -61,3 +88,43 @@ jobs:
       - run: lake --version
       - run: npm ci
       - run: npm run check:formal
+
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      package_id: ${{ steps.upload.outputs.artifact-id }}
+      package_sha256: ${{ steps.pack.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - name: Install the tarball in an empty project and run it
+        id: pack
+        run: |
+          mkdir "$RUNNER_TEMP/package"
+          npm pack --pack-destination "$RUNNER_TEMP/package"
+          version="$(node -p "require('./package.json').version")"
+          archive="$RUNNER_TEMP/package/certal-$version.tgz"
+          digest="$(sha256sum "$archive")"
+          echo "sha256=${digest%% *}" >> "$GITHUB_OUTPUT"
+          work="$(mktemp -d)"
+          cd "$work"
+          npm init -y > /dev/null
+          npm install --no-audit --no-fund "$archive"
+          export CERTAL_HOME="$work/operator-home"
+          npx --no-install certal init --preset sdk
+          npx --no-install certal status --agent
+          node --input-type=module -e "await Promise.all(['certal/kernel','certal/runtime','certal/adapters','certal/mcp'].map((m) => import(m)))"
+          echo "$digest" | sha256sum --check
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.ref_type == 'tag'
+        id: upload
+        with:
+          name: certal-npm-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/package/*.tgz
+          if-no-files-found: error
+          compression-level: 0

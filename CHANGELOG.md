@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.5.0
+
+- Add versioned JSON witness results, checked path applicability, and versioned batch evidence.
+- Read checkpoint indexes on demand. Full offline audits still replay the entire log.
+- Verify the same archive throughout the release workflow and include formal checks on the tag.
+
+### Upgrade
+
+Existing exit-code witnesses still run. Opt into the structured protocol per stage. See docs/witness-results.md. The runtime keeps the existing log schema.
+
 ## 0.4.0
 
 - Resume pending reconciliation from SQLite after the retry delay, including after a restart. The MCP client can poll the batch receipt.

@@ -33,6 +33,17 @@ interface Receipt {
   readonly batchId: string;
   readonly taskStatus: string;
   readonly deliveryStatus: DeliveryStatus;
+  readonly evidence?: {
+    readonly version: 1;
+    readonly tool: 'certal';
+    readonly toolVersion: string;
+    readonly operationId: string;
+    readonly inputHash: string;
+    readonly decision: 'ALLOW';
+    readonly outcome: DeliveryStatus;
+    readonly scope: { readonly scopeId: string; readonly attemptId: string; readonly committedAtSeq: number };
+    readonly evidenceDigest: string;
+  };
   readonly effects: readonly { readonly effectId: string; readonly status: string }[];
 }
 
@@ -219,7 +230,7 @@ export class McpGateway {
     this.host = host;
   }
 
-  private receipt(batchId: string): Receipt {
+  private receipt(batchId: string, includeEvidence = true): Receipt {
     const { taskStatus, batches, effects: all } = this.state;
     const batch = batches.find((b) => b.batchId === batchId);
     const effects = all.filter((e) => e.batchId === batchId).map(({ effectId, status }) => ({ effectId, status }));
@@ -229,7 +240,15 @@ export class McpGateway {
     else if (effects.some((e) => ['DELIVERY_FAILED', 'ABORTED_EXPIRED', 'RECONCILE_EXHAUSTED', 'COMP_FAILED', 'MANUAL_COMPENSATION_REQUIRED'].includes(e.status))) deliveryStatus = 'FAILED';
     else if (effects.length < batch.effectIds.length || effects.some((e) => e.status !== 'APPLIED' && e.status !== 'COMPENSATED')) deliveryStatus = 'PENDING';
     else deliveryStatus = effects.some((e) => e.status === 'COMPENSATED') ? 'REVERSED' : 'APPLIED';
-    return { batchId, taskStatus, deliveryStatus, effects };
+    const receipt = { batchId, taskStatus, deliveryStatus, effects };
+    if (!batch || !includeEvidence) return receipt;
+    const scope = { scopeId: batch.scopeId, attemptId: batch.attemptId, committedAtSeq: batch.committedAtSeq };
+    const inputHash = hashCanonical('batch_ops', 1, batch.ops);
+    return { ...receipt, evidence: {
+      version: 1, tool: 'certal', toolVersion: packageVersion(), operationId: batchId,
+      inputHash, decision: 'ALLOW', outcome: deliveryStatus, scope,
+      evidenceDigest: hashCanonical('delivery_receipt', 1, { ...receipt, scope, inputHash }),
+    } };
   }
 
   private get state() {
@@ -359,9 +378,17 @@ export class McpGateway {
     for (let guard = 0; guard < 8; guard += 1) {
       const verify = last.intents.find((i) => i.kind === 'Verify');
       if (!verify || verify.kind !== 'Verify') break;
-      const run = await this.host.witness.runStage({ verifyId: verify.verifyId, attemptId, stage: verify.stage, binding: verify.binding, scopeId, classId, toolId, ops, budgetCpuMs: verify.budgetCpuMs, requireNearMiss: verify.requireNearMiss });
+      const fileScope = this.host.manifest.scopes.find((scope) => scope.id === scopeId && scope.paths.length > 0);
+      const pathEvidence = fileScope ? { attemptId, verifyId: verify.verifyId, binding: verify.binding, paths: objectIds } : undefined;
+      const run = await this.host.witness.runStage({
+        verifyId: verify.verifyId, attemptId, stage: verify.stage, binding: verify.binding, scopeId, classId,
+        toolId, ops, budgetCpuMs: verify.budgetCpuMs, requireNearMiss: verify.requireNearMiss,
+      }, undefined, pathEvidence);
+      // The verdict's operation ID is already recorded and replayed. Keep legacy IDs unchanged.
+      const evidence = run.applicability
+        ? `:v1:${run.applicability}:${run.evidenceDigest ?? '-'}:${run.probeEvidenceDigest ?? '-'}` : '';
       last = await this.host.systemPort.submit(
-        `${attemptId}:witness:${verify.stage}`,
+        `${attemptId}:witness:${verify.stage}${evidence}`,
         { origin: { kind: 'System', actorId: 'certal-witness' }, roles: ['witness'], authMethod: 'internal' },
         {
           kind: 'WitnessVerdict',
@@ -420,7 +447,7 @@ export class McpGateway {
     await this.host.drainOutbox();
     const batch = this.state.batches.find((b) => b.attemptId === attemptId);
     if (!batch) return this.fromStep(res, attempt.scopeId, 'stop_and_ask_operator', { attemptId });
-    const receipt = this.receipt(batch.batchId);
+    const receipt = this.receipt(batch.batchId, false);
     const next = receipt.taskStatus === 'HALTED' ? 'stop'
       : receipt.taskStatus !== 'ACTIVE' ? 'stop_and_ask_operator'
       : receipt.deliveryStatus === 'PENDING' ? 'certal_status'
