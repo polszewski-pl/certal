@@ -4,6 +4,7 @@ import path from 'node:path';
 import type { Binding, KernelState, StateOp, WitnessStage } from '../kernel/index.ts';
 import type { DeliveryAdapterOutcome, OutboxPreflightCheck, OutboxRecord, OutboxTransport } from '../runtime/index.ts';
 import type { WitnessStageExecution } from './contracts.ts';
+import { witnessApplies } from './manifest.ts';
 import type { Command, ManifestTool, ManifestWitnessStage } from './manifest.ts';
 
 /**
@@ -17,6 +18,7 @@ export interface CommandResult {
   readonly timedOut: boolean;
   readonly wallMs: number;
   readonly stdout: string;
+  readonly stdoutTruncated?: boolean;
   readonly stderr: string;
 }
 
@@ -126,6 +128,7 @@ export function runCommand(command: Command, input: unknown, cwd: string, timeou
     ].join('\n') : packet;
     const started = performance.now();
     let stdout = '';
+    let stdoutBytes = 0;
     let stderr = '';
     let timedOut = false;
     let settled = false;
@@ -137,7 +140,8 @@ export function runCommand(command: Command, input: unknown, cwd: string, timeou
       clearTimeout(timer);
       if (drain) clearTimeout(drain);
       const failed = timedOut || signal?.aborted || (job && exitCode === 250);
-      resolve({ exitCode: failed ? null : exitCode, timedOut, wallMs: Math.round(performance.now() - started), stdout, stderr });
+      resolve({ exitCode: failed ? null : exitCode, timedOut, wallMs: Math.round(performance.now() - started), stdout, stderr,
+        ...(stdoutBytes > OUTPUT_LIMIT ? { stdoutTruncated: true } : {}) });
     };
     const child = spawn(program, args, {
       // Add-Type's short-lived compiler must not keep the project directory open on cancellation.
@@ -161,7 +165,11 @@ export function runCommand(command: Command, input: unknown, cwd: string, timeou
       cancel();
     }, Math.max(1, timeoutMs));
     signal?.addEventListener('abort', cancel, { once: true });
-    child.stdout.on('data', (chunk: Buffer) => { if (stdout.length < OUTPUT_LIMIT) stdout += chunk.toString('utf8'); });
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', (chunk: string) => {
+      stdoutBytes += Buffer.byteLength(chunk);
+      if (stdoutBytes <= OUTPUT_LIMIT) stdout += chunk;
+    });
     child.stderr.on('data', (chunk: Buffer) => { if (stderr.length < OUTPUT_LIMIT) stderr += chunk.toString('utf8'); });
     child.on('error', (err) => { stderr += String(err); finish(null); });
     child.on('exit', (code) => {
@@ -196,6 +204,48 @@ export interface WitnessContext {
   readonly budgetCpuMs: number;
   /** True when the kernel itself requires a near-miss proof for this stage. */
   readonly requireNearMiss: boolean;
+}
+
+/** Supplied by the host, never read from the caller's free-form inputs. */
+export interface WitnessPathEvidence {
+  readonly verifyId: string;
+  readonly attemptId: string;
+  readonly binding: Binding;
+  readonly paths: readonly string[];
+}
+
+type Applicability = NonNullable<WitnessStageExecution['applicability']>;
+type Phase = 'main' | 'probe';
+type CheckResult = { verdict: WitnessStageExecution['verdict']; digest?: string };
+
+function applicabilityOf(ctx: WitnessContext, cfg: ManifestWitnessStage, evidence?: WitnessPathEvidence): Applicability {
+  if (!evidence || !cfg.whenPathsMatch || ctx.verifyId !== evidence.verifyId || ctx.attemptId !== evidence.attemptId ||
+      ctx.binding.diffHash !== evidence.binding.diffHash || ctx.binding.inputSnapshotHash !== evidence.binding.inputSnapshotHash ||
+      ctx.binding.scopeHash !== evidence.binding.scopeHash) return 'REQUIRED';
+  return witnessApplies(cfg.whenPathsMatch, evidence.paths, ctx.ops.map((op) => op.objectId)) ? 'REQUIRED' : 'NOT_APPLICABLE';
+}
+
+function numericMap(value: unknown): boolean {
+  return value === undefined || (value !== null && typeof value === 'object' && !Array.isArray(value) &&
+    Object.entries(value).every(([name, v]) => name.length > 0 && typeof v === 'number' && Number.isFinite(v)));
+}
+
+function checkResult(result: CommandResult, ctx: WitnessContext, phase: Phase, applicability: Applicability, json: boolean): CheckResult {
+  const unknown = { verdict: 'UNKNOWN' } as const;
+  if (result.timedOut || result.exitCode === null) return unknown;
+  if (!json) return { verdict: result.exitCode === 0 ? 'PASS' : result.exitCode === 1 ? 'FAIL' : 'UNKNOWN' };
+  if (result.exitCode !== 0 || result.stdoutTruncated) return unknown;
+  let answer: unknown;
+  try { answer = JSON.parse(result.stdout); } catch { return unknown; }
+  if (typeof answer !== 'object' || answer === null || Array.isArray(answer)) return unknown;
+  const r = answer as Record<string, unknown>;
+  if (r.version !== 1 || r.attemptId !== ctx.attemptId || r.verifyId !== ctx.verifyId ||
+      r.phase !== phase || r.stage !== ctx.stage || r.applicability !== applicability ||
+      r.scopeHash !== ctx.binding.scopeHash || r.sha !== ctx.binding.inputSnapshotHash ||
+      r.diffHash !== ctx.binding.diffHash || typeof r.evidenceDigest !== 'string' || !/^[a-f0-9]{64}$/.test(r.evidenceDigest) ||
+      !numericMap(r.metrics) || !numericMap(r.thresholds) ||
+      (r.verdict !== 'PASS' && r.verdict !== 'FAIL' && r.verdict !== 'UNKNOWN')) return unknown;
+  return { verdict: r.verdict, digest: r.evidenceDigest };
 }
 
 /**
@@ -253,41 +303,58 @@ export class CommandWitness {
     for (const controller of this.active) controller.abort();
   }
 
-  async runStage(ctx: WitnessContext, signal?: AbortSignal): Promise<WitnessStageExecution> {
+  async runStage(ctx: WitnessContext, signal?: AbortSignal, paths?: WitnessPathEvidence): Promise<WitnessStageExecution> {
     const controller = new AbortController();
     this.active.add(controller);
     try {
-      return await this.execute(ctx, signal ? AbortSignal.any([controller.signal, signal]) : controller.signal);
+      return await this.execute(ctx, signal ? AbortSignal.any([controller.signal, signal]) : controller.signal, paths);
     } finally {
       this.active.delete(controller);
     }
   }
 
-  private async execute(ctx: WitnessContext, signal: AbortSignal): Promise<WitnessStageExecution> {
+  private async execute(ctx: WitnessContext, signal: AbortSignal, paths?: WitnessPathEvidence): Promise<WitnessStageExecution> {
     const cfg = this.stages[ctx.stage];
-    if (!cfg || signal.aborted) return { verifyId: ctx.verifyId, stage: ctx.stage, verdict: 'UNKNOWN', cpuMs: 0, nearMissPassed: false };
+    const unknown = { verifyId: ctx.verifyId, stage: ctx.stage, verdict: 'UNKNOWN', cpuMs: 0, nearMissPassed: false } as const;
+    if (!cfg || signal.aborted) return unknown;
+    const json = cfg.resultMode === 'json-v1';
+    if ((!json && cfg.whenPathsMatch !== undefined) || (json && !cfg.command)) return unknown;
     const needsNearMiss = cfg.requireNearMiss || ctx.requireNearMiss;
     if (cfg.command === undefined) {
       // `accept` has no check, so it cannot show a near miss.
       return { verifyId: ctx.verifyId, stage: ctx.stage, verdict: needsNearMiss ? 'FAIL' : 'PASS', cpuMs: 0, nearMissPassed: false };
     }
     const budget = Math.min(cfg.budgetCpuMs, ctx.budgetCpuMs);
-    if (budget <= 0) return { verifyId: ctx.verifyId, stage: ctx.stage, verdict: 'UNKNOWN', cpuMs: 0, nearMissPassed: false };
-    const main = await runCommand(cfg.command, witnessInput(ctx, budget), this.cwd, budget, signal);
-    let verdict: WitnessStageExecution['verdict'] = main.timedOut ? 'UNKNOWN' : main.exitCode === 0 ? 'PASS' : main.exitCode === 1 ? 'FAIL' : 'UNKNOWN';
+    if (budget <= 0) return unknown;
+    const applicability = applicabilityOf(ctx, cfg, paths);
+    const input = (phase: Phase, remaining: number) => {
+      const base = witnessInput(ctx, remaining);
+      return json ? { ...(base as object), resultVersion: 1, phase, applicability } : base;
+    };
+    const main = await runCommand(cfg.command, input('main', budget), this.cwd, budget, signal);
+    const checked = checkResult(main, ctx, 'main', applicability, json);
+    let verdict = checked.verdict;
     let spent = Math.min(main.wallMs, budget);
+    let probeEvidenceDigest: string | undefined;
     let nearMissPassed = false;
     if (verdict === 'PASS' && needsNearMiss) {
       if (cfg.nearMissProbeCommand !== undefined && spent < budget) {
-        const probe = await runCommand(cfg.nearMissProbeCommand, witnessInput(ctx, budget - spent), this.cwd, budget - spent, signal);
-        nearMissPassed = !probe.timedOut && probe.exitCode === 0;
-        if (!nearMissPassed) verdict = probe.exitCode === 1 ? 'FAIL' : 'UNKNOWN';
+        const probe = await runCommand(cfg.nearMissProbeCommand, input('probe', budget - spent), this.cwd, budget - spent, signal);
+        const validated = checkResult(probe, ctx, 'probe', applicability, json);
+        probeEvidenceDigest = validated.digest;
+        verdict = validated.verdict;
+        nearMissPassed = verdict === 'PASS';
         spent = Math.min(budget, spent + probe.wallMs);
       } else {
         verdict = cfg.nearMissProbeCommand === undefined ? 'FAIL' : 'UNKNOWN';
       }
     }
-    return { verifyId: ctx.verifyId, stage: ctx.stage, verdict, cpuMs: spent, nearMissPassed };
+    return {
+      verifyId: ctx.verifyId, stage: ctx.stage, verdict, cpuMs: spent, nearMissPassed,
+      ...(json ? { applicability } : {}),
+      ...(checked.digest ? { evidenceDigest: checked.digest } : {}),
+      ...(probeEvidenceDigest ? { probeEvidenceDigest } : {}),
+    };
   }
 }
 
