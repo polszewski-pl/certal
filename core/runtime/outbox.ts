@@ -181,7 +181,10 @@ export class OutboxWorker {
           }
         }
         if (abortReason === null && this.preflightCheck !== undefined) {
-          const check = await this.preflightCheck(item, this.sink.getState(), currentNow);
+          const input = this.hydrateRecordForTransport(item);
+          const check = input.ok
+            ? await this.preflightCheck(input.record, this.sink.getState(), currentNow)
+            : input;
           if (!check.ok) {
             abortReason = `PREFLIGHT_REJECTED:${check.reason}`;
           }
@@ -229,7 +232,8 @@ export class OutboxWorker {
       let outcome: DeliveryAdapterOutcome;
       try {
         if (wasUnknown) {
-          outcome = await this.transport.reconcile(inFlight);
+          const input = this.hydrateRecordForTransport(inFlight);
+          outcome = input.ok ? await this.transport.reconcile(input.record) : { status: 'UNKNOWN', reason: input.reason };
         } else {
           const hydrated = this.hydrateRecordForTransport(inFlight);
           if (!hydrated.ok) {

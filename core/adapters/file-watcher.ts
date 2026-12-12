@@ -121,6 +121,7 @@ const UNSAFE_RANGES: readonly (readonly [number, number])[] = [
 ];
 
 function hasUnsafeCharacter(text: string): boolean {
+  if (/\p{Default_Ignorable_Code_Point}/u.test(text)) return true;
   for (let i = 0; i < text.length; i += 1) {
     const code = text.charCodeAt(i);
     if (UNSAFE_RANGES.some(([from, to]) => code >= from && code <= to)) return true;
@@ -308,7 +309,9 @@ export class HumanFileWatcher {
   }
 
   /** Compares one file with its slot and reports a human edit when they differ. */
-  async inspect(relativePath: string): Promise<void> {
+  async inspect(input: string): Promise<void> {
+    const relativePath = normalizeObjectPath(input);
+    if (!relativePath) return;
     const file = path.join(this.baseDir, relativePath);
     const hash = hashFile(file);
     // A file that several scopes claim is reported to each of them: the human edit wins everywhere.

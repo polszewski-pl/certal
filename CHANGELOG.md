@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.1
+
+- Report delivery and task outcomes separately from batch finalization. Retrieve a receipt with `certal_status` and `batchId`.
+- Restore large payloads consistently for preflight, delivery and reconciliation.
+- Keep one project log across nested manifests and state directory edits. Normalize watcher names and reject ambiguous paths. Approval notifications stay at their configured destination.
+
+### Upgrade
+
+Check the outer manifest's state directory before first start. Keep one operator home per project. Read the receipt before treating a finalized batch as delivered.
+
 ## 0.3.0
 
 The kernel and the Lean model are unchanged.

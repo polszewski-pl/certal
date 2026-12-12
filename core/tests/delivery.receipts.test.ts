@@ -1,0 +1,92 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import { CertalHost } from '../mcp/host.ts';
+import { McpGateway } from '../mcp/server.ts';
+
+const home = fs.mkdtempSync(path.join(os.tmpdir(), 'certal-receipts-'));
+process.env.CERTAL_HOME = home;
+const command = (phase: string) => [process.execPath, 'receiver.mjs', phase];
+const receiver = `
+import fs from 'node:fs';
+const phase = process.argv[2];
+const {payload, effectKey} = JSON.parse(fs.readFileSync(0,'utf8'));
+fs.appendFileSync('events', phase + ':' + effectKey + ':' + payload.memo?.length + '\\n');
+if (phase !== 'check') {
+  if (effectKey === 'refuse') process.exitCode = 2;
+  if (effectKey === 'timeout' || (phase === 'deliver' && effectKey === 'eventual')) process.exitCode = 1;
+}
+`;
+
+async function scenario(keys: string[], size = 8) {
+  const cwd = fs.mkdtempSync(path.join(home,'project-'));
+  fs.writeFileSync(path.join(cwd,'receiver.mjs'), receiver);
+  fs.writeFileSync(path.join(cwd,'certal.json'), JSON.stringify({
+    version:1,profile:'custom',
+    policy:{enforceAutonomyLadder:false,requiredWitnessStages:['L0']},
+    scopes:[{id:'items',classId:'item',paths:['items/**']}],
+    tools:{save:{reversibility:'REVERSIBLE',supportsCas:false,preflightCommand:command('check'),deliverCommand:command('deliver'),reconcileCommand:command('lookup')}},
+    witness:{L0:{builtin:'accept',budgetCpuMs:1000,requireNearMiss:false}},
+  }));
+  const open = () => CertalHost.open({cwd,serveOperator:false,watch:false});
+  const host = await open();
+  const gate = new McpGateway(host);
+  const lease = await gate.leaseAcquire('client',{scopeId:'items'});
+  assert.ok(lease.attemptId,lease.reason);
+  const {attemptId}=lease;
+  const proposal = await gate.proposeBatch('client',{attemptId,toolId:'save',ops:keys.map((key,i)=>({
+    objectId:`items/${i}`,field:'name',value:'new',effect:{key,payload:{memo:'x'.repeat(size)}}
+  }))});
+  assert.equal(proposal.decision,'ALLOW',proposal.reason);
+  const reply = await gate.finalizeBatch('client',{attemptId});
+  const status = async (api=gate) => await api.call('client','certal_status',{batchId:reply.batchId}) as {deliveryStatus?:string; taskStatus:string; effects?:{status:string}[]};
+  const settled = async (api=gate) => {
+    for(let i=0;i<200;i++){
+      const s=await status(api);
+      if(s.deliveryStatus !== 'PENDING') return s;
+      await delay(25);
+    }
+    throw Error('did not settle');
+  };
+  return {host,open,reply,status,settled,events:()=>fs.readFileSync(path.join(cwd,'events'),'utf8').trim().split('\n')};
+}
+
+test('finalization distinguishes a refusal from completed delivery and keeps it across restart',async()=>{
+  const s=await scenario(['refuse']);
+  try {
+    assert.equal(s.reply.decision,'ALLOW');
+    assert.equal(s.reply.nextLegalAction,'stop_and_ask_operator');
+    assert.equal((await s.status()).deliveryStatus,'FAILED');
+  } finally {s.host.close();}
+  const restarted=await s.open();
+  try {assert.equal((await s.status(new McpGateway(restarted))).effects?.[0]?.status,'DELIVERY_FAILED');}
+  finally {restarted.close();}
+});
+test('a finalized mixed batch reports each outcome instead of done',async()=>{
+  const s=await scenario(['ok','refuse']);
+  try {
+    assert.notEqual(s.reply.nextLegalAction,'done');
+    assert.equal((await s.status()).effects?.length,2);
+  } finally {s.host.close();}
+});
+test('an unresolved delivery never returns done and exposes terminal task status',async()=>{
+  const s=await scenario(['timeout']);
+  try {
+    assert.notEqual(s.reply.nextLegalAction,'done');
+    const status=await s.settled();
+    assert.equal(status.taskStatus,'HALTED');
+    assert.equal(status.deliveryStatus,'FAILED');
+    assert.equal(s.events().filter(x=>x.startsWith('deliver')).length,1);
+  } finally {s.host.close();}
+});
+test('preflight, delivery and lookup see the same data after offload',async()=>{
+  const s=await scenario(['eventual'],65000);
+  try {
+    const status=await s.settled();
+    assert.deepEqual(s.events(),['check:eventual:65000','deliver:eventual:65000','lookup:eventual:65000']);
+    assert.equal(status.deliveryStatus,'APPLIED');
+  } finally {s.host.close();}
+});
