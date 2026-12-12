@@ -6,9 +6,9 @@ import { createKeyringSignatureVerifier } from '../kernel/index.ts';
 import type { CompensationPolicy, UndoReport, WitnessStage } from '../kernel/index.ts';
 import { SQLiteStore, replayFromStore } from '../runtime/index.ts';
 import { witnessInput } from '../adapters/commands.ts';
-import { MANIFEST_FILE, ManifestError, changedSections, loadManifest, manifestFingerprint } from '../adapters/manifest.ts';
+import { MANIFEST_FILE, ManifestError, changedSections, manifestFingerprint } from '../adapters/manifest.ts';
 import { agentTokenDir, ensureOperatorKey, loadOperatorKey, operatorKeyPath, signApprovalToken, signOperatorCommand } from '../adapters/operator-auth.ts';
-import { CertalHost, DB_FILE, readManifestPin, readRuntimeInfo, readStatus, readStoredOperatorKeys, writeManifestPin } from '../mcp/host.ts';
+import { CertalHost, DB_FILE, projectManifest as loadManifest, readManifestPin, readRuntimeInfo, readStatus, readStoredOperatorKeys, writeManifestPin } from '../mcp/host.ts';
 import type { HostStatus, OperatorReply } from '../mcp/host.ts';
 import { AGENT_ID_PATTERN, McpGateway, checkAgentOps, packageVersion, serveHttp, serveStdio, toStateOps } from '../mcp/server.ts';
 

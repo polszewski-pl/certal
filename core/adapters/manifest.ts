@@ -375,7 +375,7 @@ function mergeLayer(parent: Layer, child: CertalManifest, label: string, violati
 
   return {
     profile: child.profile,
-    stateDirRaw: child.stateDir ?? null,
+    stateDirRaw: isOutermost ? child.stateDir ?? null : parent.stateDirRaw,
     operator,
     policy: policy as Partial<PolicyConfig>,
     scopes,
@@ -456,7 +456,7 @@ export function loadManifest(startDir: string): ResolvedManifest {
   if (problems.length > 0) throw new ManifestError(problems);
   const baseDir = path.dirname(files[files.length - 1] as string);
   const { stateDirRaw, ...rest } = layer;
-  return { ...rest, baseDir, stateDir: path.resolve(baseDir, stateDirRaw ?? '.certal'), sources: files };
+  return { ...rest, baseDir, stateDir: path.resolve(path.dirname(files[0] as string), stateDirRaw ?? '.certal'), sources: files };
 }
 
 /**

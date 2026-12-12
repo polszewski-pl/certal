@@ -42,6 +42,32 @@ export interface RuntimeInfo {
   readonly startedAtMs: number;
 }
 
+/** Bind a project's outer manifest to one log. Nested manifests keep their own command directories. */
+export function projectManifest(cwd: string, bind = false): ResolvedManifest {
+  const manifest = loadManifest(cwd);
+  const root = fs.realpathSync(path.dirname(manifest.sources[0] as string));
+  const file = `${manifestPinPath(root)}.state`;
+  if (bind) {
+    checkManifestPin(manifest);
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    try {
+      fs.writeFileSync(file, JSON.stringify(manifest.stateDir), { flag: 'wx', mode: 0o600 });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+    }
+  }
+  let raw: string;
+  try {
+    raw = fs.readFileSync(file, 'utf8');
+  } catch (error) {
+    if (!bind && (error as NodeJS.ErrnoException).code === 'ENOENT') return manifest;
+    throw error;
+  }
+  const stateDir: unknown = JSON.parse(raw);
+  if (typeof stateDir !== 'string' || !path.isAbsolute(stateDir)) throw new Error('Invalid project state location');
+  return { ...manifest, stateDir };
+}
+
 export interface PendingApproval {
   readonly attemptId: string;
   readonly scopeId: string;
@@ -253,7 +279,7 @@ export function buildStatus(state: KernelState, nowMs: number, toolIds: readonly
 
 /** Reads the state from the log without taking ownership of the state directory. */
 export function readStatus(cwd: string): { readonly status: HostStatus; readonly manifest: ResolvedManifest; readonly live: boolean } {
-  const manifest = loadManifest(cwd);
+  const manifest = projectManifest(cwd);
   const dbPath = path.join(manifest.stateDir, DB_FILE);
   const live = readRuntimeInfo(manifest.stateDir) !== null;
   if (!fs.existsSync(dbPath)) {
@@ -321,8 +347,7 @@ export class CertalHost {
   }
 
   static async open(options: HostOptions): Promise<CertalHost> {
-    const manifest = loadManifest(options.cwd);
-    checkManifestPin(manifest);
+    const manifest = projectManifest(options.cwd, true);
     fs.mkdirSync(manifest.stateDir, { recursive: true });
     claimDirectory(manifest.stateDir);
     const release = (): void => fs.rmSync(path.join(manifest.stateDir, RUNTIME_FILE), { force: true });

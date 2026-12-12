@@ -74,6 +74,7 @@ export class WebhookApprovalChannel implements ApprovalChannel {
     try {
       const response = await fetch(this.url, {
         method: 'POST',
+        redirect: 'error',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
           attemptId: notice.attemptId,

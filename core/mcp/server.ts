@@ -28,7 +28,15 @@ const DISCARD_TIMEOUT_MS = 10_000;
 export const AGENT_ID_PATTERN = /^[A-Za-z0-9_.-]{1,64}$/;
 
 /** Short answer for an agent: what the kernel decided and what the agent may do next. */
-export interface AgentReply {
+type DeliveryStatus = 'NONE' | 'PENDING' | 'APPLIED' | 'FAILED' | 'REVERSED' | 'NOT_FOUND';
+interface Receipt {
+  readonly batchId: string;
+  readonly taskStatus: string;
+  readonly deliveryStatus: DeliveryStatus;
+  readonly effects: readonly { readonly effectId: string; readonly status: string }[];
+}
+
+export interface AgentReply extends Partial<Receipt> {
   readonly decision: Decision['code'];
   readonly reason: string;
   readonly scopeId: string;
@@ -36,7 +44,6 @@ export interface AgentReply {
   readonly nextLegalAction: string;
   readonly retryable: boolean;
   readonly attemptId?: string;
-  readonly batchId?: string;
   /** One sentence that explains a refusal, where the reason code alone does not. */
   readonly detail?: string;
 }
@@ -116,8 +123,8 @@ export const TOOLS: readonly ToolDefinition[] = [
   },
   {
     name: 'certal_status',
-    description: 'Task status, scope epochs, active leases, autonomy tiers and attempts that wait for approval.',
-    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    description: 'Task status and pending approvals. Pass batchId to read delivery outcomes, including after a restart.',
+    inputSchema: { type: 'object', properties: { batchId: text }, additionalProperties: false },
   },
 ];
 
@@ -212,6 +219,19 @@ export class McpGateway {
     this.host = host;
   }
 
+  private receipt(batchId: string): Receipt {
+    const { taskStatus, batches, effects: all } = this.state;
+    const batch = batches.find((b) => b.batchId === batchId);
+    const effects = all.filter((e) => e.batchId === batchId).map(({ effectId, status }) => ({ effectId, status }));
+    let deliveryStatus: DeliveryStatus;
+    if (!batch) deliveryStatus = 'NOT_FOUND';
+    else if (!batch.effectIds.length) deliveryStatus = 'NONE';
+    else if (effects.some((e) => ['DELIVERY_FAILED', 'ABORTED_EXPIRED', 'RECONCILE_EXHAUSTED', 'COMP_FAILED', 'MANUAL_COMPENSATION_REQUIRED'].includes(e.status))) deliveryStatus = 'FAILED';
+    else if (effects.length < batch.effectIds.length || effects.some((e) => e.status !== 'APPLIED' && e.status !== 'COMPENSATED')) deliveryStatus = 'PENDING';
+    else deliveryStatus = effects.some((e) => e.status === 'COMPENSATED') ? 'REVERSED' : 'APPLIED';
+    return { batchId, taskStatus, deliveryStatus, effects };
+  }
+
   private get state() {
     return this.host.runtime.getState();
   }
@@ -248,6 +268,15 @@ export class McpGateway {
     if (declared.length > 0 && !scope) return this.reply('REJECT', 'SCOPE_UNDECLARED', scopeId, '');
     if (scope && str(args, 'classId') && str(args, 'classId') !== scope.classId) return this.reply('REJECT', 'CLASS_MISMATCH', scopeId, '');
     const classId = this.classOf(scopeId, str(args, 'classId'));
+    // A terminally rejected effect cannot reuse its attempt. Reclaim only this caller's
+    // obsolete lease when it asks for the same scope again, including after a restart.
+    for (const prior of this.state.leases) {
+      if (prior.ownerId !== agentId || prior.scopeId !== scopeId || prior.classId !== classId) continue;
+      const previous = this.host.runtime.getStore().lookupOpId(`${prior.attemptId}:submit`)?.decision;
+      if (previous?.code === 'REJECT' && ['EFFECT_KEY_ALREADY_USED', 'EFFECT_KEY_CONFLICT'].includes(previous.reason)) {
+        await this.leaseRelease(agentId, { attemptId: prior.attemptId });
+      }
+    }
     this.counter += 1;
     const attemptId = `${agentId}-${this.state.serverSeq}-${this.counter}-${randomBytes(3).toString('hex')}`;
     const res = await this.host.agentPort.submit(`${attemptId}:lease`, this.auth(agentId, attemptId, attemptId), {
@@ -390,7 +419,13 @@ export class McpGateway {
     if (res.decision.code !== 'ALLOW') return this.fromStep(res, attempt.scopeId, '', { attemptId });
     await this.host.drainOutbox();
     const batch = this.state.batches.find((b) => b.attemptId === attemptId);
-    return this.fromStep(res, attempt.scopeId, 'done', { attemptId, ...(batch ? { batchId: batch.batchId } : {}) });
+    if (!batch) return this.fromStep(res, attempt.scopeId, 'stop_and_ask_operator', { attemptId });
+    const receipt = this.receipt(batch.batchId);
+    const next = receipt.taskStatus === 'HALTED' ? 'stop'
+      : receipt.taskStatus !== 'ACTIVE' ? 'stop_and_ask_operator'
+      : receipt.deliveryStatus === 'PENDING' ? 'certal_status'
+      : receipt.deliveryStatus === 'NONE' || receipt.deliveryStatus === 'APPLIED' ? 'done' : 'stop_and_ask_operator';
+    return { ...this.fromStep(res, attempt.scopeId, next, { attemptId }), ...receipt };
   }
 
   async call(agentId: string, name: string, args: Args): Promise<unknown> {
@@ -399,7 +434,7 @@ export class McpGateway {
       case 'certal_lease_release': return this.leaseRelease(agentId, args);
       case 'certal_propose_batch': return this.proposeBatch(agentId, args);
       case 'certal_finalize_batch': return this.finalizeBatch(agentId, args);
-      case 'certal_status': return this.host.status();
+      case 'certal_status': return str(args, 'batchId') ? this.receipt(str(args, 'batchId')) : this.host.status();
       default: throw new RpcError(-32602, `unknown tool: ${name}`);
     }
   }
