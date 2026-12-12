@@ -82,6 +82,21 @@ test('an unresolved delivery never returns done and exposes terminal task status
     assert.equal(s.events().filter(x=>x.startsWith('deliver')).length,1);
   } finally {s.host.close();}
 });
+test('a delayed lookup resumes after restart without another request or delivery',async()=>{
+  const s=await scenario(['eventual']);
+  try {
+    assert.equal(s.reply.nextLegalAction,'certal_status');
+    assert.equal(s.events().length,2);
+  } finally {s.host.close();}
+  const restarted=await s.open();
+  try {
+    const gate=new McpGateway(restarted);
+    const status=await s.settled(gate);
+    assert.equal(status.deliveryStatus,'APPLIED');
+    assert.deepEqual(s.events(),['check:eventual:8','deliver:eventual:8','lookup:eventual:8']);
+  } finally {restarted.close();}
+});
+
 test('preflight, delivery and lookup see the same data after offload',async()=>{
   const s=await scenario(['eventual'],65000);
   try {

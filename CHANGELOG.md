@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.4.0
+
+- Resume pending reconciliation from SQLite after the retry delay, including after a restart. The MCP client can poll the batch receipt.
+- Cancel witnesses on halt or close. Use process groups on POSIX and Job Objects on Windows.
+
+### Upgrade
+
+Check the Windows PowerShell requirements in docs/witness-processes.md before deploying. Allow for startup in witness time limits.
+
 ## 0.3.1
 
 - Report delivery and task outcomes separately from batch finalization. Retrieve a receipt with `certal_status` and `batchId`.

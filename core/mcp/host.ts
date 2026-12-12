@@ -320,6 +320,8 @@ export class CertalHost {
   private ownsDirectory = false;
   private closed = false;
   private checkpointSeq = 0;
+  private wake: NodeJS.Timeout | undefined;
+  private draining: Promise<void> = Promise.resolve();
   private humanOpCounter = 0;
   private shutdownRequested = false;
   /** Declared pins that the kernel refused while the task was halted. They are set after a reset. */
@@ -338,7 +340,7 @@ export class CertalHost {
       runtime.getStore(),
       new CommandTransport(manifest.tools, manifest.baseDir),
       { getState: () => runtime.getState(), getNowMs: () => runtime.getNowMs(), dispatch: (env) => runtime.dispatch(env) },
-      { baseBackoffMs: 0, maxBackoffMs: 0, blobStore: runtime.getStore(), preflightCheck: createCommandPreflight(manifest.tools, manifest.baseDir) },
+      { blobStore: runtime.getStore(), preflightCheck: createCommandPreflight(manifest.tools, manifest.baseDir) },
     );
     const keys = manifest.operator?.publicKeys ?? {};
     this.channel = manifest.approvals.channel === 'webhook' && manifest.approvals.url
@@ -441,11 +443,33 @@ export class CertalHost {
     }
   }
 
-  async drainOutbox(): Promise<void> {
-    for (let guard = 0; guard < 10; guard += 1) {
-      if ((await this.outbox.processOnce()) === 0) break;
-    }
-    this.checkpoint(false);
+  drainOutbox(): Promise<void> {
+    // A caller queued behind a slow receiver still drains its own newly committed work.
+    const run = this.draining.then(async () => {
+      if (this.closed) return;
+      clearTimeout(this.wake);
+      try {
+        for (let guard = 0; guard < 10 && !this.closed; guard += 1) {
+          if ((await this.outbox.processOnce()) === 0) break;
+        }
+        if (!this.closed) this.checkpoint(false);
+      } finally {
+        if (!this.closed) this.scheduleOutbox();
+      }
+    });
+    this.draining = run.catch(() => {});
+    return run;
+  }
+
+  private scheduleOutbox(): void {
+    const due = this.runtime.getStore().nextActionAt?.();
+    if (due == null || this.runtime.getState().taskStatus === 'HALTED') return;
+    this.wake = setTimeout(() => {
+      this.drainOutbox().catch(() => {
+        if (!this.closed) process.emitWarning('Certal outbox stopped. Check the receiver and restart the host.');
+      });
+    }, Math.min(2_147_483_647, Math.max(10, due - this.runtime.getNowMs())));
+    this.wake.unref();
   }
 
   private checkpoint(force: boolean): void {
@@ -520,12 +544,19 @@ export class CertalHost {
         await this.drainOutbox();
         return reply(res, res.undoReport ?? null);
       }
-      case 'halt':
-        return reply(await this.humanPort.submit(this.humanOp('halt'), this.humanAuth(), { kind: 'HumanHalt', scopeId: text('scopeId'), reason: text('reason') }));
+      case 'halt': {
+        const res = await this.humanPort.submit(this.humanOp('halt'), this.humanAuth(), { kind: 'HumanHalt', scopeId: text('scopeId'), reason: text('reason') });
+        if (res.logEntry?.applied) {
+          this.witness.cancelAll();
+          clearTimeout(this.wake);
+        }
+        return reply(res);
+      }
       case 'reset': {
         const res = await this.humanPort.submit(this.humanOp('reset'), this.humanAuth(), { kind: 'HumanReset', scopeId: text('scopeId'), reason: text('reason') });
         // Pins that a halted task refused are set before any agent gets a turn.
         if (res.logEntry?.applied && this.deferredPins.length > 0) await this.applyPins();
+        if (res.logEntry?.applied) await this.drainOutbox();
         return reply(res);
       }
       case 'unpin': {
@@ -640,6 +671,8 @@ export class CertalHost {
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    clearTimeout(this.wake);
+    this.witness.cancelAll();
     this.watcher?.stop();
     this.operatorServer?.close();
     this.operatorServer?.closeAllConnections();
