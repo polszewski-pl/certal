@@ -38,7 +38,12 @@ export function fixture(t: TestContext) {
   }
   const base = commit('base').target;
   run(['update-ref', main, base]);
-  const args = [bare, 'project', reviews, 'v1'];
+  // Only test setup resolves Git on PATH. The receiver gets an absolute operator path.
+  const gitFile = (process.env.PATH ?? '').split(path.delimiter).filter(dir => path.isAbsolute(dir))
+    .map(dir => path.join(dir, process.platform === 'win32' ? 'git.exe' : 'git'))
+    .find(file => fs.statSync(file, { throwIfNoEntry: false })?.isFile());
+  assert.ok(gitFile, 'Git is available for the test fixture');
+  const args = [bare, 'project', reviews, 'v1', gitFile];
   const command = (mode: string) => [process.execPath, receiver, mode, ...args];
   const tools = { promote: { reversibility: 'IRREVERSIBLE' as const, supportsCas: true,
     preflightCommand: command('preflight'), deliverCommand: command('deliver'), reconcileCommand: command('reconcile') } };
