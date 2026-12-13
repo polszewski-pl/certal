@@ -40,123 +40,23 @@ export interface WindowsTimings {
 const OUTPUT_LIMIT = 64 * 1024;
 const DEFAULT_TIMEOUT_MS = 60_000;
 
-// The fixed launcher joins its own Job Object before starting a witness. Only the launcher
-// owns the handle. On exit or cancellation Windows closes it and terminates the job, including
-// children whose immediate parent has already exited. No command text is evaluated by PowerShell.
-const JOB_LAUNCHER = `
-$ErrorActionPreference = 'Stop'
-try {
-  $marker = [Console]::ReadLine()
-  $clock = $null
-  if ($marker.StartsWith('T')) {
-    [Console]::Error.Write($marker + ':ready;')
-    $clock = [Diagnostics.Stopwatch]::StartNew()
-  }
-  Microsoft.PowerShell.Utility\\Add-Type -TypeDefinition @'
-using System;
-using System.Diagnostics;
-using System.IO;
-using System.Runtime.InteropServices;
-using System.Text;
-public static class WitnessJob {
-  [StructLayout(LayoutKind.Sequential)]
-  struct Basic {
-    public long ProcessTime, JobTime;
-    public uint Flags;
-    public UIntPtr MinSet, MaxSet;
-    public uint ActiveLimit;
-    public UIntPtr Affinity;
-    public uint Priority, Schedule;
-  }
-  [StructLayout(LayoutKind.Sequential)]
-  struct Extended {
-    public Basic Limits;
-    public ulong ReadOps, WriteOps, OtherOps, ReadBytes, WriteBytes, OtherBytes;
-    public UIntPtr ProcessLimit, JobLimit, PeakProcess, PeakJob;
-  }
-  [DllImport("kernel32.dll")] static extern IntPtr CreateJobObjectW(IntPtr attrs, IntPtr name);
-  [DllImport("kernel32.dll")] static extern bool SetInformationJobObject(IntPtr job, int kind, ref Extended data, uint length);
-  [DllImport("kernel32.dll")] static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
-  [StructLayout(LayoutKind.Sequential)]
-  struct Accounting {
-    public long UserTime, KernelTime, PeriodUserTime, PeriodKernelTime;
-    public uint PageFaults, TotalProcesses, ActiveProcesses, TerminatedProcesses;
-  }
-  [DllImport("kernel32.dll")] static extern bool QueryInformationJobObject(IntPtr job, int kind, out Accounting data, uint length, IntPtr returned);
-  public static int Run(Stopwatch clock, string marker) {
-    IntPtr job = CreateJobObjectW(IntPtr.Zero, IntPtr.Zero);
-    Extended settings = new Extended();
-    settings.Limits.Flags = 0x2000; // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-    if (job == IntPtr.Zero ||
-        !SetInformationJobObject(job, 9, ref settings, (uint)Marshal.SizeOf(settings)) ||
-        !AssignProcessToJobObject(job, Process.GetCurrentProcess().Handle)) return 250;
-    string home = Directory.GetCurrentDirectory();
-    while (marker != null) {
-      int code = Execute(Console.In, clock, marker);
-      Directory.SetCurrentDirectory(home);
-      // A detached descendant may still hold a pipe. In that case exiting closes
-      // the only Job handle and the caller waits for the actual process exit.
-      // WaitForExit can precede the job's process count update. Recheck only
-      // accounting, never the command, and stay inside the original deadline.
-      var drain = Stopwatch.StartNew();
-      int rechecks = 0;
-      while (true) {
-        Accounting stats;
-        if (!QueryInformationJobObject(job, 1, out stats, (uint)Marshal.SizeOf(typeof(Accounting)), IntPtr.Zero)) return code;
-        if (stats.ActiveProcesses == 1) break;
-        if (drain.ElapsedMilliseconds >= 25) return code;
-        System.Threading.Thread.Sleep(1);
-        rechecks++;
-      }
-      if (clock != null) Console.Error.Write(marker + ":rechecks:" + rechecks + ";");
-      Console.Out.Write(marker + ":end;");
-      Console.Error.Write(marker + ":exit:" + code + ";");
-      marker = Console.ReadLine();
-      clock = marker != null && marker.StartsWith("T") ? Stopwatch.StartNew() : null;
-    }
-    return 0;
-  }
-  static int Execute(TextReader input, Stopwatch clock, string marker) {
-    Directory.SetCurrentDirectory(Encoding.UTF8.GetString(Convert.FromBase64String(input.ReadLine())));
-    string exe = Encoding.UTF8.GetString(Convert.FromBase64String(input.ReadLine()));
-    string args = Encoding.UTF8.GetString(Convert.FromBase64String(input.ReadLine()));
-    byte[] data = Convert.FromBase64String(input.ReadLine());
-    var start = new ProcessStartInfo(exe, args);
-    start.UseShellExecute = false;
-    start.RedirectStandardInput = true;
-    start.CreateNoWindow = true;
-    using (var child = Process.Start(start)) {
-      if (clock != null) Console.Error.Write(marker + ":launched:" + clock.ElapsedMilliseconds + ";");
-      try {
-        using (var stdin = child.StandardInput.BaseStream) { stdin.Write(data, 0, data.Length); }
-      } catch (IOException) { /* A checker may finish without reading its input. */ }
-      child.WaitForExit();
-      if (clock != null) Console.Error.Write(marker + ":exited:" + clock.ElapsedMilliseconds + ";");
-      return child.ExitCode;
-    }
-  }
-}
-'@
-  if ($clock) { [Console]::Error.Write($marker + ':compiled:' + $clock.ElapsedMilliseconds + ';') }
-  exit [WitnessJob]::Run($clock, $marker)
-} catch { exit 250 }
-`;
+// The prebuilt helper joins its own Job Object before starting a command.
+// Resolve it relative to this module in both the checkout and the installed package.
+const JOB_LAUNCHER = path.join(import.meta.dirname, 'windows', 'WitnessJob.exe');
 
 // Only the fixed launcher emits timing records, never witness data or arguments. The
 // per-call marker lets a command write arbitrary text without colliding with other calls.
 function extractTimings(text: string, marker: string, readyMs: number, reused: boolean): { stderr: string; windowsTimings: WindowsTimings } {
-  const compiled = text.match(new RegExp(`${marker}:compiled:(\\d+);`));
   const launched = text.match(new RegExp(`${marker}:launched:(\\d+);`));
   const exited = text.match(new RegExp(`${marker}:exited:(\\d+);`));
   const rechecks = text.match(new RegExp(`${marker}:rechecks:(\\d+);`));
   return {
-    stderr: text.replace(new RegExp(`${marker}:(?:ready|(?:compiled|launched|exited|rechecks):\\d+);`, 'g'), '').slice(0, OUTPUT_LIMIT),
+    stderr: text.replace(new RegExp(`${marker}:(?:ready|(?:launched|exited|rechecks):\\d+);`, 'g'), '').slice(0, OUTPUT_LIMIT),
     windowsTimings: {
       reused,
       ...(rechecks ? { accountingRechecks: Number(rechecks[1]) } : {}),
-      ...(reused ? { launcherMs: 0, compileMs: 0 } : text.includes(`${marker}:ready;`) ? { launcherMs: readyMs } : {}),
-      ...(compiled ? { compileMs: Number(compiled[1]) } : {}),
-      ...(launched ? { launchMs: Number(launched[1]) - Number(compiled?.[1] ?? 0) } : {}),
+      ...(reused ? { launcherMs: 0, compileMs: 0 } : text.includes(`${marker}:ready;`) ? { launcherMs: readyMs, compileMs: 0 } : {}),
+      ...(launched ? { launchMs: Number(launched[1]) } : {}),
       ...(launched && exited ? { commandMs: Number(exited[1]) - Number(launched[1]) } : {}),
     },
   };
@@ -253,7 +153,7 @@ export async function runCommand(command: Command, input: unknown, cwd: string, 
   if (signal?.aborted) return { exitCode: null, timedOut: false, wallMs: 0, stdout: '', stderr: '' };
   const started = performance.now();
   const job = process.platform === 'win32';
-  const launcher = path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  const launcher = JOB_LAUNCHER;
   if (job && !idle) {
     const missing = await absent(command[0] as string, cwd, launcher, timeoutMs);
     const elapsed = performance.now() - started;
@@ -266,7 +166,7 @@ export async function runCommand(command: Command, input: unknown, cwd: string, 
     const program = job ? launcher : (command[0] as string);
     const marker = job ? (options?.timings ? 'T' : 'R') + randomUUID() : '';
     const trace = options?.timings ? marker : '';
-    const args = job ? ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', JOB_LAUNCHER] : command.slice(1);
+    const args = job ? [] : command.slice(1);
     const packet = JSON.stringify(input);
     const body = job ? [
       marker,
@@ -301,13 +201,23 @@ export async function runCommand(command: Command, input: unknown, cwd: string, 
         ...(trace ? extractTimings(stderr, trace, readyMs, !!worker) : { stderr: stderr.slice(0, OUTPUT_LIMIT) }),
         ...(stdoutBytes > OUTPUT_LIMIT ? { stdoutTruncated: true } : {}) });
     };
-    const child = worker ?? spawn(program, args, {
-      // Add-Type's short-lived compiler must not keep the project directory open on cancellation.
-      cwd: job ? path.dirname(launcher) : cwd,
-      stdio: ['pipe', 'pipe', 'pipe'],
-      windowsHide: true,
-      detached: process.platform !== 'win32',
-    });
+    const unavailable = (error: Error) => `Windows Job helper unavailable (${(error as NodeJS.ErrnoException).code ?? 'spawn error'})`;
+    let child: Worker;
+    try {
+      child = worker ?? spawn(program, args, {
+        // Keep the idle launcher outside the project working directory.
+        cwd: job ? path.dirname(launcher) : cwd,
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+        detached: process.platform !== 'win32',
+      });
+    } catch (error) {
+      // Application control may deny CreateProcess synchronously, before a child exists.
+      if (!job || !(error instanceof Error)) throw error;
+      const elapsed = performance.now() - started;
+      resolve({ exitCode: null, timedOut: elapsed >= timeoutMs, wallMs: Math.round(elapsed), stdout: '', stderr: unavailable(error) });
+      return;
+    }
     if (!worker) child.stdin.on('error', () => {});
     const cancel = (): void => {
       if (settled || child.exitCode !== null || child.signalCode !== null) return;
@@ -358,7 +268,7 @@ export async function runCommand(command: Command, input: unknown, cwd: string, 
       if (result) code = Number(result[1]);
       complete();
     };
-    const onError = (err: Error): void => { stderr += String(err); finish(null); };
+    const onError = (err: Error): void => { stderr += job ? unavailable(err) : String(err); finish(null); };
     const onClose = (value: number | null): void => finish(value);
     const onExit = (code: number | null): void => {
       killGroup(child);
@@ -380,8 +290,12 @@ export async function runCommand(command: Command, input: unknown, cwd: string, 
     child.on('error', onError);
     child.on('exit', onExit);
     child.on('close', onClose);
-    if (job) child.stdin.write(body);
-    else child.stdin.end(body);
+    if (!job) child.stdin.end(body);
+    else if (performance.now() - started >= timeoutMs || signal?.aborted) {
+      // spawn itself may block. Do not send a command once its budget has elapsed.
+      timedOut = !signal?.aborted;
+      cancel();
+    } else child.stdin.write(body);
   });
 }
 

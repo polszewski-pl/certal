@@ -117,6 +117,7 @@ export interface EventStore {
     nowMs: number,
     extras?: CommitStepExtras,
   ): void;
+  readLogAt?(serverSeq: number): StoredLogRow | null;
   readLogFrom(fromSeqExclusive: number): readonly StoredLogRow[];
   saveCheckpoint(snapshot: CheckpointSnapshot): void;
   loadLatestCheckpoint(): CheckpointSnapshot | null;
@@ -437,6 +438,10 @@ export class InMemoryStore implements UnifiedStore {
       const id = `${used.recipientId}\0${used.effectKey}`;
       if (!this.effectKeys.has(id)) this.effectKeys.set(id, { ...used, serverSeq: entry.serverSeq });
     }
+  }
+
+  readLogAt(serverSeq: number): StoredLogRow | null {
+    return this.logs.find(({ entry }) => entry.serverSeq === serverSeq) ?? null;
   }
 
   readLogFrom(fromSeqExclusive: number): readonly StoredLogRow[] {
@@ -1030,6 +1035,12 @@ export class SQLiteStore implements UnifiedStore {
       this.db.exec('ROLLBACK');
       throw err;
     }
+  }
+
+  readLogAt(serverSeq: number): StoredLogRow | null {
+    const row = this.db.prepare('SELECT entry_json, envelope_json FROM log_entries WHERE server_seq = ?').get(serverSeq) as
+      { entry_json: string; envelope_json: string } | undefined;
+    return row ? { entry: JSON.parse(row.entry_json) as LogEntry, envelope: JSON.parse(row.envelope_json) as EventEnvelope } : null;
   }
 
   readLogFrom(fromSeqExclusive: number): readonly StoredLogRow[] {

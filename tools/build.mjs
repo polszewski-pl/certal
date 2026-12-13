@@ -18,4 +18,5 @@ for (const layer of ['kernel', 'runtime', 'adapters', 'mcp', 'cli']) {
     process.exit(1);
   }
 }
+execFileSync(process.execPath, [path.join(root, 'tools/windows-helper.mjs'), 'stage'], { stdio: 'inherit', cwd: root });
 console.log('Built dist/ (kernel, runtime, adapters, mcp, cli)');
