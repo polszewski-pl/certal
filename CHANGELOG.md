@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.6.0
+
+- Recover a lost finalization reply through `certal_status` by attempt or batch. Check the original executor and optionally the proposed operations hash. Repeating a committed finalize reads the current receipt.
+- Add MCP output schemas and structured results alongside JSON text. Distinguish pending, unknown, applied, refused and reversed outcomes. Limit visible leases, approvals and receipts to the calling agent.
+- Add `certal status --attempt <id> --agent-id <id>` for local receipt inspection without starting a delivery worker.
+- Ship a reference receiver for fast-forward updates to a bare Git repository. Bind Stopbar evidence to the commit tree and record the receipt in the same ref transaction.
+
+### Upgrade
+
+Keep the existing database and manifest. Assign a stable agent ID for recovery across restarts. Clients reading another agent's batch must switch to the operator channel. Missing and inaccessible receipts now return an `ATTEMPT_NOT_FOUND` error. Existing clients can keep parsing the text field. The Git receiver is optional and requires a separate bare repository and a trusted review directory.
+
 ## 0.5.1
 
 - Test delayed receipt lookup on both sides of the retry deadline using an injected clock. Verify recovery across restart and a single delivery in each case.

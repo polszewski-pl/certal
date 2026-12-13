@@ -277,24 +277,24 @@ export function buildStatus(state: KernelState, nowMs: number, toolIds: readonly
   };
 }
 
-/** Reads the state from the log without taking ownership of the state directory. */
-export function readStatus(cwd: string): { readonly status: HostStatus; readonly manifest: ResolvedManifest; readonly live: boolean } {
+/** Read a snapshot without starting workers or taking ownership of the state directory. */
+export function withProjectState<T>(cwd: string, read: (state: KernelState, store: SQLiteStore, manifest: ResolvedManifest) => T): T {
   const manifest = projectManifest(cwd);
   const dbPath = path.join(manifest.stateDir, DB_FILE);
-  const live = readRuntimeInfo(manifest.stateDir) !== null;
-  if (!fs.existsSync(dbPath)) {
-    const runtime = new CertalRuntime({ store: new SQLiteStore(':memory:') });
-    const status = buildStatus(runtime.getState(), Date.now(), Object.keys(manifest.tools), manifest.pins.map((p) => p.id));
-    runtime.close();
-    return { status, manifest, live };
-  }
-  const store = new SQLiteStore(dbPath);
+  const store = new SQLiteStore(fs.existsSync(dbPath) ? dbPath : ':memory:');
   try {
-    const replayed = store.replay(hooksFor(manifest.operator?.publicKeys ?? {}));
-    return { status: buildStatus(replayed.state, Date.now(), Object.keys(manifest.tools), manifest.pins.map((p) => p.id)), manifest, live };
+    return read(store.replay(hooksFor(manifest.operator?.publicKeys ?? {})).state, store, manifest);
   } finally {
     store.close();
   }
+}
+
+export function readStatus(cwd: string): { readonly status: HostStatus; readonly manifest: ResolvedManifest; readonly live: boolean } {
+  return withProjectState(cwd, (state, _store, manifest) => ({
+    status: buildStatus(state, Date.now(), Object.keys(manifest.tools), manifest.pins.map((p) => p.id)),
+    manifest,
+    live: readRuntimeInfo(manifest.stateDir) !== null,
+  }));
 }
 
 export interface HostOptions {

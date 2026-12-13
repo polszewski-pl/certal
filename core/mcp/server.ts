@@ -3,7 +3,8 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { computeScopeHash, computeToolAutonomy, hashCanonical, pendingVerifyEpoch, scopeEpochOf, slotKey } from '../kernel/index.ts';
-import type { AttemptState, AuthContext, Decision, StateOp, StepResult } from '../kernel/index.ts';
+import type { AttemptState, CommittedBatchRecord, KernelState, AuthContext, Decision, StateOp, StepResult } from '../kernel/index.ts';
+import type { EventStore } from '../runtime/index.ts';
 import { claimantsOfPath, linkProblem, normalizeObjectPath } from '../adapters/file-watcher.ts';
 import { pinnedScopeIds } from '../adapters/manifest.ts';
 import type { ManifestTool, ResolvedManifest } from '../adapters/manifest.ts';
@@ -30,6 +31,10 @@ export const AGENT_ID_PATTERN = /^[A-Za-z0-9_.-]{1,64}$/;
 /** Short answer for an agent: what the kernel decided and what the agent may do next. */
 type DeliveryStatus = 'NONE' | 'PENDING' | 'APPLIED' | 'FAILED' | 'REVERSED' | 'NOT_FOUND';
 interface Receipt {
+  readonly inputHash: string;
+  readonly canCheckStatus: boolean;
+  readonly canRedeliver: false;
+  readonly recoveryStatus: typeof recoveryStates[number];
   readonly batchId: string;
   readonly taskStatus: string;
   readonly deliveryStatus: DeliveryStatus;
@@ -82,23 +87,50 @@ interface ToolDefinition {
   readonly name: string;
   readonly description: string;
   readonly inputSchema: Record<string, unknown>;
+  readonly outputSchema: Record<string, unknown>;
 }
 
 const text = { type: 'string', minLength: 1 };
+const hashPattern = '^[0-9a-f]{64}$';
+const recoveryStates = ['PENDING', 'UNKNOWN', 'APPLIED', 'REFUSED', 'REVERSED'] as const;
+const actionSchema = {
+  type: 'object',
+  properties: {
+    decision: { enum: ['ALLOW', 'REJECT', 'PAUSE', 'HALT'] }, reason: { type: 'string' },
+    scopeId: text, scopeEpoch: { type: 'integer' }, nextLegalAction: text, retryable: { type: 'boolean' },
+    attemptId: { type: 'string' }, batchId: text, inputHash: { type: 'string', pattern: hashPattern },
+    recoveryStatus: { enum: recoveryStates }, canCheckStatus: { type: 'boolean' }, canRedeliver: { const: false },
+    deliveryStatus: { enum: ['NONE', 'PENDING', 'APPLIED', 'FAILED', 'REVERSED', 'NOT_FOUND'] },
+    taskStatus: { enum: ['ACTIVE', 'PAUSED', 'HALTED'] },
+    effects: { type: 'array', items: { type: 'object', properties: { effectId: text, status: text }, required: ['effectId', 'status'] } },
+    evidence: { type: 'object', required: ['version', 'tool', 'toolVersion', 'operationId', 'inputHash', 'decision', 'outcome', 'scope', 'evidenceDigest'] },
+  },
+  required: ['decision', 'reason', 'scopeId', 'scopeEpoch', 'nextLegalAction', 'retryable'],
+};
+const statusSchema = {
+  type: 'object',
+  oneOf: [actionSchema, {
+    type: 'object', required: ['taskStatus', 'serverSeq', 'leases', 'pendingApprovals'],
+    properties: { taskStatus: text, serverSeq: { type: 'integer' }, leases: { type: 'array' }, pendingApprovals: { type: 'array' } },
+  }],
+};
 
 export const TOOLS: readonly ToolDefinition[] = [
   {
     name: 'certal_lease_acquire',
+    outputSchema: actionSchema,
     description: 'Take a lease on a scope before any change. Returns the attemptId for the next calls.',
     inputSchema: { type: 'object', properties: { scopeId: text, classId: text, ttlMs: { type: 'integer', minimum: 1 } }, required: ['scopeId'], additionalProperties: false },
   },
   {
     name: 'certal_lease_release',
+    outputSchema: actionSchema,
     description: 'Give back the lease of an attempt that will not be finalized.',
     inputSchema: { type: 'object', properties: { attemptId: text }, required: ['attemptId'], additionalProperties: false },
   },
   {
     name: 'certal_propose_batch',
+    outputSchema: actionSchema,
     description: 'Open the attempt, submit the changes and run the declared witness stages. Call it before the changes are made. The key of an effect names one delivery for good: a key that was used before is refused and nothing is sent again.',
     inputSchema: {
       type: 'object',
@@ -129,13 +161,18 @@ export const TOOLS: readonly ToolDefinition[] = [
   },
   {
     name: 'certal_finalize_batch',
+    outputSchema: actionSchema,
     description: 'Close a verified batch and send its effects. Answers PAUSE with the attemptId when the operator must approve first.',
-    inputSchema: { type: 'object', properties: { attemptId: text }, required: ['attemptId'], additionalProperties: false },
+    inputSchema: { type: 'object', properties: { attemptId: text, inputHash: { type: 'string', pattern: hashPattern } }, required: ['attemptId'], additionalProperties: false },
   },
   {
     name: 'certal_status',
-    description: 'Task status and pending approvals. Pass batchId to read delivery outcomes, including after a restart.',
-    inputSchema: { type: 'object', properties: { batchId: text }, additionalProperties: false },
+    outputSchema: statusSchema,
+    description: 'Read your leases and approvals, or recover an outcome by attemptId or batchId. Supply inputHash from the proposal to check the operations. Never resend an unknown delivery.',
+    inputSchema: {
+      type: 'object', properties: { batchId: text, attemptId: text, inputHash: { type: 'string', pattern: hashPattern } },
+      oneOf: [{ maxProperties: 0 }, { required: ['attemptId'] }, { required: ['batchId'] }], additionalProperties: false,
+    },
   },
 ];
 
@@ -222,33 +259,98 @@ export function toStateOps(
   });
 }
 
+function lookupError(reason: string): AgentReply {
+  return { decision: 'REJECT', reason, scopeId: '*', scopeEpoch: 0, nextLegalAction: 'stop', retryable: false, canCheckStatus: false, canRedeliver: false };
+}
+
+function validQuery(args: Args): boolean {
+  const keys = Object.keys(args);
+  return keys.every((key) => ['attemptId', 'batchId', 'inputHash'].includes(key))
+    && keys.includes('attemptId') !== keys.includes('batchId')
+    && Boolean(str(args, keys.includes('attemptId') ? 'attemptId' : 'batchId'))
+    && (!keys.includes('inputHash') || new RegExp(hashPattern).test(str(args, 'inputHash')));
+}
+
+// The archive of attempts is bounded. The committed log retains the authenticated executor.
+function ownerDecision(store: EventStore, batch: CommittedBatchRecord, agentId: string): Decision | null {
+  const seq = batch.committedAtSeq;
+  const row = store.readLogAt ? store.readLogAt(seq) : store.readLogFrom(seq - 1)[0];
+  if (!row) return null;
+  const { entry, envelope } = row;
+  const { entryHash, ...body } = entry;
+  const owner = (origin: AuthContext['origin']) => origin.kind === 'Agent' && origin.actorId === agentId
+    && origin.attemptId === batch.attemptId && origin.taskId === batch.taskId;
+  if (entry.serverSeq !== seq || entry.kind !== 'FinalizeBatch' || !entry.applied || entry.decision.code !== 'ALLOW'
+    || entry.scopeId !== batch.scopeId || envelope.event.kind !== 'FinalizeBatch' || envelope.event.attemptId !== batch.attemptId
+    || !owner(entry.origin) || !owner(envelope.auth.origin) || entry.opId !== envelope.opId
+    || entry.envelopeHash !== hashCanonical('envelope', 1, envelope)
+    || entryHash !== hashCanonical('log_entry', entry.schemaVersion, body)) return null;
+  return entry.decision;
+}
+
+function outcomes(batch: CommittedBatchRecord, effects: Receipt['effects']): Pick<Receipt, 'deliveryStatus' | 'recoveryStatus'> {
+  if (!batch.effectIds.length) return { deliveryStatus: 'NONE', recoveryStatus: batch.undone ? 'REVERSED' : 'APPLIED' };
+  const ids = new Set(effects.map((e) => e.effectId));
+  const incomplete = ids.size !== batch.effectIds.length || batch.effectIds.some((id) => !ids.has(id));
+  const has = (...states: string[]) => effects.some((e) => states.includes(e.status));
+  const failed = has('DELIVERY_FAILED', 'ABORTED_EXPIRED', 'RECONCILE_EXHAUSTED', 'COMP_FAILED', 'MANUAL_COMPENSATION_REQUIRED');
+  const pending = incomplete || effects.some((e) => e.status !== 'APPLIED' && e.status !== 'COMPENSATED');
+  const deliveryStatus = failed ? 'FAILED' : pending ? 'PENDING' : has('COMPENSATED') ? 'REVERSED' : 'APPLIED';
+  const uncertain = incomplete || has('UNKNOWN', 'COMP_UNKNOWN', 'RECONCILE_EXHAUSTED', 'COMP_FAILED', 'MANUAL_COMPENSATION_REQUIRED');
+  const recoveryStatus = uncertain ? 'UNKNOWN' : deliveryStatus === 'FAILED' ? 'REFUSED' : deliveryStatus;
+  return { deliveryStatus, recoveryStatus };
+}
+
+/** A read never submits an event, starts a worker or schedules another delivery. */
+export function recoverReceipt(state: KernelState, store: EventStore, agentId: string, args: Args): AgentReply {
+  if (!validQuery(args)) return lookupError('INVALID_RECEIPT_QUERY');
+  const absent = () => lookupError('ATTEMPT_NOT_FOUND');
+  const { taskStatus } = state;
+  const batch = state.batches.find((b) => args.attemptId ? b.attemptId === args.attemptId : b.batchId === args.batchId);
+  if (!batch) {
+    const owned = (a: AttemptState) => a.attemptId === args.attemptId && a.executorId === agentId;
+    const attempt = state.activeAttempts.find(owned) ?? state.recentArchivedAttempts.find(owned);
+    if (!attempt || attempt.status === 'FINALIZED') return absent();
+    const inputHash = hashCanonical('batch_ops', 1, attempt.ops);
+    if (args.inputHash && args.inputHash !== inputHash) return lookupError('INPUT_HASH_CONFLICT');
+    const refused = attempt.status === 'ABORTED' || attempt.status === 'HALTED';
+    return {
+      decision: refused ? 'REJECT' : 'ALLOW', reason: attempt.status, taskStatus, attemptId: attempt.attemptId,
+      scopeId: attempt.scopeId, scopeEpoch: scopeEpochOf(state, attempt.scopeId), inputHash,
+      recoveryStatus: refused ? 'REFUSED' : 'PENDING', canCheckStatus: true, canRedeliver: false, retryable: false,
+      nextLegalAction: refused || taskStatus !== 'ACTIVE' ? 'stop_and_ask_operator' : 'certal_status',
+    };
+  }
+  const decision = ownerDecision(store, batch, agentId);
+  if (!decision) return absent();
+  const { batchId, scopeId, attemptId, committedAtSeq } = batch;
+  const inputHash = hashCanonical('batch_ops', 1, batch.ops);
+  if (args.inputHash && args.inputHash !== inputHash) return lookupError('INPUT_HASH_CONFLICT');
+  const effects = state.effects.filter((e) => e.batchId === batchId).map(({ effectId, status }) => ({ effectId, status }));
+  const { deliveryStatus, recoveryStatus } = outcomes(batch, effects);
+  const scope = { scopeId, attemptId, committedAtSeq };
+  const receipt = { batchId, taskStatus, deliveryStatus, effects };
+  const nextLegalAction = taskStatus === 'HALTED' ? 'stop'
+    : taskStatus !== 'ACTIVE' || deliveryStatus === 'FAILED' ? 'stop_and_ask_operator'
+    : recoveryStatus === 'PENDING' || recoveryStatus === 'UNKNOWN' ? 'certal_status'
+    : recoveryStatus === 'APPLIED' ? 'done' : 'stop_and_ask_operator';
+  return {
+    ...receipt, decision: decision.code, reason: decision.reason, scopeId, scopeEpoch: scopeEpochOf(state, scopeId),
+    attemptId, inputHash, recoveryStatus, nextLegalAction, retryable: false, canCheckStatus: true, canRedeliver: false,
+    evidence: {
+      version: 1, tool: 'certal', toolVersion: packageVersion(), operationId: batchId,
+      inputHash, decision: 'ALLOW', outcome: deliveryStatus, scope,
+      evidenceDigest: hashCanonical('delivery_receipt', 1, { ...receipt, scope, inputHash }),
+    },
+  };
+}
+
 export class McpGateway {
   private readonly host: CertalHost;
   private counter = 0;
 
   constructor(host: CertalHost) {
     this.host = host;
-  }
-
-  private receipt(batchId: string, includeEvidence = true): Receipt {
-    const { taskStatus, batches, effects: all } = this.state;
-    const batch = batches.find((b) => b.batchId === batchId);
-    const effects = all.filter((e) => e.batchId === batchId).map(({ effectId, status }) => ({ effectId, status }));
-    let deliveryStatus: DeliveryStatus;
-    if (!batch) deliveryStatus = 'NOT_FOUND';
-    else if (!batch.effectIds.length) deliveryStatus = 'NONE';
-    else if (effects.some((e) => ['DELIVERY_FAILED', 'ABORTED_EXPIRED', 'RECONCILE_EXHAUSTED', 'COMP_FAILED', 'MANUAL_COMPENSATION_REQUIRED'].includes(e.status))) deliveryStatus = 'FAILED';
-    else if (effects.length < batch.effectIds.length || effects.some((e) => e.status !== 'APPLIED' && e.status !== 'COMPENSATED')) deliveryStatus = 'PENDING';
-    else deliveryStatus = effects.some((e) => e.status === 'COMPENSATED') ? 'REVERSED' : 'APPLIED';
-    const receipt = { batchId, taskStatus, deliveryStatus, effects };
-    if (!batch || !includeEvidence) return receipt;
-    const scope = { scopeId: batch.scopeId, attemptId: batch.attemptId, committedAtSeq: batch.committedAtSeq };
-    const inputHash = hashCanonical('batch_ops', 1, batch.ops);
-    return { ...receipt, evidence: {
-      version: 1, tool: 'certal', toolVersion: packageVersion(), operationId: batchId,
-      inputHash, decision: 'ALLOW', outcome: deliveryStatus, scope,
-      evidenceDigest: hashCanonical('delivery_receipt', 1, { ...receipt, scope, inputHash }),
-    } };
   }
 
   private get state() {
@@ -406,12 +508,14 @@ export class McpGateway {
       if (last.decision.code !== 'ALLOW' && last.decision.code !== 'PAUSE') return this.fromStep(last, scopeId, '', { attemptId });
     }
     const attempt = this.state.activeAttempts.find((a) => a.attemptId === attemptId);
-    if (attempt && this.needsApproval(attempt)) {
+    if (!attempt) return this.fromStep(last, scopeId, 'stop_and_ask_operator', { attemptId });
+    const inputHash = hashCanonical('batch_ops', 1, attempt.ops);
+    if (this.needsApproval(attempt)) {
       await this.host.announceApproval(attemptId);
       const granted = this.state.activeAttempts.find((a) => a.attemptId === attemptId)?.approval;
-      if (!granted) return this.reply('PAUSE', attempt.approvalReason ?? 'APPROVAL_REQUIRED', scopeId, '', { attemptId });
+      if (!granted) return { ...this.reply('PAUSE', attempt.approvalReason ?? 'APPROVAL_REQUIRED', scopeId, '', { attemptId }), inputHash };
     }
-    return this.fromStep(last, scopeId, 'certal_finalize_batch', { attemptId });
+    return { ...this.fromStep(last, scopeId, 'certal_finalize_batch', { attemptId }), inputHash };
   }
 
   private needsApproval(attempt: AttemptState): boolean {
@@ -421,10 +525,12 @@ export class McpGateway {
   }
 
   async finalizeBatch(agentId: string, args: Args): Promise<AgentReply> {
+    if (!validQuery(args) || !args.attemptId) return lookupError('INVALID_RECEIPT_QUERY');
     const attemptId = str(args, 'attemptId');
     const attempt = this.state.activeAttempts.find((a) => a.attemptId === attemptId);
-    if (!attempt) return this.reply('REJECT', 'ATTEMPT_NOT_FOUND', '*', '', { attemptId });
+    if (!attempt) return recoverReceipt(this.state, this.host.runtime.getStore(), agentId, args);
     if (attempt.executorId !== agentId) return this.reply('REJECT', 'NOT_YOUR_ATTEMPT', attempt.scopeId, '', { attemptId });
+    if (args.inputHash && args.inputHash !== hashCanonical('batch_ops', 1, attempt.ops)) return lookupError('INPUT_HASH_CONFLICT');
     // The files are checked again: a link may have appeared since the proposal.
     for (const stateOp of attempt.ops) {
       const linked = this.linkProblemOf(attempt.scopeId, stateOp.objectId);
@@ -445,14 +551,9 @@ export class McpGateway {
     });
     if (res.decision.code !== 'ALLOW') return this.fromStep(res, attempt.scopeId, '', { attemptId });
     await this.host.drainOutbox();
-    const batch = this.state.batches.find((b) => b.attemptId === attemptId);
-    if (!batch) return this.fromStep(res, attempt.scopeId, 'stop_and_ask_operator', { attemptId });
-    const receipt = this.receipt(batch.batchId, false);
-    const next = receipt.taskStatus === 'HALTED' ? 'stop'
-      : receipt.taskStatus !== 'ACTIVE' ? 'stop_and_ask_operator'
-      : receipt.deliveryStatus === 'PENDING' ? 'certal_status'
-      : receipt.deliveryStatus === 'NONE' || receipt.deliveryStatus === 'APPLIED' ? 'done' : 'stop_and_ask_operator';
-    return { ...this.fromStep(res, attempt.scopeId, next, { attemptId }), ...receipt };
+    // Keep the first reply compact. A subsequent lookup includes the full evidence.
+    const { evidence: _evidence, ...summary } = recoverReceipt(this.state, this.host.runtime.getStore(), agentId, args);
+    return summary;
   }
 
   async call(agentId: string, name: string, args: Args): Promise<unknown> {
@@ -461,7 +562,15 @@ export class McpGateway {
       case 'certal_lease_release': return this.leaseRelease(agentId, args);
       case 'certal_propose_batch': return this.proposeBatch(agentId, args);
       case 'certal_finalize_batch': return this.finalizeBatch(agentId, args);
-      case 'certal_status': return str(args, 'batchId') ? this.receipt(str(args, 'batchId')) : this.host.status();
+      case 'certal_status': {
+        if (Object.keys(args).length || Array.isArray(args)) return recoverReceipt(this.state, this.host.runtime.getStore(), agentId, args);
+        const status = this.host.status();
+        return {
+          ...status,
+          leases: status.leases.filter((l) => l.ownerId === agentId),
+          pendingApprovals: status.pendingApprovals.filter((a) => a.executorId === agentId),
+        };
+      }
       default: throw new RpcError(-32602, `unknown tool: ${name}`);
     }
   }
@@ -522,7 +631,7 @@ export async function handleRpc(gateway: McpGateway, agentId: string, message: u
         const out = await gateway.call(agentId, name, args);
         // A refusal is an error result, so a client that only looks at the flag does not go on. PAUSE is not: the agent waits.
         const decision = (out as { decision?: string }).decision;
-        result = { content: [{ type: 'text', text: JSON.stringify(out) }], isError: decision === 'REJECT' || decision === 'HALT' };
+        result = { content: [{ type: 'text', text: JSON.stringify(out) }], structuredContent: out, isError: decision === 'REJECT' || decision === 'HALT' };
         break;
       }
       default:

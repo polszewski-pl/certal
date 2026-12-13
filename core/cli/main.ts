@@ -8,9 +8,9 @@ import { SQLiteStore, replayFromStore } from '../runtime/index.ts';
 import { witnessInput } from '../adapters/commands.ts';
 import { MANIFEST_FILE, ManifestError, changedSections, manifestFingerprint } from '../adapters/manifest.ts';
 import { agentTokenDir, ensureOperatorKey, loadOperatorKey, operatorKeyPath, signApprovalToken, signOperatorCommand } from '../adapters/operator-auth.ts';
-import { CertalHost, DB_FILE, projectManifest as loadManifest, readManifestPin, readRuntimeInfo, readStatus, readStoredOperatorKeys, writeManifestPin } from '../mcp/host.ts';
+import { CertalHost, DB_FILE, projectManifest as loadManifest, readManifestPin, readRuntimeInfo, readStatus, withProjectState, readStoredOperatorKeys, writeManifestPin } from '../mcp/host.ts';
 import type { HostStatus, OperatorReply } from '../mcp/host.ts';
-import { AGENT_ID_PATTERN, McpGateway, checkAgentOps, packageVersion, serveHttp, serveStdio, toStateOps } from '../mcp/server.ts';
+import { AGENT_ID_PATTERN, McpGateway, checkAgentOps, packageVersion, recoverReceipt, serveHttp, serveStdio, toStateOps } from '../mcp/server.ts';
 
 /**
  * The `certal` command line. Operator commands (`approve`, `undo`, `halt`, `reset`, `resume`)
@@ -27,7 +27,7 @@ const HELP = `certal ${packageVersion()}
   certal init [--preset sdk|exchange|vibeops|solver] [--force]
   certal mcp [--transport stdio] [--agent-id <id>] [--watch]
   certal mcp --transport http [--listen 127.0.0.1:7391] [--agents a,b] [--watch]
-  certal status
+  certal status [--attempt <id> --agent-id <id> [--input-hash <hash>]]
   certal approve <attemptId> [--ttl 300s]
   certal undo <batchId> [--policy abort|all-reverted|force] [--reason "..."]
   certal halt <scopeId> --reason "..."
@@ -266,7 +266,17 @@ async function cmdMcp(cwd: string, flags: Parsed['flags']): Promise<number> {
   return 0;
 }
 
-function cmdStatus(cwd: string, out: Output): number {
+function cmdStatus(cwd: string, out: Output, flags: Parsed['flags']): number {
+  if ('attempt' in flags || 'input-hash' in flags) {
+    const agent = flags['agent-id'];
+    if (typeof agent !== 'string' || !AGENT_ID_PATTERN.test(agent) || typeof flags.attempt !== 'string') {
+      throw new UsageError('receipt lookup requires --attempt and --agent-id');
+    }
+    const args = { attemptId: flags.attempt, ...('input-hash' in flags ? { inputHash: flags['input-hash'] } : {}) };
+    const receipt = withProjectState(cwd, (state, store) => recoverReceipt(state, store, agent, args));
+    out.json(receipt);
+    return receipt.decision === 'REJECT' ? 1 : 0;
+  }
   const { status, live } = readStatus(cwd);
   if (out.agent) {
     const decision = status.taskStatus === 'ACTIVE' ? 'ALLOW' : status.taskStatus === 'PAUSED' ? 'PAUSE' : 'HALT';
@@ -472,7 +482,7 @@ export async function main(argv: readonly string[]): Promise<number> {
     switch (parsed.command) {
       case 'init': return cmdInit(cwd, parsed.flags, out);
       case 'mcp': return await cmdMcp(cwd, parsed.flags);
-      case 'status': return cmdStatus(cwd, out);
+      case 'status': return cmdStatus(cwd, out, parsed.flags);
       case 'approve': return await cmdApprove(cwd, parsed, out);
       case 'undo': return await cmdUndo(cwd, parsed, out);
       case 'halt': case 'reset': case 'resume': return await cmdScope(cwd, parsed.command, parsed, out);
