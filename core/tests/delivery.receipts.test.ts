@@ -21,7 +21,7 @@ if (phase !== 'check') {
 }
 `;
 
-async function scenario(keys: string[], size = 8) {
+async function scenario(keys: string[], size = 8, timing?: 'before-restart' | 'after-restart') {
   const cwd = fs.mkdtempSync(path.join(home,'project-'));
   fs.writeFileSync(path.join(cwd,'receiver.mjs'), receiver);
   fs.writeFileSync(path.join(cwd,'certal.json'), JSON.stringify({
@@ -31,8 +31,19 @@ async function scenario(keys: string[], size = 8) {
     tools:{save:{reversibility:'REVERSIBLE',supportsCas:false,preflightCommand:command('check'),deliverCommand:command('deliver'),reconcileCommand:command('lookup')}},
     witness:{L0:{builtin:'accept',budgetCpuMs:1000,requireNearMiss:false}},
   }));
-  const open = () => CertalHost.open({cwd,serveOperator:false,watch:false});
+  // Keep the receiver, clock clamp and SQLite queue real. Only the time source
+  // changes. Advance to the persisted deadline, independent of process startup.
+  let now = Date.now(), active: CertalHost | undefined;
+  const clock = () => {
+    if (timing === 'before-restart' && active) {
+      const due = active.runtime.getStore().nextActionAt?.();
+      if (due != null && due > now) now = due;
+    }
+    return now;
+  };
+  const open = () => CertalHost.open({cwd,serveOperator:false,watch:false,...(timing ? {clock} : {})});
   const host = await open();
+  active = host;
   const gate = new McpGateway(host);
   const lease = await gate.leaseAcquire('client',{scopeId:'items'});
   assert.ok(lease.attemptId,lease.reason);
@@ -51,7 +62,12 @@ async function scenario(keys: string[], size = 8) {
     }
     throw Error('did not settle');
   };
-  return {host,open,reply,status,settled,events:()=>fs.readFileSync(path.join(cwd,'events'),'utf8').trim().split('\n')};
+  const restart = async () => {
+    active = undefined;
+    return await open();
+  };
+  const advance = (due:number) => { now = due; };
+  return {host,open,restart,advance,reply,status,settled,events:()=>fs.readFileSync(path.join(cwd,'events'),'utf8').trim().split('\n')};
 }
 
 test('finalization distinguishes a refusal from completed delivery and keeps it across restart',async()=>{
@@ -83,16 +99,38 @@ test('an unresolved delivery never returns done and exposes terminal task status
   } finally {s.host.close();}
 });
 test('a delayed lookup resumes after restart without another request or delivery',async()=>{
-  const s=await scenario(['eventual']);
+  const s=await scenario(['eventual'],8,'after-restart');
+  let due: number;
   try {
     assert.equal(s.reply.nextLegalAction,'certal_status');
     assert.equal(s.events().length,2);
+    const deadline=s.host.runtime.getStore().nextActionAt?.();
+    assert.ok(deadline != null);
+    due=deadline;
+    assert.equal(due-s.host.runtime.getNowMs(),100);
   } finally {s.host.close();}
-  const restarted=await s.open();
+  const restarted=await s.restart();
   try {
     const gate=new McpGateway(restarted);
+    assert.equal((await s.status(gate)).deliveryStatus,'PENDING');
+    assert.equal(restarted.runtime.getStore().nextActionAt?.(),due);
+    s.advance(due);
     const status=await s.settled(gate);
     assert.equal(status.deliveryStatus,'APPLIED');
+    assert.deepEqual(s.events(),['check:eventual:8','deliver:eventual:8','lookup:eventual:8']);
+  } finally {restarted.close();}
+});
+
+test('a delayed lookup due before the reply completes exactly once across restart',async()=>{
+  const s=await scenario(['eventual'],8,'before-restart');
+  try {
+    assert.equal(s.reply.nextLegalAction,'done');
+    assert.equal((await s.status()).deliveryStatus,'APPLIED');
+    assert.deepEqual(s.events(),['check:eventual:8','deliver:eventual:8','lookup:eventual:8']);
+  } finally {s.host.close();}
+  const restarted=await s.restart();
+  try {
+    assert.equal((await s.status(new McpGateway(restarted))).deliveryStatus,'APPLIED');
     assert.deepEqual(s.events(),['check:eventual:8','deliver:eventual:8','lookup:eventual:8']);
   } finally {restarted.close();}
 });

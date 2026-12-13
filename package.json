@@ -1,6 +1,6 @@
 {
   "name": "certal",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "Deterministic execution firewall and runtime for AI agents. Zero dependencies, SQLite WAL, write-ahead outbox, human-priority undo, and Lean 4 proofs.",
   "license": "MIT",
   "author": "Paweł Olszewski",
@@ -73,7 +73,7 @@
     "build": "node tools/build.mjs",
     "typecheck": "node tools/typecheck.mjs",
     "lint": "biome check core tools bin",
-    "test": "node --test core/tests/kernel.laws.test.ts core/tests/interleavings.bfs.test.ts core/tests/sqlite.replay.test.ts core/tests/e2e.sdk.test.ts core/tests/manifest.federation.test.ts core/tests/host.hardening.test.ts core/tests/audit.hardening.test.ts core/tests/gate.hardening.test.ts core/tests/adversarial.hardening.test.ts core/tests/ownership.hardening.test.ts core/tests/startup.hardening.test.ts core/tests/integrity.hardening.test.ts core/tests/e2e.cli-mcp.test.ts core/tests/review.gaps.test.ts core/tests/delivery.receipts.test.ts core/tests/witness.lifecycle.test.ts core/tests/witness.structured.test.ts core/tests/checkpoint.index.test.ts core/tests/evidence.protocol.test.ts core/tests/stopbar.integration.test.ts",
+    "test": "node tools/run-tests.mjs core/tests/kernel.laws.test.ts core/tests/interleavings.bfs.test.ts core/tests/sqlite.replay.test.ts core/tests/e2e.sdk.test.ts core/tests/manifest.federation.test.ts core/tests/host.hardening.test.ts core/tests/audit.hardening.test.ts core/tests/gate.hardening.test.ts core/tests/adversarial.hardening.test.ts core/tests/ownership.hardening.test.ts core/tests/startup.hardening.test.ts core/tests/integrity.hardening.test.ts core/tests/e2e.cli-mcp.test.ts core/tests/review.gaps.test.ts core/tests/delivery.receipts.test.ts core/tests/witness.lifecycle.test.ts core/tests/witness.structured.test.ts core/tests/checkpoint.index.test.ts core/tests/evidence.protocol.test.ts core/tests/stopbar.integration.test.ts",
     "test:laws": "node --test core/tests/kernel.laws.test.ts",
     "test:bfs": "node --test core/tests/interleavings.bfs.test.ts",
     "test:replay": "node --test core/tests/sqlite.replay.test.ts",

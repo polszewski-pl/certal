@@ -41,7 +41,7 @@ jobs:
       - run: npm run typecheck
       - run: npm test
         if: runner.os != 'Windows'
-      # Each Windows witness starts PowerShell and compiles a Job Object launcher.
+      # Each cold Windows worker starts PowerShell and compiles a Job Object launcher.
       # Keep the per-command deadlines intact while avoiding competing test files.
       - name: Run test files sequentially on Windows
         if: runner.os == 'Windows'

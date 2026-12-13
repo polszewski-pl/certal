@@ -1,0 +1,49 @@
+name: stability
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.pull_request.head.repo.full_name == github.repository &&
+       startsWith(github.head_ref, 'release/certal-'))
+    runs-on: windows-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        trial: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: npm
+      - id: install
+        run: npm ci
+      - name: Record the first command on the fresh runner
+        shell: pwsh
+        run: |
+          node --test --test-name-pattern="^commands: a timeout kills the whole process tree" core/tests/audit.hardening.test.ts | Tee-Object -FilePath first-launch.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Select-String -Quiet -LiteralPath first-launch.txt -SimpleMatch 'initial command:')) { throw 'No initial command timing recorded' }
+      - name: Run the complete Windows suite sequentially
+        if: "!cancelled() && steps.install.outcome == 'success'"
+        shell: pwsh
+        run: |
+          node --test --test-concurrency=1 "core/tests/*.test.ts" | Tee-Object -FilePath full-suite.txt
+          exit $LASTEXITCODE
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-${{ matrix.trial }}-attempt-${{ github.run_attempt }}
+          path: |
+            first-launch.txt
+            full-suite.txt
+          if-no-files-found: error

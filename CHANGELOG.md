@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.5.1
+
+- Test delayed receipt lookup on both sides of the retry deadline using an injected clock. Verify recovery across restart and a single delivery in each case.
+- Reuse a Windows launcher only after its Job Object has no remaining descendants. Report launcher timings on request without extending command deadlines.
+- Detect missing bare executable names before a cold Windows launch when all search directories give a conclusive answer.
+- Run local Windows test files sequentially as in CI. Await fixture cleanup after process cancellation with the existing retry budget.
+
+### Upgrade
+
+Existing projects keep their manifest and SQLite schema. Windows command timings are disabled by default. Adapter callers can pass `{ timings: true }` to `runCommand` to inspect completed launcher phases.
+
 ## 0.5.0
 
 - Add versioned JSON witness results, checked path applicability, and versioned batch evidence.

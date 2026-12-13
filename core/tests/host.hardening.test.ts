@@ -192,7 +192,7 @@ test('witness: the stage budget is the smaller of manifest and kernel, and near-
     assert.equal((await accept.runStage({ ...ctx, stage: 'L0', budgetCpuMs: 100, requireNearMiss: true })).verdict, 'FAIL', 'accept cannot show a near miss');
     assert.equal((await accept.runStage({ ...ctx, stage: 'L1', budgetCpuMs: 100, requireNearMiss: false })).verdict, 'UNKNOWN', 'an undeclared stage');
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    await fs.promises.rm(dir, { recursive: true, force: true, maxRetries: process.platform === 'win32' ? 10 : 0, retryDelay: 50 });
   }
 });
 
