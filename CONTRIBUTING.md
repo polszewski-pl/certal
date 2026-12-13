@@ -4,10 +4,19 @@
 
 ```bash
 npm ci
+npm run build
 npm run check:all
 ```
 
 `check:all` runs the structure check, the linter, the type check, the tests, the mutants and the formal gate. The formal gate needs Lean 4.34.0, either from `elan` (`CERTAL_LEAN_RUNNER=local`) or from a local Docker image named by `CERTAL_LEAN_IMAGE`. Without Lean, run `npm run check` and say so in the pull request. CI runs the formal gate on every pull request.
+
+### Windows helper
+
+Run `npm run build` before testing a Windows checkout and after changing `core/adapters/windows/WitnessJob.cs`. The build calls the .NET Framework 4.x C# compiler on Windows. To build just the helper use `npm run build:windows`. The generated executable and its build record stay out of Git. An installed package needs no build step.
+
+CI compiles the helper on a separate machine before the first Windows command. The Windows tests and Ubuntu packaging job in CI use the same artifact ID and check its SHA-256 against the compiler job output. The stability workflow builds its own artifact and checks it on three fresh Windows runners.
+
+A POSIX checkout can build and test the JavaScript without the helper. To produce a complete npm archive on POSIX, place the trusted Windows build's `WitnessJob.exe` and `WitnessJob.build.json` in `core/adapters/windows/`, set `EXPECTED_HELPER_SHA256` to the executable digest from that build, then run `npm pack`. The prepack check requires the helper and verifies both source and binary digests.
 
 ## Rules
 

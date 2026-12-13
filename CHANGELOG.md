@@ -2,6 +2,7 @@
 
 ## 0.6.0
 
+- Ship a prebuilt Windows Job Object helper. Cold launches keep the original deadline and no longer start PowerShell or compile C#.
 - Recover a lost finalization reply through `certal_status` by attempt or batch. Check the original executor and optionally the proposed operations hash. Repeating a committed finalize reads the current receipt.
 - Add MCP output schemas and structured results alongside JSON text. Distinguish pending, unknown, applied, refused and reversed outcomes. Limit visible leases, approvals and receipts to the calling agent.
 - Add `certal status --attempt <id> --agent-id <id>` for local receipt inspection without starting a delivery worker.
@@ -9,7 +10,7 @@
 
 ### Upgrade
 
-Keep the existing database and manifest. Assign a stable agent ID for recovery across restarts. Clients reading another agent's batch must switch to the operator channel. Missing and inaccessible receipts now return an `ATTEMPT_NOT_FOUND` error. Existing clients can keep parsing the text field. The Git receiver is optional and requires a separate bare repository and a trusted review directory.
+Keep the existing database and manifest. Assign a stable agent ID for recovery across restarts. Clients reading another agent's batch must switch to the operator channel. Missing and inaccessible receipts now return an `ATTEMPT_NOT_FOUND` error. Existing clients can keep parsing the text field. The Git receiver is optional and requires a separate bare repository and a trusted review directory. On Windows use .NET Framework 4.x. Run `npm run build` in a source checkout before testing.
 
 ## 0.5.1
 

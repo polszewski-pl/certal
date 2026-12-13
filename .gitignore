@@ -4,3 +4,5 @@ dist/
 formal/.lake/
 *.tgz
 .certal/
+core/adapters/windows/WitnessJob.exe
+core/adapters/windows/WitnessJob.build.json
