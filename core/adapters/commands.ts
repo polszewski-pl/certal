@@ -34,6 +34,7 @@ export interface WindowsTimings {
   readonly compileMs?: number;
   readonly launchMs?: number;
   readonly commandMs?: number;
+  readonly accountingRechecks?: number;
 }
 
 const OUTPUT_LIMIT = 64 * 1024;
@@ -95,9 +96,19 @@ public static class WitnessJob {
       Directory.SetCurrentDirectory(home);
       // A detached descendant may still hold a pipe. In that case exiting closes
       // the only Job handle and the caller waits for the actual process exit.
-      Accounting stats;
-      if (!QueryInformationJobObject(job, 1, out stats, (uint)Marshal.SizeOf(typeof(Accounting)), IntPtr.Zero)
-          || stats.ActiveProcesses != 1) return code;
+      // WaitForExit can precede the job's process count update. Recheck only
+      // accounting, never the command, and stay inside the original deadline.
+      var drain = Stopwatch.StartNew();
+      int rechecks = 0;
+      while (true) {
+        Accounting stats;
+        if (!QueryInformationJobObject(job, 1, out stats, (uint)Marshal.SizeOf(typeof(Accounting)), IntPtr.Zero)) return code;
+        if (stats.ActiveProcesses == 1) break;
+        if (drain.ElapsedMilliseconds >= 25) return code;
+        System.Threading.Thread.Sleep(1);
+        rechecks++;
+      }
+      if (clock != null) Console.Error.Write(marker + ":rechecks:" + rechecks + ";");
       Console.Out.Write(marker + ":end;");
       Console.Error.Write(marker + ":exit:" + code + ";");
       marker = Console.ReadLine();
@@ -137,10 +148,12 @@ function extractTimings(text: string, marker: string, readyMs: number, reused: b
   const compiled = text.match(new RegExp(`${marker}:compiled:(\\d+);`));
   const launched = text.match(new RegExp(`${marker}:launched:(\\d+);`));
   const exited = text.match(new RegExp(`${marker}:exited:(\\d+);`));
+  const rechecks = text.match(new RegExp(`${marker}:rechecks:(\\d+);`));
   return {
-    stderr: text.replace(new RegExp(`${marker}:(?:ready|(?:compiled|launched|exited):\\d+);`, 'g'), '').slice(0, OUTPUT_LIMIT),
+    stderr: text.replace(new RegExp(`${marker}:(?:ready|(?:compiled|launched|exited|rechecks):\\d+);`, 'g'), '').slice(0, OUTPUT_LIMIT),
     windowsTimings: {
       reused,
+      ...(rechecks ? { accountingRechecks: Number(rechecks[1]) } : {}),
       ...(reused ? { launcherMs: 0, compileMs: 0 } : text.includes(`${marker}:ready;`) ? { launcherMs: readyMs } : {}),
       ...(compiled ? { compileMs: Number(compiled[1]) } : {}),
       ...(launched ? { launchMs: Number(launched[1]) - Number(compiled?.[1] ?? 0) } : {}),

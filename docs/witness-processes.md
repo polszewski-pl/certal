@@ -16,6 +16,8 @@ For simple executable names a cold call checks the [Windows search directories](
 
 Pass `{ timings: true }` to `runCommand` for diagnostics. A lookup-only response reports `lookupMs`. On reuse, `reused` is true and `launcherMs` and `compileMs` are zero. Missing phases did not report completion. The first launch can still exceed a short deadline on a busy machine.
 
+Windows can report a completed child as active briefly after its exit. The launcher checks the count again at 1 ms sleep intervals while less than 25 ms has elapsed. This stays within the command deadline. `accountingRechecks` counts these extra queries. The command runs only once. If other processes remain, the launcher exits to close the job.
+
 ## Work delegated to another service
 
 A detached service, container engine or cloud queue owns its own work. The integration must give that service a unique operation identifier, set a deadline there, retain the identifier until completion and implement cancellation and status lookup by identifier. On a lost response the integration queries status before proceeding. A local process exit alone cannot confirm remote cleanup.
