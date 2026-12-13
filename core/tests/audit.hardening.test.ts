@@ -160,7 +160,7 @@ test('commands: a timeout kills the whole process tree and returns at once', asy
   const stages = ({ windowsTimings }: Awaited<ReturnType<typeof runCommand>>) =>
     windowsTimings ? `, windowsTimings=${JSON.stringify(windowsTimings)}` : '';
   // Verify a complete launch before deliberately interrupting one. Windows
-  // includes PowerShell startup and Add-Type compilation in each deadline.
+  // includes any launcher preparation in the same deadline as the command.
   const quick = await runCommand([node, '-e', "process.stdin.resume(); process.stdin.on('end', () => { console.log('done'); process.exit(3); })"], { a: 1 }, os.tmpdir(), 5000, undefined, { timings: true });
   t.diagnostic(`initial command: ${quick.wallMs} ms, timedOut=${quick.timedOut}, exit=${quick.exitCode}${stages(quick)}`);
   assert.deepEqual([quick.timedOut, quick.exitCode, quick.stdout.trim()], [false, 3, 'done']);
@@ -199,9 +199,13 @@ test('commands: opt-in launcher timing keeps the command streams and exit code i
   if (process.platform === 'win32') {
     const stages = result.windowsTimings;
     assert.ok(stages);
-    for (const ms of [stages.powerShellMs, stages.compileMs, stages.launchMs, stages.commandMs]) {
+    for (const ms of [stages.launcherMs, stages.compileMs, stages.launchMs, stages.commandMs]) {
       assert.ok(typeof ms === 'number' && ms >= 0);
     }
+    const again = await runCommand(command, {}, os.tmpdir(), 5000, undefined, { timings: true });
+    assert.deepEqual([again.stdout, again.stderr, again.exitCode], ['out', 'err', 4]);
+    assert.equal(again.windowsTimings?.reused, true);
+    assert.equal(again.windowsTimings?.compileMs, 0);
   } else assert.equal(result.windowsTimings, undefined);
 });
 

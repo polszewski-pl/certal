@@ -1,6 +1,8 @@
 import { spawn } from 'node:child_process';
-import type { ChildProcess } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { lstat } from 'node:fs/promises';
+import { Socket } from 'node:net';
+import type { ChildProcess, ChildProcessWithoutNullStreams } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import type { Binding, KernelState, StateOp, WitnessStage } from '../kernel/index.ts';
 import type { DeliveryAdapterOutcome, OutboxPreflightCheck, OutboxRecord, OutboxTransport } from '../runtime/index.ts';
@@ -26,7 +28,9 @@ export interface CommandResult {
 }
 
 export interface WindowsTimings {
-  readonly powerShellMs?: number;
+  readonly launcherMs?: number;
+  readonly reused?: boolean;
+  readonly lookupMs?: number;
   readonly compileMs?: number;
   readonly launchMs?: number;
   readonly commandMs?: number;
@@ -41,8 +45,9 @@ const DEFAULT_TIMEOUT_MS = 60_000;
 const JOB_LAUNCHER = `
 $ErrorActionPreference = 'Stop'
 try {
+  $marker = [Console]::ReadLine()
   $clock = $null
-  if ($marker) {
+  if ($marker.StartsWith('T')) {
     [Console]::Error.Write($marker + ':ready;')
     $clock = [Diagnostics.Stopwatch]::StartNew()
   }
@@ -71,6 +76,12 @@ public static class WitnessJob {
   [DllImport("kernel32.dll")] static extern IntPtr CreateJobObjectW(IntPtr attrs, IntPtr name);
   [DllImport("kernel32.dll")] static extern bool SetInformationJobObject(IntPtr job, int kind, ref Extended data, uint length);
   [DllImport("kernel32.dll")] static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+  [StructLayout(LayoutKind.Sequential)]
+  struct Accounting {
+    public long UserTime, KernelTime, PeriodUserTime, PeriodKernelTime;
+    public uint PageFaults, TotalProcesses, ActiveProcesses, TerminatedProcesses;
+  }
+  [DllImport("kernel32.dll")] static extern bool QueryInformationJobObject(IntPtr job, int kind, out Accounting data, uint length, IntPtr returned);
   public static int Run(Stopwatch clock, string marker) {
     IntPtr job = CreateJobObjectW(IntPtr.Zero, IntPtr.Zero);
     Extended settings = new Extended();
@@ -78,11 +89,27 @@ public static class WitnessJob {
     if (job == IntPtr.Zero ||
         !SetInformationJobObject(job, 9, ref settings, (uint)Marshal.SizeOf(settings)) ||
         !AssignProcessToJobObject(job, Process.GetCurrentProcess().Handle)) return 250;
-    var input = new StreamReader(Console.OpenStandardInput(), Encoding.UTF8);
+    string home = Directory.GetCurrentDirectory();
+    while (marker != null) {
+      int code = Execute(Console.In, clock, marker);
+      Directory.SetCurrentDirectory(home);
+      // A detached descendant may still hold a pipe. In that case exiting closes
+      // the only Job handle and the caller waits for the actual process exit.
+      Accounting stats;
+      if (!QueryInformationJobObject(job, 1, out stats, (uint)Marshal.SizeOf(typeof(Accounting)), IntPtr.Zero)
+          || stats.ActiveProcesses != 1) return code;
+      Console.Out.Write(marker + ":end;");
+      Console.Error.Write(marker + ":exit:" + code + ";");
+      marker = Console.ReadLine();
+      clock = marker != null && marker.StartsWith("T") ? Stopwatch.StartNew() : null;
+    }
+    return 0;
+  }
+  static int Execute(TextReader input, Stopwatch clock, string marker) {
     Directory.SetCurrentDirectory(Encoding.UTF8.GetString(Convert.FromBase64String(input.ReadLine())));
     string exe = Encoding.UTF8.GetString(Convert.FromBase64String(input.ReadLine()));
     string args = Encoding.UTF8.GetString(Convert.FromBase64String(input.ReadLine()));
-    byte[] data = Encoding.UTF8.GetBytes(input.ReadToEnd());
+    byte[] data = Convert.FromBase64String(input.ReadLine());
     var start = new ProcessStartInfo(exe, args);
     start.UseShellExecute = false;
     start.RedirectStandardInput = true;
@@ -99,23 +126,24 @@ public static class WitnessJob {
   }
 }
 '@
-  if ($marker) { [Console]::Error.Write($marker + ':compiled:' + $clock.ElapsedMilliseconds + ';') }
+  if ($clock) { [Console]::Error.Write($marker + ':compiled:' + $clock.ElapsedMilliseconds + ';') }
   exit [WitnessJob]::Run($clock, $marker)
 } catch { exit 250 }
 `;
 
 // Only the fixed launcher emits timing records, never witness data or arguments. The
 // per-call marker lets a command write arbitrary text without colliding with other calls.
-function extractTimings(text: string, marker: string, readyMs: number): { stderr: string; windowsTimings: WindowsTimings } {
+function extractTimings(text: string, marker: string, readyMs: number, reused: boolean): { stderr: string; windowsTimings: WindowsTimings } {
   const compiled = text.match(new RegExp(`${marker}:compiled:(\\d+);`));
   const launched = text.match(new RegExp(`${marker}:launched:(\\d+);`));
   const exited = text.match(new RegExp(`${marker}:exited:(\\d+);`));
   return {
     stderr: text.replace(new RegExp(`${marker}:(?:ready|(?:compiled|launched|exited):\\d+);`, 'g'), '').slice(0, OUTPUT_LIMIT),
     windowsTimings: {
-      ...(text.includes(`${marker}:ready;`) ? { powerShellMs: readyMs } : {}),
+      reused,
+      ...(reused ? { launcherMs: 0, compileMs: 0 } : text.includes(`${marker}:ready;`) ? { launcherMs: readyMs } : {}),
       ...(compiled ? { compileMs: Number(compiled[1]) } : {}),
-      ...(compiled && launched ? { launchMs: Number(launched[1]) - Number(compiled[1]) } : {}),
+      ...(launched ? { launchMs: Number(launched[1]) - Number(compiled?.[1] ?? 0) } : {}),
       ...(launched && exited ? { commandMs: Number(exited[1]) - Number(launched[1]) } : {}),
     },
   };
@@ -125,6 +153,70 @@ function extractTimings(text: string, marker: string, readyMs: number): { stderr
 function quoteArgument(value: string): string {
   const escaped = value.replace(/(\\*)"/g, '$1$1\\"').replace(/\\+$/, '$&$&');
   return `"${escaped}"`;
+}
+
+// Keep at most one clean, idle launcher. An active command always has exclusive
+// ownership. A change to the inherited environment also requires a fresh process.
+type Worker = ChildProcessWithoutNullStreams;
+type Idle = { child: Worker; env: string; timer: NodeJS.Timeout };
+let idle: Idle | undefined;
+
+function references(child: Worker, active: boolean): void {
+  if (active) child.ref();
+  else child.unref();
+  for (const stream of [child.stdin, child.stdout, child.stderr]) {
+    if (stream instanceof Socket) {
+      if (active) stream.ref();
+      else stream.unref();
+    }
+  }
+}
+
+function takeWorker(env: string): Worker | undefined {
+  const entry = idle;
+  if (!entry) return;
+  idle = undefined;
+  clearTimeout(entry.timer);
+  const { child } = entry;
+  if (entry.env !== env || child.exitCode !== null || child.killed || !child.stdin.writable) {
+    child.stdin.end();
+    return;
+  }
+  references(child, true);
+  return child;
+}
+
+function park(child: Worker, env: string): void {
+  if (idle) { child.stdin.end(); return; }
+  const timer = setTimeout(() => {
+    if (idle?.child === child) idle = undefined;
+    child.stdin.end();
+  }, 10_000).unref();
+  idle = { child, env, timer };
+  references(child, false);
+}
+
+// A cold Windows launch can cost more than a short deadline. Only report absence
+// for simple bare names when every CreateProcessW search directory is conclusive.
+// Never select an executable here. Leave ambiguous paths and errors to Windows.
+async function absent(name: string, cwd: string, launcher: string, budget: number): Promise<boolean> {
+  const root = process.env.SystemRoot;
+  if (!root || !/^[\w-]+(?:\.exe)?$/i.test(name)) return false;
+  const dirs = new Set([path.dirname(launcher), path.resolve(cwd), path.join(root, 'System32'),
+    path.join(root, 'System'), root, ...(process.env.PATH ?? '').split(';').filter(Boolean)]);
+  if (dirs.size > 128 || [...dirs].some((dir) => !/^[a-z]:[\\/]/i.test(dir) || /[%"]/.test(dir))) return false;
+  const file = name.includes('.') ? name : `${name}.exe`;
+  const checks = [...dirs].map(async (dir) => {
+    try { await lstat(path.join(dir, file)); return false; }
+    catch (error) { return (error as NodeJS.ErrnoException).code === 'ENOENT'; }
+  });
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      Promise.all(checks).then((results) => results.every(Boolean)),
+      new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), Math.min(50, budget)); }),
+    ]);
+  } finally { clearTimeout(timer); }
 }
 
 /** End the entire process group on POSIX. Closing the Job handle does this on Windows. */
@@ -142,27 +234,37 @@ function killGroup(child: ChildProcess): void {
  * killed and the call returns as soon as the process is gone, also when a grandchild still holds
  * the output pipes.
  *
- * POSIX commands lead process groups. Windows commands use a Job Object for each invocation.
+ * POSIX commands lead process groups. Windows commands exclusively occupy a Job Object until the tree is gone.
  */
-export function runCommand(command: Command, input: unknown, cwd: string, timeoutMs: number, signal?: AbortSignal, options?: { timings?: boolean }): Promise<CommandResult> {
-  return new Promise((resolve) => {
-    if (signal?.aborted) {
-      resolve({ exitCode: null, timedOut: false, wallMs: 0, stdout: '', stderr: '' });
-      return;
+export async function runCommand(command: Command, input: unknown, cwd: string, timeoutMs: number, signal?: AbortSignal, options?: { timings?: boolean }): Promise<CommandResult> {
+  if (signal?.aborted) return { exitCode: null, timedOut: false, wallMs: 0, stdout: '', stderr: '' };
+  const started = performance.now();
+  const job = process.platform === 'win32';
+  const launcher = path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  if (job && !idle) {
+    const missing = await absent(command[0] as string, cwd, launcher, timeoutMs);
+    const elapsed = performance.now() - started;
+    if (missing || signal?.aborted || elapsed >= timeoutMs) {
+      return { exitCode: null, timedOut: !signal?.aborted && elapsed >= timeoutMs, wallMs: Math.round(elapsed), stdout: '', stderr: '',
+        ...(options?.timings ? { windowsTimings: { lookupMs: Math.round(elapsed) } } : {}) };
     }
-    const job = process.platform === 'win32';
-    const launcher = path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  }
+  return new Promise((resolve) => {
     const program = job ? launcher : (command[0] as string);
-    const trace = job && options?.timings ? randomUUID() : '';
-    const args = job ? ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', `$marker = '${trace}'\n${JOB_LAUNCHER}`] : command.slice(1);
+    const marker = job ? (options?.timings ? 'T' : 'R') + randomUUID() : '';
+    const trace = options?.timings ? marker : '';
+    const args = job ? ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', JOB_LAUNCHER] : command.slice(1);
     const packet = JSON.stringify(input);
     const body = job ? [
+      marker,
       Buffer.from(path.resolve(cwd)).toString('base64'),
       Buffer.from(command[0] as string).toString('base64'),
       Buffer.from(command.slice(1).map(quoteArgument).join(' ')).toString('base64'),
-      packet,
+      Buffer.from(packet).toString('base64'), '',
     ].join('\n') : packet;
-    const started = performance.now();
+    const launching = performance.now();
+    const env = job ? createHash('sha256').update(JSON.stringify(process.env)).digest('hex') : '';
+    const worker = job ? takeWorker(env) : undefined;
     let stdout = '';
     let stdoutBytes = 0;
     let stderr = '';
@@ -176,18 +278,24 @@ export function runCommand(command: Command, input: unknown, cwd: string, timeou
       signal?.removeEventListener('abort', cancel);
       clearTimeout(timer);
       if (drain) clearTimeout(drain);
+      child.stdout.off('data', onOutput);
+      child.stderr.off('data', onErrorOutput);
+      child.off('error', onError);
+      child.off('exit', onExit);
+      child.off('close', onClose);
       const failed = timedOut || signal?.aborted || (job && exitCode === 250);
       resolve({ exitCode: failed ? null : exitCode, timedOut, wallMs: Math.round(performance.now() - started), stdout,
-        ...(trace ? extractTimings(stderr, trace, readyMs) : { stderr }),
+        ...(trace ? extractTimings(stderr, trace, readyMs, !!worker) : { stderr: stderr.slice(0, OUTPUT_LIMIT) }),
         ...(stdoutBytes > OUTPUT_LIMIT ? { stdoutTruncated: true } : {}) });
     };
-    const child = spawn(program, args, {
+    const child = worker ?? spawn(program, args, {
       // Add-Type's short-lived compiler must not keep the project directory open on cancellation.
       cwd: job ? path.dirname(launcher) : cwd,
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
       detached: process.platform !== 'win32',
     });
+    if (!worker) child.stdin.on('error', () => {});
     const cancel = (): void => {
       if (settled || child.exitCode !== null || child.signalCode !== null) return;
       clearTimeout(timer);
@@ -201,20 +309,45 @@ export function runCommand(command: Command, input: unknown, cwd: string, timeou
     const timer = setTimeout(() => {
       timedOut = true;
       cancel();
-    }, Math.max(1, timeoutMs));
+    }, Math.max(1, job ? timeoutMs - (performance.now() - started) : timeoutMs));
     signal?.addEventListener('abort', cancel, { once: true });
-    child.stdout.setEncoding('utf8');
-    child.stdout.on('data', (chunk: string) => {
+    // Each pipe has its own end marker. Retain the tail separately so a noisy
+    // command cannot hide framing beyond the output limit or merge two results.
+    const end = `${marker}:end;`;
+    let outTail = '';
+    let errTail = '';
+    let outputDone = false;
+    let code: number | undefined;
+    const complete = (): void => {
+      if (settled || !outputDone || code === undefined || timedOut || signal?.aborted) return;
+      stdoutBytes -= end.length;
+      stdout = stdoutBytes > OUTPUT_LIMIT ? '' : stdout.slice(0, -end.length);
+      stderr = stderr.replace(new RegExp(`${marker}:exit:-?\\d+;$`), '');
+      finish(code);
+      park(child, env);
+    };
+    const onOutput = (chunk: string): void => {
       stdoutBytes += Buffer.byteLength(chunk);
-      if (stdoutBytes <= OUTPUT_LIMIT) stdout += chunk;
-    });
-    child.stderr.setEncoding('utf8');
-    child.stderr.on('data', (chunk: string) => {
-      if (trace && !stderr) readyMs = Math.round(performance.now() - started);
-      if (stderr.length < OUTPUT_LIMIT + (trace ? 256 : 0)) stderr += chunk;
-    });
-    child.on('error', (err) => { stderr += String(err); finish(null); });
-    child.on('exit', (code) => {
+      if (stdoutBytes <= OUTPUT_LIMIT + (job ? end.length : 0)) stdout += chunk;
+      if (!job) return;
+      outTail = (outTail + chunk).slice(-end.length);
+      outputDone = outTail === end;
+      complete();
+    };
+    const exitPattern = new RegExp(`${marker}:exit:(-?\\d+);$`);
+    const onErrorOutput = (chunk: string): void => {
+      if (trace && !stderr) readyMs = Math.round(performance.now() - launching);
+      const limit = OUTPUT_LIMIT + (job ? 320 : 0);
+      if (stderr.length < limit) stderr += chunk.slice(0, limit - stderr.length);
+      if (!job) return;
+      errTail = (errTail + chunk).slice(-80);
+      const result = exitPattern.exec(errTail);
+      if (result) code = Number(result[1]);
+      complete();
+    };
+    const onError = (err: Error): void => { stderr += String(err); finish(null); };
+    const onClose = (value: number | null): void => finish(value);
+    const onExit = (code: number | null): void => {
       killGroup(child);
       if (timedOut || signal?.aborted) { finish(null); return; }
       // `close` brings the rest of the output. A process that keeps the pipes open must not hold the answer,
@@ -226,10 +359,16 @@ export function runCommand(command: Command, input: unknown, cwd: string, timeou
           finish(code);
         }, 200);
       }
-    });
-    child.on('close', (code) => finish(code));
-    child.stdin.on('error', () => {});
-    child.stdin.end(body);
+    };
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', onOutput);
+    child.stderr.on('data', onErrorOutput);
+    child.on('error', onError);
+    child.on('exit', onExit);
+    child.on('close', onClose);
+    if (job) child.stdin.write(body);
+    else child.stdin.end(body);
   });
 }
 

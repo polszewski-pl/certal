@@ -10,6 +10,12 @@ On POSIX a command leads a process group. Certal stops the group on completion, 
 
 On Windows the launcher needs Windows PowerShell with Add-Type and support for nested jobs. Its fixed script joins a [Job Object](https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects) before it starts the command. The only job handle belongs to the launcher. Windows closes that handle when the launcher exits, terminating descendants still in the job. The launcher passes arguments as data and forwards the JSON input as UTF-8. If it cannot establish ownership, the command does not start. Launcher startup counts against the configured timeout. A command should reserve exit code 250 for launcher errors.
 
+Each running command has exclusive use of its launcher. Certal can keep one idle launcher for up to 10 seconds within a Node process. Reuse requires an unchanged environment, completion on both output streams and a Windows job accounting report that only the launcher remains. On timeout, cancellation, a surviving descendant or unavailable accounting, the launcher exits. The next cold call pays for PowerShell startup and in-memory compilation again.
+
+For simple executable names a cold call checks the [Windows search directories](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-createprocessw) for absence. A conclusive miss returns an unavailable result. On uncertainty Windows performs the lookup. The check never chooses a path to execute.
+
+Pass `{ timings: true }` to `runCommand` for diagnostics. A lookup-only response reports `lookupMs`. On reuse, `reused` is true and `launcherMs` and `compileMs` are zero. Missing phases did not report completion. The first launch can still exceed a short deadline on a busy machine.
+
 ## Work delegated to another service
 
 A detached service, container engine or cloud queue owns its own work. The integration must give that service a unique operation identifier, set a deadline there, retain the identifier until completion and implement cancellation and status lookup by identifier. On a lost response the integration queries status before proceeding. A local process exit alone cannot confirm remote cleanup.
