@@ -4,6 +4,7 @@
 
 - Test delayed receipt lookup on both sides of the retry deadline using an injected clock. Verify recovery across restart and a single delivery in each case.
 - Add opt-in Windows launcher timing diagnostics without extending command deadlines.
+- Run local Windows test files sequentially as in CI. Await fixture cleanup after process cancellation with the existing retry budget.
 
 ### Upgrade
 

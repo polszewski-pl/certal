@@ -102,7 +102,7 @@ for (const mode of ['cancel', 'cancel-probe', 'deadline', 'complete'] as const) 
     } finally {
       await pending;
       // Windows can release a directory handle just after the process has exited.
-      fs.rmSync(dir, { recursive: true, force: true, maxRetries: process.platform === 'win32' ? 10 : 0, retryDelay: 50 });
+      await fs.promises.rm(dir, { recursive: true, force: true, maxRetries: process.platform === 'win32' ? 10 : 0, retryDelay: 50 });
     }
   });
 }
