@@ -91,6 +91,14 @@ interface ToolDefinition {
 }
 
 const text = { type: 'string', minLength: 1 };
+const identifier = { ...text, maxLength: 4096 };
+// JSON Schema counts code points. Stop early without allocating a copy of the input.
+function tooLong(value: string, limit = identifier.maxLength): boolean {
+  if (value.length <= limit) return false;
+  let count = 0;
+  for (const _point of value) if (++count > limit) return true;
+  return false;
+}
 const hashPattern = '^[0-9a-f]{64}$';
 const recoveryStates = ['PENDING', 'UNKNOWN', 'APPLIED', 'REFUSED', 'REVERSED'] as const;
 const actionSchema = {
@@ -120,13 +128,13 @@ export const TOOLS: readonly ToolDefinition[] = [
     name: 'certal_lease_acquire',
     outputSchema: actionSchema,
     description: 'Take a lease on a scope before any change. Returns the attemptId for the next calls.',
-    inputSchema: { type: 'object', properties: { scopeId: text, classId: text, ttlMs: { type: 'integer', minimum: 1 } }, required: ['scopeId'], additionalProperties: false },
+    inputSchema: { type: 'object', properties: { scopeId: identifier, classId: identifier, ttlMs: { type: 'integer', minimum: 1 } }, required: ['scopeId'], additionalProperties: false },
   },
   {
     name: 'certal_lease_release',
     outputSchema: actionSchema,
     description: 'Give back the lease of an attempt that will not be finalized.',
-    inputSchema: { type: 'object', properties: { attemptId: text }, required: ['attemptId'], additionalProperties: false },
+    inputSchema: { type: 'object', properties: { attemptId: identifier }, required: ['attemptId'], additionalProperties: false },
   },
   {
     name: 'certal_propose_batch',
@@ -135,9 +143,9 @@ export const TOOLS: readonly ToolDefinition[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        attemptId: text,
-        toolId: text,
-        taskId: text,
+        attemptId: identifier,
+        toolId: identifier,
+        taskId: identifier,
         inputs: {},
         ops: {
           type: 'array',
@@ -163,14 +171,14 @@ export const TOOLS: readonly ToolDefinition[] = [
     name: 'certal_finalize_batch',
     outputSchema: actionSchema,
     description: 'Close a verified batch and send its effects. Answers PAUSE with the attemptId when the operator must approve first.',
-    inputSchema: { type: 'object', properties: { attemptId: text, inputHash: { type: 'string', pattern: hashPattern } }, required: ['attemptId'], additionalProperties: false },
+    inputSchema: { type: 'object', properties: { attemptId: identifier, inputHash: { type: 'string', pattern: hashPattern } }, required: ['attemptId'], additionalProperties: false },
   },
   {
     name: 'certal_status',
     outputSchema: statusSchema,
     description: 'Read your leases and approvals, or recover an outcome by attemptId or batchId. Supply inputHash from the proposal to check the operations. Never resend an unknown delivery.',
     inputSchema: {
-      type: 'object', properties: { batchId: text, attemptId: text, inputHash: { type: 'string', pattern: hashPattern } },
+      type: 'object', properties: { batchId: identifier, attemptId: identifier, inputHash: { type: 'string', pattern: hashPattern } },
       oneOf: [{ maxProperties: 0 }, { required: ['attemptId'] }, { required: ['batchId'] }], additionalProperties: false,
     },
   },
@@ -303,6 +311,7 @@ function outcomes(batch: CommittedBatchRecord, effects: Receipt['effects']): Pic
 
 /** A read never submits an event, starts a worker or schedules another delivery. */
 export function recoverReceipt(state: KernelState, store: EventStore, agentId: string, args: Args): AgentReply {
+  if (tooLong(str(args, 'attemptId')) || tooLong(str(args, 'batchId'))) return lookupError('IDENTIFIER_TOO_LONG');
   if (!validQuery(args)) return lookupError('INVALID_RECEIPT_QUERY');
   const absent = () => lookupError('ATTEMPT_NOT_FOUND');
   const { taskStatus } = state;
@@ -382,6 +391,12 @@ export class McpGateway {
 
   async leaseAcquire(agentId: string, args: Args): Promise<AgentReply> {
     const scopeId = str(args, 'scopeId');
+    // Reserve room for two safe integers, three separators and six hex digits.
+    // Check before even releasing an obsolete lease. Never truncate an identity.
+    const suffixLength = 2 * String(Number.MAX_SAFE_INTEGER).length + 3 + 6;
+    if (tooLong(scopeId) || tooLong(str(args, 'classId')) || tooLong(agentId, identifier.maxLength - suffixLength)) {
+      return lookupError('IDENTIFIER_TOO_LONG');
+    }
     if (!scopeId) return this.reply('REJECT', 'SCHEMA_SCOPE_REQUIRED', '*', '');
     // A manifest that declares scopes is a closed list: an invented scope would have no pins.
     const declared = this.host.manifest.scopes;
@@ -414,6 +429,7 @@ export class McpGateway {
 
   async leaseRelease(agentId: string, args: Args): Promise<AgentReply> {
     const attemptId = str(args, 'attemptId');
+    if (tooLong(attemptId)) return lookupError('IDENTIFIER_TOO_LONG');
     const lease = this.state.leases.find((l) => l.attemptId === attemptId && l.ownerId === agentId);
     if (!lease) return this.reply('REJECT', 'LEASE_NOT_HELD', '*', '', { attemptId });
     const res = await this.host.agentPort.submit(`${attemptId}:release:${this.state.serverSeq}`, this.auth(agentId, attemptId, attemptId), {
@@ -428,6 +444,7 @@ export class McpGateway {
     const attemptId = str(args, 'attemptId');
     const toolId = str(args, 'toolId');
     const taskId = str(args, 'taskId') || attemptId;
+    if (tooLong(attemptId) || tooLong(toolId) || tooLong(taskId)) return lookupError('IDENTIFIER_TOO_LONG');
     const lease = this.state.leases.find((l) => l.attemptId === attemptId && l.ownerId === agentId);
     if (!lease) return this.reply('REJECT', 'LEASE_NOT_HELD', '*', '', { attemptId });
     const { scopeId, classId } = lease;
@@ -525,6 +542,7 @@ export class McpGateway {
   }
 
   async finalizeBatch(agentId: string, args: Args): Promise<AgentReply> {
+    if (tooLong(str(args, 'attemptId'))) return lookupError('IDENTIFIER_TOO_LONG');
     if (!validQuery(args) || !args.attemptId) return lookupError('INVALID_RECEIPT_QUERY');
     const attemptId = str(args, 'attemptId');
     const attempt = this.state.activeAttempts.find((a) => a.attemptId === attemptId);

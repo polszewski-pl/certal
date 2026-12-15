@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.6.1
+
+- The reference Git receiver requires an operator-selected Git executable and rejects unsupported hook and configuration policies before updating the branch or recording a receipt.
+- MCP limits top-level scope, class, attempt, batch, tool and task identifiers to 4096 Unicode code points. Lease acquisition reserves 41 code points for the generated attempt suffix. Oversized identifiers return `IDENTIFIER_TOO_LONG` without echoing or truncating the identifier. Existing clients with longer identifiers should recover outstanding receipts before upgrading.
+- Test successful and refused calls against the output schemas of all five MCP tools, including recovery after a repeated finalize.
+
+### Upgrade
+
+Pass the absolute path to the trusted Git executable after the policy version in the reference receiver's witness, preflight, deliver and reconcile commands. For `seal.mjs`, insert the same argument before the base and target commit IDs. See the [receiver example](tools/examples/git-receiver/README.md).
+
+If a finalize reply is lost, use the same executor identity and repeat `certal_finalize_batch` with the original `attemptId` and proposal `inputHash`. For a committed batch this reads its receipt. For example, an `ALLOW` result with `recoveryStatus: UNKNOWN` and `nextLegalAction: certal_status` requires a status lookup. Do not start a second delivery. Use `certal_status` directly when a read-only query is required.
+
 ## 0.6.0
 
 - Ship a prebuilt Windows Job Object helper. Cold launches keep the original deadline and no longer start PowerShell or compile C#.
