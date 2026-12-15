@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { PassThrough, Readable } from 'node:stream';
+import { buffer } from 'node:stream/consumers';
 import { after, test } from 'node:test';
 import { CertalHost } from '../mcp/host.ts';
 import { McpGateway, serveHttp, serveStdio } from '../mcp/server.ts';
@@ -41,11 +42,14 @@ test('stdio: reject invalid UTF-8 before acquiring a lease, preserve order and r
   try {
     const seq = host.runtime.getState().serverSeq;
     const output = new PassThrough();
+    // A single read() can return only the first buffered reply on Node 26.
+    const replies = buffer(output);
     await serveStdio(gateway, 'alice', Readable.from([
       valid.subarray(0, split), valid.subarray(split), newline, bad, newline,
       valid, newline, bad,
     ]), output);
-    const messages = String(output.read()).trimEnd().split('\n').map(line => JSON.parse(line));
+    output.end();
+    const messages = String(await replies).trimEnd().split('\n').map(line => JSON.parse(line));
     const afterSeq = host.runtime.getState().serverSeq;
     assert.equal(afterSeq, seq, 'no state transition on malformed input');
     assert.equal(messages.length, 4);
