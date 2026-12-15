@@ -663,6 +663,12 @@ export async function handleRpc(gateway: McpGateway, agentId: string, message: u
   }
 }
 
+// Decode complete frames only. Keep BOM handling with JSON.parse and reject
+// invalid byte sequences instead of silently substituting a different string.
+function decodeFrame(bytes: Uint8Array): string {
+  return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+}
+
 /**
  * Serves MCP over stdin and stdout, one JSON message per line. One process is one agent.
  * The size limit is applied to the raw input before a line is complete, so a line without an end
@@ -675,11 +681,13 @@ export function serveStdio(gateway: McpGateway, agentId: string, input: NodeJS.R
     let size = 0;
     let discarding = false;
     const send = (message: unknown): void => void output.write(`${JSON.stringify(message)}\n`);
-    const handleLine = (line: string): void => {
-      if (line.trim() === '') return;
+    const handleLine = (bytes: Buffer): void => {
+      if (bytes.length === 0) return;
       chain = chain.then(async () => {
         let message: unknown;
         try {
+          const line = decodeFrame(bytes);
+          if (line.trim() === '') return;
           message = JSON.parse(line);
         } catch {
           send({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'parse error' } });
@@ -690,7 +698,7 @@ export function serveStdio(gateway: McpGateway, agentId: string, input: NodeJS.R
       });
     };
     const flush = (): void => {
-      const line = Buffer.concat(parts, size).toString('utf8');
+      const line = Buffer.concat(parts, size);
       parts = [];
       size = 0;
       handleLine(line);
@@ -795,7 +803,7 @@ export function serveHttp(gateway: McpGateway, listenHost: string, listenPort: n
       }
       let message: unknown;
       try {
-        message = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        message = JSON.parse(decodeFrame(Buffer.concat(chunks)));
       } catch {
         return send(400, { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'parse error' } });
       }

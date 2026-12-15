@@ -2,6 +2,8 @@
 
 ## 0.6.1
 
+- Both MCP transports now reject malformed UTF-8 before dispatching a tool. A parse error returns JSON-RPC code `-32700` (HTTP 400). Valid Unicode, including an encoded replacement character, is preserved.
+
 - The reference Git receiver requires an operator-selected Git executable and rejects unsupported hook and configuration policies before updating the branch or recording a receipt.
 - MCP limits top-level scope, class, attempt, batch, tool and task identifiers to 4096 Unicode code points. Lease acquisition reserves 41 code points for the generated attempt suffix. Oversized identifiers return `IDENTIFIER_TOO_LONG` without echoing or truncating the identifier. Existing clients with longer identifiers should recover outstanding receipts before upgrading.
 - Test successful and refused calls against the output schemas of all five MCP tools, including recovery after a repeated finalize.
