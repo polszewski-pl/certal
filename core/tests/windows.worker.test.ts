@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { runCommand } from '../adapters/commands.ts';
+import { selectPython } from '../adapters/windows-python.ts';
 
 const root = path.resolve(import.meta.dirname, '../..');
 const source = path.join(root, 'core/adapters/windows');
@@ -47,6 +48,8 @@ if (process.platform === 'win32') {
     });
     const run = () => runCommand([process.execPath, '-e', "process.stdout.write('ok')"], {}, os.tmpdir(), 5000);
     assert.equal((await run()).stdout, 'ok');
+    const trusted = await selectPython(os.tmpdir(), 5000);
+    assert.ok('launcher' in trusted);
     const exe = path.join(dir, 'python.exe');
     process.env.CERTAL_WINDOWS_PYTHON = exe;
     const missing = await run();
@@ -55,9 +58,21 @@ if (process.platform === 'win32') {
     fs.writeFileSync(path.join(dir, 'python314.dll'), 'not a signed runtime');
     const untrusted = await run();
     assert.deepEqual([untrusted.exitCode, untrusted.stdout, untrusted.stderr], [null, '', 'Windows Python trust check failed']);
+    const probe = (cwd: string) => runCommand([process.execPath, '-e', "process.stdout.write('unexpected')"], {}, cwd, 5000, undefined, { timings: true });
+    assert.equal((await probe(os.tmpdir())).windowsTimings?.trustStage, 'selection');
+    const cwd = path.join(dir, 'work');
+    fs.mkdirSync(cwd);
+    const invalid = await probe(cwd);
+    assert.deepEqual([invalid.timedOut, invalid.exitCode, invalid.stdout, invalid.stderr], [false, null, '', 'Windows Python trust check failed']);
+    assert.equal(invalid.windowsTimings?.trustStage, 'interpreter');
+    assert.ok(typeof invalid.windowsTimings.trustMs === 'number' && invalid.windowsTimings.trustMs <= invalid.wallMs);
     const bad = spawnSync(process.execPath, [cli, 'doctor'], { cwd: os.tmpdir(), encoding: 'utf8', timeout: 15000 });
     assert.equal(bad.status, 1);
     assert.match(bad.stderr, /trust check failed/);
+    fs.copyFileSync(trusted.launcher, exe);
+    const invalidDll = await probe(cwd);
+    assert.deepEqual([invalidDll.timedOut, invalidDll.exitCode, invalidDll.stdout, invalidDll.stderr], [false, null, '', 'Windows Python trust check failed']);
+    assert.equal(invalidDll.windowsTimings?.trustStage, 'runtime');
   });
 
   test('Windows rejects batch commands before spawning a shell', async () => {

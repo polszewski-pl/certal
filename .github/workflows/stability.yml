@@ -36,6 +36,7 @@ jobs:
           node --test --test-name-pattern="^commands: a timeout kills the whole process tree" core/tests/audit.hardening.test.ts | Tee-Object -FilePath first-launch.txt
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (-not (Select-String -Quiet -LiteralPath first-launch.txt -SimpleMatch 'initial command:')) { throw 'No initial command timing recorded' }
+          if (-not (Select-String -Quiet -LiteralPath first-launch.txt -Pattern 'initial command: .*"trustMs":\d+.*"trustStage":"verified"')) { throw 'Missing cold signature verification timing' }
       - name: Run the complete Windows suite sequentially
         if: "!cancelled() && steps.install.outcome == 'success'"
         shell: pwsh

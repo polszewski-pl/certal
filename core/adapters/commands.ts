@@ -1,4 +1,4 @@
-import { selectPython, worker as PYTHON_JOB } from './windows-python.ts';
+import { selectPython, type TrustStage, worker as PYTHON_JOB } from './windows-python.ts';
 import { spawn } from 'node:child_process';
 import { lstat } from 'node:fs/promises';
 import { Socket } from 'node:net';
@@ -29,6 +29,8 @@ export interface CommandResult {
 }
 
 export interface WindowsTimings {
+  readonly trustMs?: number;
+  readonly trustStage?: TrustStage;
   readonly launcherMs?: number;
   readonly reused?: boolean;
   readonly lookupMs?: number;
@@ -43,13 +45,14 @@ const DEFAULT_TIMEOUT_MS = 60_000;
 
 // Only the fixed launcher emits timing records, never witness data or arguments. The
 // per-call marker lets a command write arbitrary text without colliding with other calls.
-function extractTimings(text: string, marker: string, readyMs: number, reused: boolean): { stderr: string; windowsTimings: WindowsTimings } {
+function extractTimings(text: string, marker: string, readyMs: number, reused: boolean, trust?: WindowsTimings): { stderr: string; windowsTimings: WindowsTimings } {
   const launched = text.match(new RegExp(`${marker}:launched:(\\d+);`));
   const exited = text.match(new RegExp(`${marker}:exited:(\\d+);`));
   const rechecks = text.match(new RegExp(`${marker}:rechecks:(\\d+);`));
   return {
     stderr: text.replace(new RegExp(`${marker}:(?:ready|(?:launched|exited|rechecks):\\d+);`, 'g'), '').slice(0, OUTPUT_LIMIT),
     windowsTimings: {
+      ...trust,
       reused,
       ...(rechecks ? { accountingRechecks: Number(rechecks[1]) } : {}),
       ...(reused ? { launcherMs: 0, compileMs: 0 } : text.includes(`${marker}:ready;`) ? { launcherMs: readyMs, compileMs: 0 } : {}),
@@ -144,15 +147,20 @@ export async function runCommand(command: Command, input: unknown, cwd: string, 
   if (signal?.aborted) return { exitCode: null, timedOut: false, wallMs: 0, stdout: '', stderr: '' };
   const started = performance.now();
   const job = process.platform === 'win32';
+  let trust: WindowsTimings | undefined;
   const unavailableResult = (stderr: string): CommandResult => {
     const elapsed = performance.now() - started;
-    return { exitCode: null, timedOut: !signal?.aborted && elapsed >= timeoutMs, wallMs: Math.round(elapsed), stdout: '', stderr };
+    return { exitCode: null, timedOut: !signal?.aborted && elapsed >= timeoutMs, wallMs: Math.round(elapsed), stdout: '', stderr,
+      ...(trust ? { windowsTimings: trust } : {}) };
   };
   if (job && (/\.(cmd|bat)[ .]*$/i.test(command[0] as string) || command[0]?.includes('"'))) {
     return unavailableResult('Windows batch command refused');
   }
   if (job && timeoutMs <= 0) return unavailableResult('');
-  const selection = job ? await selectPython(cwd, timeoutMs, signal) : undefined;
+  let trustStage: TrustStage = 'selection';
+  const selection = job ? await selectPython(cwd, timeoutMs, signal,
+    options?.timings ? stage => { trustStage = stage; } : undefined) : undefined;
+  if (job && options?.timings) trust = { trustMs: Math.round(performance.now() - started), trustStage };
   if (selection && 'error' in selection) return unavailableResult(selection.error);
   const launcher = selection?.launcher ?? (command[0] as string);
   if (job && (signal?.aborted || performance.now() - started >= timeoutMs)) return unavailableResult('');
@@ -161,7 +169,7 @@ export async function runCommand(command: Command, input: unknown, cwd: string, 
     const elapsed = performance.now() - started;
     if (missing || signal?.aborted || elapsed >= timeoutMs) {
       return { exitCode: null, timedOut: !signal?.aborted && elapsed >= timeoutMs, wallMs: Math.round(elapsed), stdout: '', stderr: '',
-        ...(options?.timings ? { windowsTimings: { lookupMs: Math.round(elapsed) } } : {}) };
+        ...(options?.timings ? { windowsTimings: { ...trust, lookupMs: Math.round(elapsed) } } : {}) };
     }
   }
   return new Promise((resolve) => {
@@ -203,7 +211,7 @@ export async function runCommand(command: Command, input: unknown, cwd: string, 
       child.off('close', onClose);
       const failed = timedOut || signal?.aborted || (job && exitCode === 250);
       resolve({ exitCode: failed ? null : exitCode, timedOut, wallMs: Math.round(performance.now() - started), stdout,
-        ...(trace ? extractTimings(stderr, trace, readyMs, !!worker) : { stderr: stderr.slice(0, OUTPUT_LIMIT) }),
+        ...(trace ? extractTimings(stderr, trace, readyMs, !!worker, trust) : { stderr: stderr.slice(0, OUTPUT_LIMIT) }),
         ...(stdoutBytes > OUTPUT_LIMIT ? { stdoutTruncated: true } : {}) });
     };
     const unavailable = (error: Error) => `Windows Job helper unavailable (${(error as NodeJS.ErrnoException).code ?? 'spawn error'})`;

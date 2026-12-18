@@ -24,6 +24,9 @@ test('cold launch verifies Python and starts the packaged Job worker directly, w
     assert.deepEqual([result.timedOut, result.exitCode, result.stderr], [false, 3, 'diagnostic']);
     assert.deepEqual(JSON.parse(result.stdout), [value, value]);
     if (process.platform === 'win32') {
+      assert.equal(result.windowsTimings?.trustStage, 'verified');
+      const trustMs = result.windowsTimings?.trustMs;
+      assert.ok(typeof trustMs === 'number' && trustMs >= 0 && trustMs <= result.wallMs);
       assert.equal(result.windowsTimings?.reused, false);
       assert.equal(result.windowsTimings?.compileMs, 0, 'cold launch must not compile code');
       const python = starts[1]?.spawnfile ?? '';
@@ -33,6 +36,7 @@ test('cold launch verifies Python and starts the packaged Job worker directly, w
       const verifier = path.join(process.env.SystemRoot!, 'System32/WindowsPowerShell/v1.0/powershell.exe');
       assert.deepEqual(starts.map(p => p.spawnfile), [verifier, python]);
       assert.ok(!starts[0]?.spawnargs.join(' ').includes(value));
+      assert.equal(starts[0]?.stdin?.writableEnded, true, 'the verifier receives EOF immediately');
       const script = path.resolve(import.meta.dirname, '../adapters/windows/WitnessJob.py');
       assert.deepEqual(starts[1]?.spawnargs, [python, '-I', '-S', '-B', script]);
     } else {
