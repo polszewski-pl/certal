@@ -39,7 +39,8 @@ test('doctor verifies a real command without a project manifest', () => {
 
 if (process.platform === 'win32') {
   test('untrusted or missing Python cannot start a witness, even if a trusted worker is idle', async (t) => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'certal-python-'));
+    // A temp path alias would be rejected before the signature checks under test.
+    const dir = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'certal-python-'));
     const saved = process.env.CERTAL_WINDOWS_PYTHON;
     t.after(() => {
       if (saved === undefined) delete process.env.CERTAL_WINDOWS_PYTHON;
