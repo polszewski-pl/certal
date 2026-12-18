@@ -26,7 +26,7 @@ Use Node.js 24 or newer and Bash or Git Bash. Stop if a setup step fails. This e
 ```bash
 work=$(mktemp -d) && mkdir "$work/certal-demo" && cd "$work/certal-demo"
 npm init -y
-npm install certal@0.6.0
+npm install certal@0.6.1
 ```
 
 The receiver reserves seat 7 and drops the reply. You should see **one delivery and one lookup**.
@@ -85,7 +85,9 @@ One delivery made the reservation. One lookup confirmed it. `BATCH_FINALIZED` te
 
 ## Connect an MCP client
 
-In a fresh test project with Certal installed, run `npx certal init --preset sdk` as the operator. This creates a manifest, an operator key and `.mcp.json`. The sample `L0` check accepts every input. Replace it with a real check before using the verdict. Windows commands require .NET Framework 4.x and permission to run the [packaged Job Object helper](docs/witness-processes.md).
+In a fresh test project with Certal installed, run `npx certal init --preset sdk` as the operator. This creates a manifest, an operator key and `.mcp.json`. The sample `L0` check accepts every input. Replace it with a real check before using the verdict.
+
+**Windows upgrade to 0.6.1.** Manifest commands require CPython 3.14 signed by the Python Software Foundation. Run `npx certal doctor` before starting an agent. See [Windows setup](docs/witness-processes.md#windows-setup) for interpreter selection and trust checks. Linux and macOS require no Python installation.
 
 For [Codex CLI](https://developers.openai.com/codex/mcp/), configure a stdio server with the project as its working directory. Start it with `npx --no-install certal mcp --agent-id builder`. Use a stable, distinct ID for each agent. Run one host per state directory. For several agents, use the [authenticated HTTP transport](docs/reference.md#command-line-and-mcp-gate).
 
@@ -168,7 +170,7 @@ The Lean model covers kernel decisions. Tests cover transports, process ownershi
 
 ## Help improve Certal
 
-[PR #22](https://github.com/polszewski-pl/certal/pull/22) moved Windows helper compilation out of the first command. The [regression test](core/tests/launcher.cold.test.ts) checks the startup path.
+The [cold launch regression](core/tests/launcher.cold.test.ts) checks that the Windows host verifies the interpreter before the worker starts. The [lifecycle tests](core/tests/witness.lifecycle.test.ts) check process cleanup.
 
 [Report a reproducible case](https://github.com/polszewski-pl/certal/issues/new) with a minimal sequence of events, expected outcome and observed `recoveryStatus`. Replace real payloads and identifiers with examples. For sensitive reports, follow the [private reporting instructions](SECURITY.md#reporting).
 
