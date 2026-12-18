@@ -2,13 +2,15 @@
 
 ## 0.6.1
 
+- **Windows compatibility change.** Manifest commands now require a trusted Python Software Foundation CPython 3.14 installation. Certal ships one Python Job Object worker and no native helper. The host checks both interpreter signatures and the worker digest. Direct `.cmd` and `.bat` commands are refused. Run `certal doctor` to check the host. The PowerShell wrapper restores the previous environment after success or failure.
 - Both MCP transports now reject malformed UTF-8 before dispatching a tool. A parse error returns JSON-RPC code `-32700` (HTTP 400). Valid Unicode, including an encoded replacement character, is preserved.
-
 - The reference Git receiver requires an operator-selected Git executable and rejects unsupported hook and configuration policies before updating the branch or recording a receipt.
 - MCP limits top-level scope, class, attempt, batch, tool and task identifiers to 4096 Unicode code points. Lease acquisition reserves 41 code points for the generated attempt suffix. Oversized identifiers return `IDENTIFIER_TOO_LONG` without echoing or truncating the identifier. Existing clients with longer identifiers should recover outstanding receipts before upgrading.
 - Test successful and refused calls against the output schemas of all five MCP tools, including recovery after a repeated finalize.
 
 ### Upgrade
+
+On Windows follow [Windows setup](docs/witness-processes.md#windows-setup) before upgrading. Set `CERTAL_WINDOWS_PYTHON` for a nonstandard installation. Replace batch command entries with executable paths and arguments. First-use signature checks count against the existing deadline.
 
 Pass the absolute path to the trusted Git executable after the policy version in the reference receiver's witness, preflight, deliver and reconcile commands. For `seal.mjs`, insert the same argument before the base and target commit IDs. See the [receiver example](tools/examples/git-receiver/README.md).
 

@@ -21,13 +21,7 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  windows-helper:
-    uses: ./.github/workflows/windows-helper.yml
-
   fast-gate:
-    needs: windows-helper
-    env:
-      EXPECTED_HELPER_SHA256: ${{ needs.windows-helper.outputs.sha256 }}
     name: fast-gate (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
@@ -41,12 +35,10 @@ jobs:
         with:
           node-version: 24
           cache: npm
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          artifact-ids: ${{ needs.windows-helper.outputs.artifact_id }}
-          path: core/adapters/windows
-          merge-multiple: true
-      - run: node tools/windows-helper.mjs verify
+      - name: Select runner CPython 3.14
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./.github/scripts/windows-python.ps1
       - run: npm ci
       - run: npm run check:structure
       - run: npm run lint
@@ -60,6 +52,23 @@ jobs:
         run: node --test --test-concurrency=1 "core/tests/*.test.ts"
       - run: npm run test:mutations
       - run: npm run build
+      - name: Exercise packaged Python worker
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          npm pack --silent --pack-destination "$env:RUNNER_TEMP"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $version = (Get-Content -Raw -LiteralPath package.json | ConvertFrom-Json).version
+          $archive = "certal-$version.tgz"
+          if (!(Test-Path -LiteralPath (Join-Path $env:RUNNER_TEMP $archive) -PathType Leaf)) { throw 'Missing Certal tarball' }
+          $target = Join-Path $env:RUNNER_TEMP 'certal-installed'
+          New-Item -ItemType Directory -Path $target | Out-Null
+          npm install --prefix $target --offline --ignore-scripts --no-fund --no-audit (Join-Path $env:RUNNER_TEMP $archive)
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          node tools/windows-helper.mjs check-package "$target/node_modules/certal"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          node "$target/node_modules/certal/bin/certal.mjs" doctor
+          exit $LASTEXITCODE
 
   compatibility:
     name: compatibility (node ${{ matrix.node }})
@@ -108,9 +117,7 @@ jobs:
       - run: npm run check:formal
 
   package:
-    needs: [windows-helper, fast-gate]
-    env:
-      EXPECTED_HELPER_SHA256: ${{ needs.windows-helper.outputs.sha256 }}
+    needs: fast-gate
     runs-on: ubuntu-latest
     timeout-minutes: 15
     outputs:
@@ -123,12 +130,7 @@ jobs:
           node-version: 24
           cache: npm
       - run: npm ci
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          artifact-ids: ${{ needs.windows-helper.outputs.artifact_id }}
-          path: core/adapters/windows
-          merge-multiple: true
-      - run: node tools/windows-helper.mjs verify
+
       - name: Install the tarball in an empty project and run it
         id: pack
         run: |
@@ -142,7 +144,8 @@ jobs:
           cd "$work"
           npm init -y > /dev/null
           npm install --no-audit --no-fund "$archive"
-          echo "$EXPECTED_HELPER_SHA256  node_modules/certal/dist/adapters/windows/WitnessJob.exe" | sha256sum --check
+          node "$GITHUB_WORKSPACE/tools/windows-helper.mjs" check-package "$work/node_modules/certal"
+          npx --no-install certal doctor
           export CERTAL_HOME="$work/operator-home"
           npx --no-install certal init --preset sdk
           npx --no-install certal status --agent

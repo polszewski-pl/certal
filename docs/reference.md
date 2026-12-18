@@ -266,7 +266,7 @@ Limits of this layer:
 - Tokens and the operator key are protected from an agent only when the agent cannot read the operator home. An agent that runs as the same operating-system user with access to the whole disk can read both. Give each agent its token through its own configuration, and run agents under an account or a sandbox that does not see `~/.certal`.
 - [Witness process ownership](witness-processes.md) covers POSIX process groups and Windows Job Objects. Startup counts against the timeout. A remote service needs its own cancellation contract.
 - The MCP host schedules reconciliation from the persisted retry deadline. Query `certal_status` with `batchId` for PENDING receipts. Restarting resumes the lookup without a second delivery.
-- Commands run without a shell. On Windows, `npm` and `npx` are batch files: call them through `node` or use the `.cmd` name.
+- Commands run without a shell. On Windows use the Node executable with a JavaScript entry point for npm tools. Direct `.cmd` and `.bat` commands are refused. Use `certal doctor` to check the [Windows worker](witness-processes.md#windows-setup).
 - The audit shows that a database is consistent with itself. Compare the last entry hash with a value kept elsewhere to detect a log rewritten from scratch.
 
 ## Trust boundary
