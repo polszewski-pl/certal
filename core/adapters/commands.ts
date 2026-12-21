@@ -1,3 +1,4 @@
+import { selectPython, type TrustStage, worker as PYTHON_JOB } from './windows-python.ts';
 import { spawn } from 'node:child_process';
 import { lstat } from 'node:fs/promises';
 import { Socket } from 'node:net';
@@ -28,6 +29,8 @@ export interface CommandResult {
 }
 
 export interface WindowsTimings {
+  readonly trustMs?: number;
+  readonly trustStage?: TrustStage;
   readonly launcherMs?: number;
   readonly reused?: boolean;
   readonly lookupMs?: number;
@@ -40,19 +43,16 @@ export interface WindowsTimings {
 const OUTPUT_LIMIT = 64 * 1024;
 const DEFAULT_TIMEOUT_MS = 60_000;
 
-// The prebuilt helper joins its own Job Object before starting a command.
-// Resolve it relative to this module in both the checkout and the installed package.
-const JOB_LAUNCHER = path.join(import.meta.dirname, 'windows', 'WitnessJob.exe');
-
 // Only the fixed launcher emits timing records, never witness data or arguments. The
 // per-call marker lets a command write arbitrary text without colliding with other calls.
-function extractTimings(text: string, marker: string, readyMs: number, reused: boolean): { stderr: string; windowsTimings: WindowsTimings } {
+function extractTimings(text: string, marker: string, readyMs: number, reused: boolean, trust?: WindowsTimings): { stderr: string; windowsTimings: WindowsTimings } {
   const launched = text.match(new RegExp(`${marker}:launched:(\\d+);`));
   const exited = text.match(new RegExp(`${marker}:exited:(\\d+);`));
   const rechecks = text.match(new RegExp(`${marker}:rechecks:(\\d+);`));
   return {
     stderr: text.replace(new RegExp(`${marker}:(?:ready|(?:launched|exited|rechecks):\\d+);`, 'g'), '').slice(0, OUTPUT_LIMIT),
     windowsTimings: {
+      ...trust,
       reused,
       ...(rechecks ? { accountingRechecks: Number(rechecks[1]) } : {}),
       ...(reused ? { launcherMs: 0, compileMs: 0 } : text.includes(`${marker}:ready;`) ? { launcherMs: readyMs, compileMs: 0 } : {}),
@@ -60,12 +60,6 @@ function extractTimings(text: string, marker: string, readyMs: number, reused: b
       ...(launched && exited ? { commandMs: Number(exited[1]) - Number(launched[1]) } : {}),
     },
   };
-}
-
-/** Win32 quoting for ProcessStartInfo.Arguments, including quotes and trailing backslashes. */
-function quoteArgument(value: string): string {
-  const escaped = value.replace(/(\\*)"/g, '$1$1\\"').replace(/\\+$/, '$&$&');
-  return `"${escaped}"`;
 }
 
 // Keep at most one clean, idle launcher. An active command always has exclusive
@@ -153,30 +147,49 @@ export async function runCommand(command: Command, input: unknown, cwd: string, 
   if (signal?.aborted) return { exitCode: null, timedOut: false, wallMs: 0, stdout: '', stderr: '' };
   const started = performance.now();
   const job = process.platform === 'win32';
-  const launcher = JOB_LAUNCHER;
+  let trust: WindowsTimings | undefined;
+  const unavailableResult = (stderr: string): CommandResult => {
+    const elapsed = performance.now() - started;
+    return { exitCode: null, timedOut: !signal?.aborted && elapsed >= timeoutMs, wallMs: Math.round(elapsed), stdout: '', stderr,
+      ...(trust ? { windowsTimings: trust } : {}) };
+  };
+  if (job && (/\.(cmd|bat)[ .]*$/i.test(command[0] as string) || command[0]?.includes('"'))) {
+    return unavailableResult('Windows batch command refused');
+  }
+  if (job && timeoutMs <= 0) return unavailableResult('');
+  let trustStage: TrustStage = 'selection';
+  const selection = job ? await selectPython(cwd, timeoutMs, signal,
+    options?.timings ? stage => { trustStage = stage; } : undefined) : undefined;
+  if (job && options?.timings) trust = { trustMs: Math.round(performance.now() - started), trustStage };
+  if (selection && 'error' in selection) return unavailableResult(selection.error);
+  const launcher = selection?.launcher ?? (command[0] as string);
+  if (job && (signal?.aborted || performance.now() - started >= timeoutMs)) return unavailableResult('');
   if (job && !idle) {
-    const missing = await absent(command[0] as string, cwd, launcher, timeoutMs);
+    const missing = await absent(command[0] as string, cwd, launcher, timeoutMs - (performance.now() - started));
     const elapsed = performance.now() - started;
     if (missing || signal?.aborted || elapsed >= timeoutMs) {
       return { exitCode: null, timedOut: !signal?.aborted && elapsed >= timeoutMs, wallMs: Math.round(elapsed), stdout: '', stderr: '',
-        ...(options?.timings ? { windowsTimings: { lookupMs: Math.round(elapsed) } } : {}) };
+        ...(options?.timings ? { windowsTimings: { ...trust, lookupMs: Math.round(elapsed) } } : {}) };
     }
   }
   return new Promise((resolve) => {
-    const program = job ? launcher : (command[0] as string);
     const marker = job ? (options?.timings ? 'T' : 'R') + randomUUID() : '';
     const trace = options?.timings ? marker : '';
-    const args = job ? [] : command.slice(1);
+    const args = job ? ['-I', '-S', '-B', PYTHON_JOB] : command.slice(1);
     const packet = JSON.stringify(input);
     const body = job ? [
       marker,
       Buffer.from(path.resolve(cwd)).toString('base64'),
       Buffer.from(command[0] as string).toString('base64'),
-      Buffer.from(command.slice(1).map(quoteArgument).join(' ')).toString('base64'),
+      Buffer.from(JSON.stringify(command.slice(1))).toString('base64'),
       Buffer.from(packet).toString('base64'), '',
     ].join('\n') : packet;
     const launching = performance.now();
-    const env = job ? createHash('sha256').update(JSON.stringify(process.env)).digest('hex') : '';
+    const env = job ? createHash('sha256').update(JSON.stringify([selection?.identity, process.env])).digest('hex') : '';
+    if (selection && !selection.stillValid()) {
+      resolve(unavailableResult('Windows worker integrity check failed'));
+      return;
+    }
     const worker = job ? takeWorker(env) : undefined;
     let stdout = '';
     let stdoutBytes = 0;
@@ -198,13 +211,13 @@ export async function runCommand(command: Command, input: unknown, cwd: string, 
       child.off('close', onClose);
       const failed = timedOut || signal?.aborted || (job && exitCode === 250);
       resolve({ exitCode: failed ? null : exitCode, timedOut, wallMs: Math.round(performance.now() - started), stdout,
-        ...(trace ? extractTimings(stderr, trace, readyMs, !!worker) : { stderr: stderr.slice(0, OUTPUT_LIMIT) }),
+        ...(trace ? extractTimings(stderr, trace, readyMs, !!worker, trust) : { stderr: stderr.slice(0, OUTPUT_LIMIT) }),
         ...(stdoutBytes > OUTPUT_LIMIT ? { stdoutTruncated: true } : {}) });
     };
     const unavailable = (error: Error) => `Windows Job helper unavailable (${(error as NodeJS.ErrnoException).code ?? 'spawn error'})`;
     let child: Worker;
     try {
-      child = worker ?? spawn(program, args, {
+      child = worker ?? spawn(launcher, args, {
         // Keep the idle launcher outside the project working directory.
         cwd: job ? path.dirname(launcher) : cwd,
         stdio: ['pipe', 'pipe', 'pipe'],
@@ -224,10 +237,18 @@ export async function runCommand(command: Command, input: unknown, cwd: string, 
       clearTimeout(timer);
       if (job) child.kill();
       else killGroup(child);
-      child.stdout.destroy();
-      child.stderr.destroy();
+      // On Windows a killed worker can exit before the OS closes its children's
+      // inherited pipes. Keep them until close or the existing drain deadline.
+      if (!job) {
+        child.stdout.destroy();
+        child.stderr.destroy();
+      }
       // Normally `exit` follows at once. This is the last resort for a process that cannot be killed.
-      drain = setTimeout(() => finish(null), 1000);
+      drain = setTimeout(() => {
+        child.stdout.destroy();
+        child.stderr.destroy();
+        finish(null);
+      }, 1000);
     };
     const timer = setTimeout(() => {
       timedOut = true;
@@ -269,17 +290,34 @@ export async function runCommand(command: Command, input: unknown, cwd: string, 
       complete();
     };
     const onError = (err: Error): void => { stderr += job ? unavailable(err) : String(err); finish(null); };
-    const onClose = (value: number | null): void => finish(value);
+    // A Python startup failure is never a witness result. A worker retiring to
+    // terminate descendants reports its result separately, before closing its job.
+    const onClose = (value: number | null): void => {
+      if (!job) { finish(value); return; }
+      if (timedOut || signal?.aborted) { finish(null); return; }
+      const retirement = new RegExp(`${marker}:retire:(-?\\d+);`);
+      const result = retirement.exec(errTail);
+      if (result && value === 0) {
+        stderr = stderr.replace(retirement, '');
+        finish(Number(result[1]));
+      } else {
+        stderr = 'Windows Python Job helper unavailable';
+        finish(null);
+      }
+    };
     const onExit = (code: number | null): void => {
       killGroup(child);
-      if (timedOut || signal?.aborted) { finish(null); return; }
+      if (timedOut || signal?.aborted) {
+        if (!job) finish(null);
+        return;
+      }
       // `close` brings the rest of the output. A process that keeps the pipes open must not hold the answer,
       // and the open pipes must not keep the event loop of the caller alive.
       if (!drain) {
         drain = setTimeout(() => {
           child.stdout.destroy();
           child.stderr.destroy();
-          finish(code);
+          finish(job ? null : code);
         }, 200);
       }
     };

@@ -7,12 +7,25 @@ The receiver advances only refs/heads/main. A reviewer seals a Stopbar report fo
 From the Certal checkout with Node 24 and Git installed, run the following command. The fixtures use Git's files backend for ref locks and reflogs.
 
 ~~~sh
-node --test core/tests/git-receiver.test.ts core/tests/git-receiver-e2e.test.ts
+node --test core/tests/git-receiver-policy.test.ts core/tests/git-receiver.test.ts core/tests/git-receiver-e2e.test.ts
 ~~~
 
 The tests build temporary local Git histories and use synthetic Stopbar reports. They cover competing writers, stale or mismatched reviews and failed ref transactions. The SDK test drops the reply after Git accepts a change. It closes the runtime, reopens SQLite and checks that the worker only reads the receipt. A separate caller then repeats the original request. The test checks the Git reflog for a second update. These tests run without Stopbar or an MCP session.
 
 ## Prepare a review
+
+**Upgrade from 0.6.0.** Supply the absolute path to the operator's Git executable after the policy version in
+the seal command and all four manifest commands. Use the same binary for every phase. On Windows, an example
+is `C:/Program Files/Git/cmd/git.exe`. The service operator must control the executable, its directory,
+the manifest and the repository configuration. Never take the executable from a proposal. Drain outstanding
+deliveries with their original receiver before switching versions.
+
+The receiver refuses custom hooks paths, configured hooks, configuration includes, per-worktree configuration,
+file system monitors, symbolic main refs and non-sample entries in the hooks directory. Only regular
+`.sample` files may remain there. Use a fresh dedicated bare repository if your normal repository needs
+these settings. The receiver restricts the child environment and disables transaction hooks per invocation.
+It does not change the operator's Git settings. Missing or invalid executable paths return
+`INVALID_GIT_EXECUTABLE`. An unsupported repository policy returns `UNSUPPORTED_GIT_POLICY`.
 
 Use a dedicated bare repository with a direct main ref, complete local objects, standard Git configuration and no hooks. Load the base and candidate commits in advance. Use a separate, operator-controlled reviews directory outside both repositories. The reviewer writes there. Give the receiver read access and keep the agent away from both the directory and the bare repository. Run the receiver as a trusted service identity with permission to update refs. The example itself does not provision isolation.
 
@@ -20,7 +33,7 @@ Use a dedicated bare repository with a direct main ref, complete local objects, 
 2. Run the following command as the reviewer, with the full report on standard input. Supply full lowercase Git object IDs. Substitute absolute paths for the example paths throughout. On Windows, use paths such as C:/pilot/main.git in JSON. Use a byte-preserving pipeline or a UTF-8 file.
 
 ~~~sh
-node /opt/certal/tools/examples/git-receiver/seal.mjs /srv/main.git project /srv/reviews v1 "$BASE" "$TARGET" < report.json
+node /opt/certal/tools/examples/git-receiver/seal.mjs /srv/main.git project /srv/reviews v1 /usr/bin/git "$BASE" "$TARGET" < report.json
 ~~~
 
 The command checks the Stopbar decision, journal status, build and test results, HEAD and tree. It rebuilds the Stopbar snapshot hash from the target's recursive index entries in Git order. Each entry contributes its octal mode, a space, object ID, another space, UTF-8 path and NUL. The target must descend from the current base. A successful command creates one review file and prints a JSON object with **base**, **target**, **tree** and **review**. The final field is SHA-256 of the review file bytes.
@@ -43,14 +56,14 @@ The default autonomy policy starts a new tool in SHADOW and blocks external effe
     "promote": {
       "reversibility":"IRREVERSIBLE",
       "supportsCas":false,
-      "preflightCommand":["/usr/bin/node","/opt/certal/tools/examples/git-receiver/receiver.mjs","preflight","/srv/main.git","project","/srv/reviews","v1"],
-      "deliverCommand":["/usr/bin/node","/opt/certal/tools/examples/git-receiver/receiver.mjs","deliver","/srv/main.git","project","/srv/reviews","v1"],
-      "reconcileCommand":["/usr/bin/node","/opt/certal/tools/examples/git-receiver/receiver.mjs","reconcile","/srv/main.git","project","/srv/reviews","v1"]
+      "preflightCommand":["/usr/bin/node","/opt/certal/tools/examples/git-receiver/receiver.mjs","preflight","/srv/main.git","project","/srv/reviews","v1","/usr/bin/git"],
+      "deliverCommand":["/usr/bin/node","/opt/certal/tools/examples/git-receiver/receiver.mjs","deliver","/srv/main.git","project","/srv/reviews","v1","/usr/bin/git"],
+      "reconcileCommand":["/usr/bin/node","/opt/certal/tools/examples/git-receiver/receiver.mjs","reconcile","/srv/main.git","project","/srv/reviews","v1","/usr/bin/git"]
     }
   },
   "witness": {
     "L0": {
-      "command":["/usr/bin/node","/opt/certal/tools/examples/git-receiver/receiver.mjs","witness","/srv/main.git","project","/srv/reviews","v1"],
+      "command":["/usr/bin/node","/opt/certal/tools/examples/git-receiver/receiver.mjs","witness","/srv/main.git","project","/srv/reviews","v1","/usr/bin/git"],
       "resultMode":"json-v1",
       "budgetCpuMs":15000,
       "requireNearMiss":false
