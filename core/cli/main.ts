@@ -5,7 +5,7 @@ import path from 'node:path';
 import { createKeyringSignatureVerifier } from '../kernel/index.ts';
 import type { CompensationPolicy, UndoReport, WitnessStage } from '../kernel/index.ts';
 import { SQLiteStore, replayFromStore } from '../runtime/index.ts';
-import { witnessInput } from '../adapters/commands.ts';
+import { runCommand, witnessInput } from '../adapters/commands.ts';
 import { MANIFEST_FILE, ManifestError, changedSections, manifestFingerprint } from '../adapters/manifest.ts';
 import { agentTokenDir, ensureOperatorKey, loadOperatorKey, operatorKeyPath, signApprovalToken, signOperatorCommand } from '../adapters/operator-auth.ts';
 import { CertalHost, DB_FILE, projectManifest as loadManifest, readManifestPin, readRuntimeInfo, readStatus, withProjectState, readStoredOperatorKeys, writeManifestPin } from '../mcp/host.ts';
@@ -28,6 +28,7 @@ const HELP = `certal ${packageVersion()}
   certal mcp [--transport stdio] [--agent-id <id>] [--watch]
   certal mcp --transport http [--listen 127.0.0.1:7391] [--agents a,b] [--watch]
   certal status [--attempt <id> --agent-id <id> [--input-hash <hash>]]
+  certal doctor
   certal approve <attemptId> [--ttl 300s]
   certal undo <batchId> [--policy abort|all-reverted|force] [--reason "..."]
   certal halt <scopeId> --reason "..."
@@ -480,6 +481,16 @@ export async function main(argv: readonly string[]): Promise<number> {
   try {
     if (parsed.flags.help === true || parsed.command === '' || parsed.command === 'help') { out.line(HELP); return 0; }
     switch (parsed.command) {
+      case 'doctor': {
+        const label = process.platform === 'win32' ? 'Windows Job Object' : 'POSIX process group';
+        const check = await runCommand([process.execPath, '-e', "process.stdout.write('ready')"], {}, os.tmpdir(), 5000);
+        if (check.exitCode !== 0 || check.stdout !== 'ready') {
+          process.stderr.write(`${label}: ${check.timedOut ? 'timeout' : check.stderr || 'probe failed'}\n`);
+          return 1;
+        }
+        out.line(`${label}: OK`);
+        return 0;
+      }
       case 'init': return cmdInit(cwd, parsed.flags, out);
       case 'mcp': return await cmdMcp(cwd, parsed.flags);
       case 'status': return cmdStatus(cwd, out, parsed.flags);

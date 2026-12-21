@@ -23,20 +23,55 @@ export function failure(error) {
   }
 }
 
+function executable(file) {
+  try {
+    if (text(file) && path.isAbsolute(file)) {
+      const binary = fs.realpathSync(file);
+      fs.accessSync(binary, fs.constants.X_OK);
+      if (fs.statSync(binary).isFile() && (process.platform !== 'win32' || /\.exe$/i.test(binary))) return binary;
+    }
+  } catch {
+    // Keep host paths out of the protocol.
+  }
+  throw new Refusal('INVALID_GIT_EXECUTABLE');
+}
+
+function checkPolicy(repo, git) {
+  // Inspect the repository's own keys without following any configuration includes.
+  const keys = git(['config', '--local', '--no-includes', '--null', '--name-only', '--list']).split('\0');
+  check(!keys.some(k => /^(?:hook\.|include(?:if)?\.|core\.(?:hookspath|fsmonitor)$|extensions\.worktreeconfig$)/i.test(k)),
+    'UNSUPPORTED_GIT_POLICY');
+  const hooks = path.join(repo, 'hooks');
+  const info = fs.lstatSync(hooks, { throwIfNoEntry: false });
+  if (info) {
+    check(info.isDirectory() && fs.readdirSync(hooks, { withFileTypes: true })
+      .every(entry => entry.isFile() && entry.name.endsWith('.sample')), 'UNSUPPORTED_GIT_POLICY');
+  }
+  check(git(['symbolic-ref', '--quiet', main], '', true) === null, 'UNSUPPORTED_GIT_POLICY');
+}
+
 // Paths and policy come from the operator, never from the proposal.
-export function configuration([bare, scopeId, reviews, policyVersion, ...rest]) {
+export function configuration([bare, scopeId, reviews, policyVersion, gitFile, ...rest]) {
   check(!rest.length && text(scopeId) && text(policyVersion) && text(bare) && text(reviews)
     && path.isAbsolute(bare) && path.isAbsolute(reviews), 'INVALID_CONFIGURATION');
+  const binary = executable(gitFile);
   const repo = fs.realpathSync(bare);
   const reviewDir = fs.realpathSync(reviews);
-  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^GIT_/i.test(k)));
-  Object.assign(env, {
+  const env = {
+    PATH: path.dirname(binary),
     GIT_CONFIG_GLOBAL: '', GIT_CONFIG_NOSYSTEM: '1', GIT_NO_LAZY_FETCH: '1', GIT_ALLOW_PROTOCOL: '',
-    GIT_TERMINAL_PROMPT: '0',
-  });
+    GIT_TERMINAL_PROMPT: '0', LC_ALL: 'C',
+  };
+  if (process.platform === 'win32') {
+    const root = process.env.SystemRoot;
+    check(text(root) && path.isAbsolute(root), 'INVALID_CONFIGURATION');
+    env.SystemRoot = root;
+    env.PATH += path.delimiter + path.join(root, 'System32');
+  }
 
   function git(args, input = '', optional = false) {
-    const result = spawnSync('git', ['--no-replace-objects', '--git-dir', repo, ...args], {
+    const result = spawnSync(binary, ['--no-replace-objects', '--git-dir', repo,
+      '-c', 'core.hooksPath=/dev/null', '-c', 'hook.reference-transaction.enabled=false', ...args], {
       cwd: repo, input, env, windowsHide: true, timeout: 10_000, maxBuffer: 16 * 1024 * 1024,
     });
     if (result.error) throw result.error;
@@ -46,6 +81,7 @@ export function configuration([bare, scopeId, reviews, policyVersion, ...rest]) 
   }
 
   check(git(['rev-parse', '--is-bare-repository']) === 'true', 'BARE_REPOSITORY_REQUIRED');
+  checkPolicy(repo, git);
   const length = git(['rev-parse', '--show-object-format']) === 'sha256' ? 64 : 40;
   const oid = s => text(s) && s.length === length && /^[a-f0-9]+$/.test(s);
   const head = () => git(['rev-parse', '--verify', main]);
