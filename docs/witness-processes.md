@@ -10,7 +10,7 @@ On POSIX a command leads a process group. Certal stops the group on completion, 
 
 ### Windows setup
 
-Certal 0.6.1 requires a standard CPython 3.14 installation for Windows manifest commands. Use an installation signed by the Python Software Foundation in a directory that agents cannot change. Windows PowerShell 5.1 and support for nested jobs are required. No pip packages or compiler are needed. Linux and macOS do not use Python.
+Since 0.6.1 Certal requires a standard CPython 3.14 installation for Windows manifest commands. Use an installation signed by the Python Software Foundation in a directory that agents cannot change. Windows PowerShell 5.1 and support for nested jobs are required. No pip packages or compiler are needed. Linux and macOS do not use Python.
 
 The CLI, SDK and MCP host use the same selection logic. Set `CERTAL_WINDOWS_PYTHON` in the operator's process environment to an absolute, local path to `python.exe`. An explicit empty or invalid setting stops selection. With the variable absent, Certal checks these directories in order.
 

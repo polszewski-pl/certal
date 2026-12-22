@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
@@ -91,6 +92,13 @@ export interface HostStatus {
   readonly pendingApprovals: readonly PendingApproval[];
   /** Pins in force now. `declared` marks a pin of the manifest. `expiresInMs` is null for a pin without an end. */
   readonly pins: readonly { readonly pinId: string; readonly kind: string; readonly scopeId: string; readonly classId: string; readonly ruleId: string; readonly declared: boolean; readonly expiresInMs: number | null }[];
+}
+
+/** For a failure nobody expected: the detail goes to stderr of the server, the caller gets a reference to that entry. */
+export function internalError(where: string, err: unknown): string {
+  const ref = randomBytes(4).toString('hex');
+  process.stderr.write(`certal: internal error (ref ${ref}) in ${where}: ${String((err as Error)?.stack ?? err)}\n`);
+  return `internal error (ref ${ref})`;
 }
 
 export interface OperatorReply {
@@ -650,7 +658,7 @@ export class CertalHost {
         if (refusal) return send(403, { ok: false, reason: refusal });
         this.operatorCommand(signed.body.command, (signed.body.args ?? {}) as Record<string, unknown>)
           .then((out) => send(200, out))
-          .catch((err: unknown) => send(500, { ok: false, reason: String((err as Error).message ?? err) }));
+          .catch((err: unknown) => send(500, { ok: false, reason: internalError('an operator command', err) }));
       });
     });
     return new Promise((resolve, reject) => {

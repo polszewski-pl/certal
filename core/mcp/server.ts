@@ -9,6 +9,7 @@ import { claimantsOfPath, linkProblem, normalizeObjectPath } from '../adapters/f
 import { pinnedScopeIds } from '../adapters/manifest.ts';
 import type { ManifestTool, ResolvedManifest } from '../adapters/manifest.ts';
 import { computeClusterId } from '../adapters/tool-sdk.ts';
+import { internalError } from './host.ts';
 import type { CertalHost } from './host.ts';
 
 /**
@@ -659,7 +660,7 @@ export async function handleRpc(gateway: McpGateway, agentId: string, message: u
     return isNotification ? null : { jsonrpc: '2.0', id: req.id, result };
   } catch (err) {
     if (isNotification) return null;
-    return err instanceof RpcError ? fail(err.code, err.message) : fail(-32603, String((err as Error).message ?? err));
+    return err instanceof RpcError ? fail(err.code, err.message) : fail(-32603, internalError('an MCP request', err));
   }
 }
 
@@ -763,8 +764,10 @@ export function serveHttp(gateway: McpGateway, listenHost: string, listenPort: n
   };
   const server = http.createServer((req, res) => {
     const send = (status: number, body: unknown): void => {
+      // The text comes first: after the headers a failure could no longer be answered.
+      const text = body === null ? '' : JSON.stringify(body);
       res.writeHead(status, { 'content-type': 'application/json' });
-      res.end(body === null ? '' : JSON.stringify(body));
+      res.end(text);
     };
     const agentId = agentOf(String(req.headers.authorization ?? ''));
     if (agentId === null) return send(401, { error: 'unauthorized' });
@@ -809,7 +812,7 @@ export function serveHttp(gateway: McpGateway, listenHost: string, listenPort: n
       }
       handleRpc(gateway, agentId, message)
         .then((answer) => (answer === null ? send(202, null) : send(200, answer)))
-        .catch((err: unknown) => send(500, { error: String((err as Error).message ?? err) }));
+        .catch((err: unknown) => send(500, { error: internalError('an HTTP reply', err) }));
     });
   });
   return new Promise((resolve, reject) => {

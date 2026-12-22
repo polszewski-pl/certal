@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.6.2
+
+- An unexpected failure no longer returns its message to the caller. MCP requests, the HTTP transport and the operator endpoint answer `internal error (ref …)`. The detail goes to stderr of the server under the same reference. Refusals keep their reason codes.
+- The HTTP transport answers 500 when a reply cannot be serialized. Before, the request got no complete answer.
+- `certal doctor` on Windows warns about a Python interpreter in a user profile or another custom location. An agent on the same account may be able to change it.
+- The README states two limits earlier: the operator key needs a separate operating system account, and Windows manifest commands need CPython 3.14.
+- CI checks the published pair of Stopbar 1.5.2 and Certal 0.6.1 on Windows and Ubuntu.
+
+### Upgrade
+
+The database and the manifest stay the same. A client that matched the text of error `-32603` or of an HTTP 500 body should match the code or the status instead.
+
 ## 0.6.1
 
 - **Windows compatibility change.** Manifest commands now require a trusted Python Software Foundation CPython 3.14 installation. Certal ships one Python Job Object worker and no native helper. The host checks both interpreter signatures and the worker digest. Direct `.cmd` and `.bat` commands are refused. Run `certal doctor` to check the host. The PowerShell wrapper restores the previous environment after success or failure.

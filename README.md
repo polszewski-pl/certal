@@ -19,6 +19,10 @@ Certal records an agent's proposed changes and manages delivery through a TypeSc
 
 Use Certal when you control the path to the tool. A process with direct access to the target can bypass it. If the receiver cannot prove what happened, the outcome can remain unknown and need operator review.
 
+**Run the agent under a separate operating system account.** The operator key is a file in the operator's profile. An agent on the same account can read it and sign its own approval, so a signature alone does not prove that a human decided. See the [security scope](SECURITY.md#scope).
+
+**Requirements.** Node.js 24 or newer. On Windows, commands declared in the manifest also need CPython 3.14 signed by the Python Software Foundation. Other Python versions are refused. The demo below needs no Python.
+
 ## Try a lost reply
 
 Use Node.js 24 or newer and Bash or Git Bash. Stop if a setup step fails. This example runs in memory with a simulated booking service. It makes no external booking, uses no API key and writes no project configuration.
@@ -26,7 +30,7 @@ Use Node.js 24 or newer and Bash or Git Bash. Stop if a setup step fails. This e
 ```bash
 work=$(mktemp -d) && mkdir "$work/certal-demo" && cd "$work/certal-demo"
 npm init -y
-npm install certal@0.6.1
+npm install certal@0.6.2
 ```
 
 The receiver reserves seat 7 and drops the reply. You should see **one delivery and one lookup**.
@@ -87,7 +91,7 @@ One delivery made the reservation. One lookup confirmed it. `BATCH_FINALIZED` te
 
 In a fresh test project with Certal installed, run `npx certal init --preset sdk` as the operator. This creates a manifest, an operator key and `.mcp.json`. The sample `L0` check accepts every input. Replace it with a real check before using the verdict.
 
-**Windows upgrade to 0.6.1.** Manifest commands require CPython 3.14 signed by the Python Software Foundation. Run `npx certal doctor` before starting an agent. See [Windows setup](docs/witness-processes.md#windows-setup) for interpreter selection and trust checks. Linux and macOS require no Python installation.
+**Windows.** Manifest commands require CPython 3.14 signed by the Python Software Foundation. Run `npx certal doctor` before starting an agent. See [Windows setup](docs/witness-processes.md#windows-setup) for interpreter selection and trust checks. Linux and macOS require no Python installation.
 
 For [Codex CLI](https://developers.openai.com/codex/mcp/), configure a stdio server with the project as its working directory. Start it with `npx --no-install certal mcp --agent-id builder`. Use a stable, distinct ID for each agent. Run one host per state directory. For several agents, use the [authenticated HTTP transport](docs/reference.md#command-line-and-mcp-gate).
 
@@ -164,7 +168,7 @@ Use `certal witness-input --tool <id> --scope <id> --ops <file.json>` to preview
 | Can two writers both advance the same base? | [Git concurrency tests](core/tests/git-receiver.test.ts) and [restart and scope tests](core/tests/git-receiver-e2e.test.ts) |
 | What if a human changes a field before undo? | [SDK scenarios](core/tests/e2e.sdk.test.ts) and [operator policy](docs/reference.md#guarantees) |
 | Which rules have machine-checked proofs? | [Lean model and limits](formal/README.md) and [TypeScript kernel](core/kernel/index.ts) |
-| What passed before release? | [0.6.0 checks on main](https://github.com/polszewski-pl/certal/actions/runs/49152923727) and [three fresh Windows runners](https://github.com/polszewski-pl/certal/actions/runs/49152149835) |
+| What passed before release? | [0.6.1 checks on main](https://github.com/polszewski-pl/certal/actions/runs/50400882280) and [three fresh Windows runners](https://github.com/polszewski-pl/certal/actions/runs/50397689117) |
 
 The Lean model covers kernel decisions. Tests cover transports, process ownership and the reference receiver. Each external service must implement its own durable receipt or lookup contract. Keep agent access separate from operator approval and verification. [Trust boundary](docs/reference.md#trust-boundary) · [Security policy](SECURITY.md)
 
