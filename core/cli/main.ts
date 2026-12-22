@@ -10,8 +10,9 @@ import { pythonLocationNotice } from '../adapters/windows-python.ts';
 import { MANIFEST_FILE, ManifestError, changedSections, manifestFingerprint } from '../adapters/manifest.ts';
 import { agentTokenDir, ensureOperatorKey, loadOperatorKey, operatorKeyPath, signApprovalToken, signOperatorCommand } from '../adapters/operator-auth.ts';
 import { CertalHost, DB_FILE, projectManifest as loadManifest, readManifestPin, readRuntimeInfo, readStatus, withProjectState, readStoredOperatorKeys, writeManifestPin } from '../mcp/host.ts';
-import type { HostStatus, OperatorReply } from '../mcp/host.ts';
+import type { HostStatus, OperatorReply, RuntimeInfo } from '../mcp/host.ts';
 import { AGENT_ID_PATTERN, McpGateway, checkAgentOps, packageVersion, recoverReceipt, serveHttp, serveStdio, toStateOps } from '../mcp/server.ts';
+import { isNodeVersion, nodeNotice } from './node-notice.ts';
 
 /**
  * The `certal` command line. Operator commands (`approve`, `undo`, `halt`, `reset`, `resume`)
@@ -211,6 +212,11 @@ function parseListen(text: string): { readonly host: string; readonly port: numb
   return { host, port };
 }
 
+function warnAboutNode(version: string): void {
+  const notice = nodeNotice(version);
+  if (notice) process.stderr.write(`${notice}\n`);
+}
+
 async function cmdMcp(cwd: string, flags: Parsed['flags']): Promise<number> {
   // Every flag is checked before the host opens, so a bad flag cannot leave a claimed state directory behind.
   const transport = typeof flags.transport === 'string' ? flags.transport : 'stdio';
@@ -223,6 +229,7 @@ async function cmdMcp(cwd: string, flags: Parsed['flags']): Promise<number> {
   }
   const listen = transport === 'http' ? parseListen(typeof flags.listen === 'string' ? flags.listen : '127.0.0.1:7391') : null;
 
+  warnAboutNode(process.version);
   const host = await CertalHost.open({ cwd, ...(flags.watch === true ? { watch: true } : {}) });
   const gateway = new McpGateway(host);
   const log = (text: string): void => void process.stderr.write(`${text}\n`);
@@ -279,7 +286,7 @@ function cmdStatus(cwd: string, out: Output, flags: Parsed['flags']): number {
     out.json(receipt);
     return receipt.decision === 'REJECT' ? 1 : 0;
   }
-  const { status, live } = readStatus(cwd);
+  const { status, server } = readStatus(cwd);
   if (out.agent) {
     const decision = status.taskStatus === 'ACTIVE' ? 'ALLOW' : status.taskStatus === 'PAUSED' ? 'PAUSE' : 'HALT';
     out.json({
@@ -296,13 +303,15 @@ function cmdStatus(cwd: string, out: Output, flags: Parsed['flags']): number {
     });
     return 0;
   }
-  printStatus(status, live, out);
+  printStatus(status, server, out);
+  if (isNodeVersion(server?.node)) warnAboutNode(server.node);
   return 0;
 }
 
-function printStatus(status: HostStatus, live: boolean, out: Output): void {
+function printStatus(status: HostStatus, server: RuntimeInfo | null, out: Output): void {
   out.line(`task        ${status.taskStatus}${status.pauseReason ? ` (${status.pauseReason})` : ''}${status.haltReason ? ` (${status.haltReason})` : ''}`);
-  out.line(`server      ${live ? 'running' : 'not running'}, log entries ${status.serverSeq}`);
+  const node = isNodeVersion(server?.node) ? ` on Node ${server.node}` : '';
+  out.line(`server      ${server ? `running${node}` : 'not running'}, log entries ${status.serverSeq}`);
   const epochs = Object.entries(status.scopeEpochs);
   out.line(`epochs      ${epochs.length === 0 ? 'none yet' : epochs.map(([scope, n]) => `${scope}=${n}`).join('  ')}`);
   out.line(`leases      ${status.leases.length === 0 ? 'none' : ''}`);
@@ -483,6 +492,7 @@ export async function main(argv: readonly string[]): Promise<number> {
     if (parsed.flags.help === true || parsed.command === '' || parsed.command === 'help') { out.line(HELP); return 0; }
     switch (parsed.command) {
       case 'doctor': {
+        warnAboutNode(process.version);
         if (process.platform === 'win32') {
           const notice = pythonLocationNotice();
           if (notice) process.stderr.write(notice + '\n');

@@ -159,8 +159,8 @@ test('mcp over HTTP: the agent is the owner of the token, not the name in a head
 test('commands: a timeout kills the whole process tree and returns at once', async (t) => {
   const stages = ({ windowsTimings }: Awaited<ReturnType<typeof runCommand>>) =>
     windowsTimings ? `, windowsTimings=${JSON.stringify(windowsTimings)}` : '';
-  // Verify a complete launch before deliberately interrupting one. Windows
-  // includes any launcher preparation in the same deadline as the command.
+  // Verify a complete launch before deliberately interrupting one. On Windows
+  // the time includes the signature check, which has its own limit.
   const quick = await runCommand([node, '-e', "process.stdin.resume(); process.stdin.on('end', () => { console.log('done'); process.exit(3); })"], { a: 1 }, os.tmpdir(), 5000, undefined, { timings: true });
   t.diagnostic(`initial command: ${quick.wallMs} ms, timedOut=${quick.timedOut}, exit=${quick.exitCode}${stages(quick)}`);
   assert.deepEqual([quick.timedOut, quick.exitCode, quick.stdout.trim()], [false, 3, 'done']);

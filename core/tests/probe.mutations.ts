@@ -477,6 +477,13 @@ const MUTATIONS: readonly MutationSpec[] = [
     before: "internalError('an operator command', err)",
     after: 'String((err as Error).message)',
   },
+  {
+    id: 'M66',
+    file: 'cli/node-notice.ts',
+    name: 'the last vulnerable Node 26 release gets no notice',
+    before: 'const FIXED = [26, 15, 1] as const;',
+    after: 'const FIXED = [26, 15, 0] as const;',
+  },
 ];
 
 /**
@@ -551,6 +558,7 @@ const LAWS: Readonly<Record<string, readonly string[]>> = {
   M63: ['INGRESS'],
   M64: ['INGRESS'],
   M65: ['INGRESS'],
+  M66: ['INGRESS'],
 };
 
 /** The law test that must fail for each mutant. Any other failing test does not count. */
@@ -620,6 +628,7 @@ const EXPECTED_LAW_TEST: Readonly<Record<string, string>> = {
   M63: 'an unexpected failure in a tool call reaches the agent without its detail',
   M64: 'HTTP: a reply that cannot be written answers 500 without the detail',
   M65: 'operator endpoint: a failed command answers 500 without the detail',
+  M66: 'the runtime notice names every Node 26 release without the JSON.parse fix, and no other',
 };
 
 const REQUIRED_LAWS: readonly string[] = ['C1', 'C2', 'C3', 'C4', 'C5', 'C6', 'C7', 'CN1', 'CN3', 'EFFECTS'];
@@ -663,6 +672,7 @@ async function runTestSuiteIn(workRoot: string): Promise<{ ok: boolean; output: 
     path.join(coreRoot, 'tests', 'sqlite.replay.test.ts'),
     path.join(coreRoot, 'tests', 'e2e.sdk.test.ts'),
     path.join(coreRoot, 'tests', 'mcp.errors.test.ts'),
+    path.join(coreRoot, 'tests', 'node-notice.test.ts'),
   ];
   try {
     const { stdout } = await execFileAsync(process.execPath, ['--test', ...testFiles], {

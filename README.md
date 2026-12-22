@@ -21,7 +21,7 @@ Use Certal when you control the path to the tool. A process with direct access t
 
 **Run the agent under a separate operating system account.** The operator key is a file in the operator's profile. An agent on the same account can read it and sign its own approval, so a signature alone does not prove that a human decided. See the [security scope](SECURITY.md#scope).
 
-**Requirements.** Node.js 24 or newer. On Windows, commands declared in the manifest also need CPython 3.14 signed by the Python Software Foundation. Other Python versions are refused. The demo below needs no Python.
+**Requirements.** Node.js 24 or newer. On Node 26 use 26.15.1 or later, because earlier releases have a [critical JSON.parse vulnerability](https://nodejs.org/en/blog/vulnerability/december-2026-json-parse-vulnerability). On Windows, commands declared in the manifest also need CPython 3.14 signed by the Python Software Foundation. Other Python versions are refused. The demo below needs no Python.
 
 ## Try a lost reply
 
@@ -30,7 +30,7 @@ Use Node.js 24 or newer and Bash or Git Bash. Stop if a setup step fails. This e
 ```bash
 work=$(mktemp -d) && mkdir "$work/certal-demo" && cd "$work/certal-demo"
 npm init -y
-npm install certal@0.6.3
+npm install certal@0.6.4
 ```
 
 The receiver reserves seat 7 and drops the reply. You should see **one delivery and one lookup**.
@@ -168,7 +168,7 @@ Use `certal witness-input --tool <id> --scope <id> --ops <file.json>` to preview
 | Can two writers both advance the same base? | [Git concurrency tests](core/tests/git-receiver.test.ts) and [restart and scope tests](core/tests/git-receiver-e2e.test.ts) |
 | What if a human changes a field before undo? | [SDK scenarios](core/tests/e2e.sdk.test.ts) and [operator policy](docs/reference.md#guarantees) |
 | Which rules have machine-checked proofs? | [Lean model and limits](formal/README.md) and [TypeScript kernel](core/kernel/index.ts) |
-| What passed before release? | [0.6.1 checks on main](https://github.com/polszewski-pl/certal/actions/runs/50400882280) and [three fresh Windows runners](https://github.com/polszewski-pl/certal/actions/runs/50397689117) |
+| What passed before release? | [Checks of each release tag](https://github.com/polszewski-pl/certal/actions/workflows/release.yml) and [three fresh Windows runners for each release branch](https://github.com/polszewski-pl/certal/actions/workflows/stability.yml) |
 
 The Lean model covers kernel decisions. Tests cover transports, process ownership and the reference receiver. Each external service must implement its own durable receipt or lookup contract. Keep agent access separate from operator approval and verification. [Trust boundary](docs/reference.md#trust-boundary) · [Security policy](SECURITY.md)
 

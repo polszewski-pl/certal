@@ -41,6 +41,8 @@ export interface RuntimeInfo {
   readonly pid: number;
   readonly operatorPort: number;
   readonly startedAtMs: number;
+  /** The Node version of a server. Other processes and releases before 0.6.4 do not write it. */
+  readonly node?: string;
 }
 
 /** Bind a project's outer manifest to one log. Nested manifests keep their own command directories. */
@@ -297,12 +299,16 @@ export function withProjectState<T>(cwd: string, read: (state: KernelState, stor
   }
 }
 
-export function readStatus(cwd: string): { readonly status: HostStatus; readonly manifest: ResolvedManifest; readonly live: boolean } {
-  return withProjectState(cwd, (state, _store, manifest) => ({
-    status: buildStatus(state, Date.now(), Object.keys(manifest.tools), manifest.pins.map((p) => p.id)),
-    manifest,
-    live: readRuntimeInfo(manifest.stateDir) !== null,
-  }));
+export function readStatus(cwd: string): { readonly status: HostStatus; readonly manifest: ResolvedManifest; readonly live: boolean; readonly server: RuntimeInfo | null } {
+  return withProjectState(cwd, (state, _store, manifest) => {
+    const server = readRuntimeInfo(manifest.stateDir);
+    return {
+      status: buildStatus(state, Date.now(), Object.keys(manifest.tools), manifest.pins.map((p) => p.id)),
+      manifest,
+      live: server !== null,
+      server,
+    };
+  });
 }
 
 export interface HostOptions {
@@ -666,7 +672,7 @@ export class CertalHost {
       server.listen(0, '127.0.0.1', () => {
         const address = server.address();
         const port = typeof address === 'object' && address ? address.port : 0;
-        const info: RuntimeInfo = { pid: process.pid, operatorPort: port, startedAtMs: Date.now() };
+        const info: RuntimeInfo = { pid: process.pid, operatorPort: port, startedAtMs: Date.now(), node: process.version };
         fs.writeFileSync(path.join(this.manifest.stateDir, RUNTIME_FILE), JSON.stringify(info), { mode: 0o600 });
         this.operatorServer = server;
         resolve();

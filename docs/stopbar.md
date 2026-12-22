@@ -1,6 +1,6 @@
 # A Stopbar receipt as a Certal witness
 
-The published pair is **Stopbar 1.5.2** and **Certal 0.6.1**. The packages remain independent. Stopbar reports whether the build and full test suite passed on the current checkout. Certal can record a review of that exact snapshot without sending an external effect.
+The published pair is **Stopbar 1.6.1** and **Certal 0.6.3**. The packages remain independent. Stopbar reports whether the build and full test suite passed on the current checkout. Certal can record a review of that exact snapshot without sending an external effect.
 
 [CI](../.github/workflows/ci.yml) checks the released pair and the current Certal build against the same published Stopbar on Windows and Ubuntu. The [pair test](../tools/check-stopbar-pair.mjs) verifies package hashes, runs both gates in a temporary Git repository, finalizes a review and recovers its receipt after restart. It then rejects an unrelated hash and an edit made after the last test. The original batch remains the only committed review.
 
@@ -52,8 +52,8 @@ This example measures an existing checkout. It neither writes files nor authoriz
 
 From a trusted Certal source checkout with its locked development dependencies, place these unmodified npm archives in one directory. Keep it outside the checkout.
 
-- [stopbar-1.5.2.tgz](https://registry.npmjs.org/stopbar/-/stopbar-1.5.2.tgz)
-- [certal-0.6.1.tgz](https://registry.npmjs.org/certal/-/certal-0.6.1.tgz)
+- [stopbar-1.6.1.tgz](https://registry.npmjs.org/stopbar/-/stopbar-1.6.1.tgz)
+- [certal-0.6.3.tgz](https://registry.npmjs.org/certal/-/certal-0.6.3.tgz)
 - [gdp-wired-0.60.0.tgz](https://registry.npmjs.org/gdp-wired/-/gdp-wired-0.60.0.tgz)
 
 Set `CERTAL_PAIR_ARCHIVES` to that directory. Use a current Node 24 patch, Git and tar. On Windows, select a trusted CPython 3.14 installation as described in [witness processes](witness-processes.md).

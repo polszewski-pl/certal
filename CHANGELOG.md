@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.6.4
+
+- `certal mcp` and `certal doctor` warn on stderr when they run on Node 26 before 26.15.1. These releases have a critical `JSON.parse` vulnerability ([CVE-2026-143945](https://nodejs.org/en/blog/vulnerability/december-2026-json-parse-vulnerability)). Node 24 is not affected.
+- `certal status` without `--agent` shows the Node version of the running server and gives the same warning about it. An MCP client can start the server on another Node than the one in your terminal.
+- CI checks the published pair of Stopbar 1.6.1 and Certal 0.6.3 on Windows and Ubuntu.
+- The limit of the Windows signature check has a test. The three trials on fresh Windows runners report the time of the check separately.
+
+### Upgrade
+
+The database and the manifest stay the same. On Node 26 before 26.15.1, upgrade Node and restart the server. The warnings do not change an exit code or a reply to an agent. A script that reads the `server` line of `certal status` should allow for `running on Node v…`. The version appears after the server restarts on 0.6.4.
+
 ## 0.6.3
 
 - The signature check of the Windows interpreter no longer uses up the deadline of the command that waits for it. The check has its own limit of 30 seconds. The deadline of the command starts after it. Before, a slow first check on a busy machine ended a valid command as a timeout, and a witness stage as `UNKNOWN`.
@@ -15,7 +26,6 @@ No action is needed. On Windows the first command of a server can take up to 30 
 ## 0.6.2
 
 Tagged but not published to npm. Use 0.6.3.
-
 
 - An unexpected failure no longer returns its message to the caller. MCP requests, the HTTP transport and the operator endpoint answer `internal error (ref …)`. The detail goes to stderr of the server under the same reference. Refusals keep their reason codes.
 - The HTTP transport answers 500 when a reply cannot be serialized. Before, the request got no complete answer.
