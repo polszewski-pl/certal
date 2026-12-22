@@ -1,4 +1,4 @@
-import { selectPython, type TrustStage, worker as PYTHON_JOB } from './windows-python.ts';
+import { selectPython, TRUST_LIMIT_MS, type TrustStage, worker as PYTHON_JOB } from './windows-python.ts';
 import { spawn } from 'node:child_process';
 import { lstat } from 'node:fs/promises';
 import { Socket } from 'node:net';
@@ -21,6 +21,8 @@ export interface CommandResult {
   readonly exitCode: number | null;
   readonly timedOut: boolean;
   readonly wallMs: number;
+  /** Windows: the part of `wallMs` that went to the check of the interpreter. The deadline does not include it. */
+  readonly checkMs?: number;
   readonly stdout: string;
   readonly stdoutTruncated?: boolean;
   readonly stderr: string;
@@ -142,34 +144,40 @@ function killGroup(child: ChildProcess): void {
  * the output pipes.
  *
  * POSIX commands lead process groups. Windows commands exclusively occupy a Job Object until the tree is gone.
+ * On Windows the limit starts after the check of the interpreter, which has its own limit. No command runs before
+ * the check succeeds.
  */
 export async function runCommand(command: Command, input: unknown, cwd: string, timeoutMs: number, signal?: AbortSignal, options?: { timings?: boolean }): Promise<CommandResult> {
   if (signal?.aborted) return { exitCode: null, timedOut: false, wallMs: 0, stdout: '', stderr: '' };
   const started = performance.now();
   const job = process.platform === 'win32';
   let trust: WindowsTimings | undefined;
-  const unavailableResult = (stderr: string): CommandResult => {
-    const elapsed = performance.now() - started;
-    return { exitCode: null, timedOut: !signal?.aborted && elapsed >= timeoutMs, wallMs: Math.round(elapsed), stdout: '', stderr,
-      ...(trust ? { windowsTimings: trust } : {}) };
-  };
+  let checkMs = 0;
+  /** The time that counts against the deadline of the command. */
+  const spent = () => performance.now() - started - checkMs;
+  const times = () => ({ wallMs: Math.round(performance.now() - started), ...(checkMs >= 1 ? { checkMs: Math.round(checkMs) } : {}) });
+  const unavailableResult = (stderr: string): CommandResult => ({
+    exitCode: null, timedOut: !signal?.aborted && (checkMs >= TRUST_LIMIT_MS || spent() >= timeoutMs), ...times(), stdout: '', stderr,
+    ...(trust ? { windowsTimings: trust } : {}),
+  });
   if (job && (/\.(cmd|bat)[ .]*$/i.test(command[0] as string) || command[0]?.includes('"'))) {
     return unavailableResult('Windows batch command refused');
   }
   if (job && timeoutMs <= 0) return unavailableResult('');
   let trustStage: TrustStage = 'selection';
-  const selection = job ? await selectPython(cwd, timeoutMs, signal,
+  const selection = job ? await selectPython(cwd, TRUST_LIMIT_MS, signal,
     options?.timings ? stage => { trustStage = stage; } : undefined) : undefined;
-  if (job && options?.timings) trust = { trustMs: Math.round(performance.now() - started), trustStage };
+  if (job) checkMs = performance.now() - started;
+  if (job && options?.timings) trust = { trustMs: Math.round(checkMs), trustStage };
   if (selection && 'error' in selection) return unavailableResult(selection.error);
   const launcher = selection?.launcher ?? (command[0] as string);
-  if (job && (signal?.aborted || performance.now() - started >= timeoutMs)) return unavailableResult('');
+  if (job && (signal?.aborted || spent() >= timeoutMs)) return unavailableResult('');
   if (job && !idle) {
-    const missing = await absent(command[0] as string, cwd, launcher, timeoutMs - (performance.now() - started));
-    const elapsed = performance.now() - started;
-    if (missing || signal?.aborted || elapsed >= timeoutMs) {
-      return { exitCode: null, timedOut: !signal?.aborted && elapsed >= timeoutMs, wallMs: Math.round(elapsed), stdout: '', stderr: '',
-        ...(options?.timings ? { windowsTimings: { ...trust, lookupMs: Math.round(elapsed) } } : {}) };
+    const missing = await absent(command[0] as string, cwd, launcher, timeoutMs - spent());
+    const used = spent();
+    if (missing || signal?.aborted || used >= timeoutMs) {
+      return { exitCode: null, timedOut: !signal?.aborted && used >= timeoutMs, ...times(), stdout: '', stderr: '',
+        ...(options?.timings ? { windowsTimings: { ...trust, lookupMs: Math.round(used) } } : {}) };
     }
   }
   return new Promise((resolve) => {
@@ -210,7 +218,7 @@ export async function runCommand(command: Command, input: unknown, cwd: string, 
       child.off('exit', onExit);
       child.off('close', onClose);
       const failed = timedOut || signal?.aborted || (job && exitCode === 250);
-      resolve({ exitCode: failed ? null : exitCode, timedOut, wallMs: Math.round(performance.now() - started), stdout,
+      resolve({ exitCode: failed ? null : exitCode, timedOut, ...times(), stdout,
         ...(trace ? extractTimings(stderr, trace, readyMs, !!worker, trust) : { stderr: stderr.slice(0, OUTPUT_LIMIT) }),
         ...(stdoutBytes > OUTPUT_LIMIT ? { stdoutTruncated: true } : {}) });
     };
@@ -227,8 +235,7 @@ export async function runCommand(command: Command, input: unknown, cwd: string, 
     } catch (error) {
       // Application control may deny CreateProcess synchronously, before a child exists.
       if (!job || !(error instanceof Error)) throw error;
-      const elapsed = performance.now() - started;
-      resolve({ exitCode: null, timedOut: elapsed >= timeoutMs, wallMs: Math.round(elapsed), stdout: '', stderr: unavailable(error) });
+      resolve({ exitCode: null, timedOut: spent() >= timeoutMs, ...times(), stdout: '', stderr: unavailable(error) });
       return;
     }
     if (!worker) child.stdin.on('error', () => {});
@@ -253,7 +260,7 @@ export async function runCommand(command: Command, input: unknown, cwd: string, 
     const timer = setTimeout(() => {
       timedOut = true;
       cancel();
-    }, Math.max(1, job ? timeoutMs - (performance.now() - started) : timeoutMs));
+    }, Math.max(1, job ? timeoutMs - spent() : timeoutMs));
     signal?.addEventListener('abort', cancel, { once: true });
     // Each pipe has its own end marker. Retain the tail separately so a noisy
     // command cannot hide framing beyond the output limit or merge two results.
@@ -329,7 +336,7 @@ export async function runCommand(command: Command, input: unknown, cwd: string, 
     child.on('exit', onExit);
     child.on('close', onClose);
     if (!job) child.stdin.end(body);
-    else if (performance.now() - started >= timeoutMs || signal?.aborted) {
+    else if (spent() >= timeoutMs || signal?.aborted) {
       // spawn itself may block. Do not send a command once its budget has elapsed.
       timedOut = !signal?.aborted;
       cancel();
@@ -471,6 +478,7 @@ export class CommandWitness {
       return { verifyId: ctx.verifyId, stage: ctx.stage, verdict: needsNearMiss ? 'FAIL' : 'PASS', cpuMs: 0, nearMissPassed: false };
     }
     const budget = Math.min(cfg.budgetCpuMs, ctx.budgetCpuMs);
+    const charge = (run: CommandResult) => run.wallMs - (run.checkMs ?? 0);
     if (budget <= 0) return unknown;
     const applicability = applicabilityOf(ctx, cfg, paths);
     const input = (phase: Phase, remaining: number) => {
@@ -480,7 +488,7 @@ export class CommandWitness {
     const main = await runCommand(cfg.command, input('main', budget), this.cwd, budget, signal);
     const checked = checkResult(main, ctx, 'main', applicability, json);
     let verdict = checked.verdict;
-    let spent = Math.min(main.wallMs, budget);
+    let spent = Math.min(charge(main), budget);
     let probeEvidenceDigest: string | undefined;
     let nearMissPassed = false;
     if (verdict === 'PASS' && needsNearMiss) {
@@ -490,7 +498,7 @@ export class CommandWitness {
         probeEvidenceDigest = validated.digest;
         verdict = validated.verdict;
         nearMissPassed = verdict === 'PASS';
-        spent = Math.min(budget, spent + probe.wallMs);
+        spent = Math.min(budget, spent + charge(probe));
       } else {
         verdict = cfg.nearMissProbeCommand === undefined ? 'FAIL' : 'UNKNOWN';
       }

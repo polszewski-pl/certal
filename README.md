@@ -30,7 +30,7 @@ Use Node.js 24 or newer and Bash or Git Bash. Stop if a setup step fails. This e
 ```bash
 work=$(mktemp -d) && mkdir "$work/certal-demo" && cd "$work/certal-demo"
 npm init -y
-npm install certal@0.6.2
+npm install certal@0.6.3
 ```
 
 The receiver reserves seat 7 and drops the reply. You should see **one delivery and one lookup**.
