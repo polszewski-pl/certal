@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.7.0 (unreleased)
+
+- A new [reference MCP client](tools/examples/mcp-consumer/README.md) finalizes a batch once, recovers a lost reply by status and confirms a delivery only from a complete receipt for the same batch.
+
 ## 0.6.5
 
 - Certal sends the effects of a batch in the order of its operations. Earlier releases sorted them by an internal hash, so the second effect could leave first.
