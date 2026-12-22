@@ -20,6 +20,10 @@ The CLI, SDK and MCP host use the same selection logic. Set `CERTAL_WINDOWS_PYTH
 
 Certal ignores PATH for interpreter selection. Do not source the host environment from a project or manifest. Protect the whole Python installation, its standard library and the Certal package. The trust check covers the interpreter, its runtime DLL and the packaged worker script. It does not authenticate every library in the installation.
 
+`certal doctor` warns on stderr before probing a per-user or custom Python installation. A successful `Windows Job Object: OK` confirms process management only. A program running as the same user may be able to replace files under `%LOCALAPPDATA%`, including the standard library. The location check cannot establish Windows ACLs or the rights of a different agent account.
+
+For a protected host, have an administrator install signed PSF CPython 3.14 for all users, for example under `%ProgramFiles%\Python314`. Use an unprivileged agent account. Verify that it cannot write, rename or replace the installation or any of its parents, libraries or DLLs. Set `CERTAL_WINDOWS_PYTHON` to the absolute path of that `python.exe` in the trusted host environment. Check permissions before running the probe. The warning does not disable a per-user installation or relax any signature checks.
+
 Run this check from the project directory after installing Certal. It exercises a fixed local command without reading a project manifest.
 
 ```powershell

@@ -1,6 +1,8 @@
 # A Stopbar receipt as a Certal witness
 
-This example uses Stopbar 1.4 and Certal 0.5. The packages remain independent. A project can use either one alone.
+The published pair is **Stopbar 1.5.2** and **Certal 0.6.1**. The packages remain independent. Stopbar reports whether the build and full test suite passed on the current checkout. Certal can record a review of that exact snapshot without sending an external effect.
+
+[CI](../.github/workflows/ci.yml) checks the released pair and the current Certal build against the same published Stopbar on Windows and Ubuntu. The [pair test](../tools/check-stopbar-pair.mjs) verifies package hashes, runs both gates in a temporary Git repository, finalizes a review and recovers its receipt after restart. It then rejects an unrelated hash and an edit made after the last test. The original batch remains the only committed review.
 
 ## Evidence v1
 
@@ -19,7 +21,7 @@ Treat the tool name and version as part of the contract. A digest identifies evi
 
 ## Running a check
 
-Install both CLIs locally. Start Certal at the root of the Stopbar checkout. Configure the witness before running the build and test gates. Keep both tools' runtime directories and any report files outside the measured tree or ignored by Git. Merge these declarations into the manifest for a dedicated review tool.
+Install both CLIs locally. Start Certal at the root of the Stopbar checkout. Configure the witness before running the build and test gates. Keep runtime state and reports outside the measured tree or ignored by Git. In particular, if Certal stores state under `.certal/`, ignore that directory before the first gate. Otherwise opening Certal can change the snapshot. Merge these declarations into the manifest for a dedicated review tool.
 
 ```json
 {
@@ -45,3 +47,20 @@ Install both CLIs locally. Start Certal at the root of the Stopbar checkout. Con
 The log records the structured stage result in the witness operation ID after the stage name as `v1:<applicability>:<digest>:<probe-digest>`. A dash means no digest was supplied. The external report digest covers the exact CLI output. Replay uses the logged verdict. It never reruns Stopbar.
 
 This example measures an existing checkout. It neither writes files nor authorizes a later commit on a different tree. Keep the Git hooks installed. A deployment must check its own target revision at the time of application.
+
+## Reproduce the pair check offline
+
+From a trusted Certal source checkout with its locked development dependencies, place these unmodified npm archives in one directory. Keep it outside the checkout.
+
+- [stopbar-1.5.2.tgz](https://registry.npmjs.org/stopbar/-/stopbar-1.5.2.tgz)
+- [certal-0.6.1.tgz](https://registry.npmjs.org/certal/-/certal-0.6.1.tgz)
+- [gdp-wired-0.60.0.tgz](https://registry.npmjs.org/gdp-wired/-/gdp-wired-0.60.0.tgz)
+
+Set `CERTAL_PAIR_ARCHIVES` to that directory. Use a current Node 24 patch, Git and tar. On Windows, select a trusted CPython 3.14 installation as described in [witness processes](witness-processes.md).
+
+```sh
+npm run build
+node --test tools/check-stopbar-pair.mjs
+```
+
+The check compares each archive with its pinned SHA-256 before extraction and runs no package install scripts. Expect both tests to pass. The test disables the autonomy ladder only in its disposable review fixture, which has no external effect. Keep normal approvals in your own project.
