@@ -6,6 +6,7 @@ import { createKeyringSignatureVerifier } from '../kernel/index.ts';
 import type { CompensationPolicy, UndoReport, WitnessStage } from '../kernel/index.ts';
 import { SQLiteStore, replayFromStore } from '../runtime/index.ts';
 import { runCommand, witnessInput } from '../adapters/commands.ts';
+import { pythonLocationNotice } from '../adapters/windows-python.ts';
 import { MANIFEST_FILE, ManifestError, changedSections, manifestFingerprint } from '../adapters/manifest.ts';
 import { agentTokenDir, ensureOperatorKey, loadOperatorKey, operatorKeyPath, signApprovalToken, signOperatorCommand } from '../adapters/operator-auth.ts';
 import { CertalHost, DB_FILE, projectManifest as loadManifest, readManifestPin, readRuntimeInfo, readStatus, withProjectState, readStoredOperatorKeys, writeManifestPin } from '../mcp/host.ts';
@@ -482,6 +483,10 @@ export async function main(argv: readonly string[]): Promise<number> {
     if (parsed.flags.help === true || parsed.command === '' || parsed.command === 'help') { out.line(HELP); return 0; }
     switch (parsed.command) {
       case 'doctor': {
+        if (process.platform === 'win32') {
+          const notice = pythonLocationNotice();
+          if (notice) process.stderr.write(notice + '\n');
+        }
         const label = process.platform === 'win32' ? 'Windows Job Object' : 'POSIX process group';
         const check = await runCommand([process.execPath, '-e', "process.stdout.write('ready')"], {}, os.tmpdir(), 5000);
         if (check.exitCode !== 0 || check.stdout !== 'ready') {

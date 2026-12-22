@@ -38,6 +38,22 @@ test('doctor verifies a real command without a project manifest', () => {
 });
 
 if (process.platform === 'win32') {
+  test('doctor distinguishes a per-user Python installation from a successful job check', async () => {
+    const selected = await selectPython(os.tmpdir(), 5000);
+    assert.ok('launcher' in selected);
+    const result = spawnSync(process.execPath, [cli, 'doctor'], {
+      cwd: os.tmpdir(), encoding: 'utf8', timeout: 15000,
+      env: { ...process.env, CERTAL_WINDOWS_PYTHON: selected.launcher, LOCALAPPDATA: path.dirname(selected.launcher) },
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout.trim(), 'Windows Job Object: OK');
+    assert.match(result.stderr, /WARNING.*per-user/i);
+    assert.match(result.stderr, /standard library/i);
+    assert.match(result.stderr, /%ProgramFiles%\\Python314\\python\.exe/);
+    assert.match(result.stderr, /CERTAL_WINDOWS_PYTHON/);
+    assert.equal(result.stderr.toLowerCase().includes(selected.launcher.toLowerCase()), false);
+  });
+
   test('untrusted or missing Python cannot start a witness, even if a trusted worker is idle', async (t) => {
     // A temp path alias would be rejected before the signature checks under test.
     const dir = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'certal-python-'));

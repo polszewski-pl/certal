@@ -52,6 +52,20 @@ jobs:
         run: node --test --test-concurrency=1 "core/tests/*.test.ts"
       - run: npm run test:mutations
       - run: npm run build
+      - name: Check the published Stopbar and Certal pair and this build
+        shell: pwsh
+        env:
+          CERTAL_PAIR_ARCHIVES: ${{ runner.temp }}/certal-pair
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Path $env:CERTAL_PAIR_ARCHIVES | Out-Null
+          foreach ($file in 'stopbar/-/stopbar-1.5.2.tgz', 'certal/-/certal-0.6.1.tgz', 'gdp-wired/-/gdp-wired-0.60.0.tgz') {
+            $out = Join-Path $env:CERTAL_PAIR_ARCHIVES (Split-Path -Leaf $file)
+            Invoke-WebRequest "https://registry.npmjs.org/$file" -OutFile $out -TimeoutSec 60 -MaximumRetryCount 2
+          }
+          # The test checks pinned bytes before extraction. No install scripts run.
+          node --test tools/check-stopbar-pair.mjs
+          exit $LASTEXITCODE
       - name: Exercise packaged Python worker
         if: runner.os == 'Windows'
         shell: pwsh

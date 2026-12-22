@@ -30,6 +30,25 @@ function locate(): string | undefined {
   ].find((file): file is string => !!file && absolute(file) && fs.existsSync(file));
 }
 
+/** Advisory only. A path can indicate risk, never prove the agent lacks write access.
+ * The launcher check below remains authoritative for signatures and worker selection. */
+export function pythonLocationNotice(): string | undefined {
+  const file = locate();
+  if (!file || !absolute(file)) return;
+  const inside = (parent: string | undefined) => {
+    if (!parent || !absolute(parent)) return false;
+    const rel = path.win32.relative(parent, file);
+    return !path.win32.isAbsolute(rel) && rel !== '..' && !rel.startsWith('..\\');
+  };
+  const personal = [process.env.LOCALAPPDATA, process.env.USERPROFILE, userInfo().homedir].some(inside);
+  const location = personal ? 'WARNING: per-user Python may be writable by the agent.'
+    : inside(process.env.ProgramFiles) ? 'NOTE: verify Python directory permissions for the agent account.'
+    : 'WARNING: custom Python location may be writable by the agent.';
+  return location + ' Signatures do not cover the standard library. Directory ACLs were not checked.' +
+    ' Use a PSF CPython 3.14 installation for all users, deny the agent write access to the whole installation,' +
+    ' and set CERTAL_WINDOWS_PYTHON to the protected interpreter (for example %ProgramFiles%\\Python314\\python.exe).';
+}
+
 const trustScript = [
   "$ErrorActionPreference = 'Stop'",
   "[Console]::Write('S')",
