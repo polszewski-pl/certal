@@ -414,7 +414,8 @@ export class EmbeddedToolSdk {
       {
         getState: () => this.runtime.getState(),
         getNowMs: () => this.runtime.getNowMs(),
-        dispatch: (env) => this.runtime.dispatch(env),
+        // A human event may overtake this one in the queue. The runtime then moves its time forward.
+        dispatch: (env) => this.runtime.dispatch(env, true),
       },
       { blobStore: runtime.getStore(), ...opts.outbox },
     );
@@ -444,8 +445,14 @@ export class EmbeddedToolSdk {
   }
 
   private async drainOutbox(): Promise<void> {
-    for (let guard = 0; guard < 10; guard += 1) {
+    // Each effect may need a round of its own and one more for every lookup.
+    const { effects, policy } = this.runtime.getState();
+    const rounds = 10 + effects.length * (policy.maxReconcileAttempts + 1);
+    let idle = 0;
+    for (let round = 0; round < rounds && idle < 10; round += 1) {
+      const { serverSeq } = this.runtime.getState();
       const count = await this.outbox.processOnce();
+      idle = this.runtime.getState().serverSeq === serverSeq ? idle + 1 : 0;
       const due = this.runtime.getStore().nextActionAt?.();
       if (due == null) {
         if (count === 0) break;
@@ -453,7 +460,8 @@ export class EmbeddedToolSdk {
       }
       const now = this.runtime.getNowMs();
       if (due > now) {
-        await new Promise((resolve) => setTimeout(resolve, Math.min(5000, due - now)));
+        // A timer may fire just before the clock shows its time, and that must not look like a frozen clock.
+        await new Promise((resolve) => setTimeout(resolve, Math.min(5000, due - now + 1)));
         // A caller may own a frozen simulation clock. Never spin on it.
         if (this.runtime.getNowMs() <= now) break;
       }

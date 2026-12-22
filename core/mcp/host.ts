@@ -355,7 +355,7 @@ export class CertalHost {
     this.outbox = new OutboxWorker(
       runtime.getStore(),
       new CommandTransport(manifest.tools, manifest.baseDir),
-      { getState: () => runtime.getState(), getNowMs: () => runtime.getNowMs(), dispatch: (env) => runtime.dispatch(env) },
+      { getState: () => runtime.getState(), getNowMs: () => runtime.getNowMs(), dispatch: (env) => runtime.dispatch(env, true) },
       { blobStore: runtime.getStore(), preflightCheck: createCommandPreflight(manifest.tools, manifest.baseDir) },
     );
     const keys = manifest.operator?.publicKeys ?? {};

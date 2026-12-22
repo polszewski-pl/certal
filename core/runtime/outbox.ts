@@ -1,5 +1,5 @@
 import { computeScopeHash, jcs } from '../kernel/index.ts';
-import type { AuthContext, Decision, EventEnvelope, KernelState } from '../kernel/index.ts';
+import type { AuthContext, Decision, EffectStatus, EventEnvelope, KernelState } from '../kernel/index.ts';
 import { hydrateBlobValueStrict, isBlobPointer } from './dp1.ts';
 import type { BlobStore, OutboxRecord, OutboxStore } from './store.ts';
 
@@ -37,6 +37,9 @@ export interface OutboxWorkerOptions {
   readonly blobStore?: BlobStore;
 }
 
+/** A delivery in one of these states may still be applied. */
+const UNSETTLED: ReadonlySet<EffectStatus> = new Set(['INTENT', 'IN_FLIGHT', 'UNKNOWN']);
+
 function isBlobStore(candidate: unknown): candidate is BlobStore {
   return (
     typeof candidate === 'object' &&
@@ -49,6 +52,7 @@ function isBlobStore(candidate: unknown): candidate is BlobStore {
  * Outbox worker. It provides:
  * - an atomic update of outbox_intents inside commitStep once the kernel accepts an EffectTransition,
  * - full recovery of IN_FLIGHT records after a restart, including a crash before IN_FLIGHT reached the log,
+ * - delivery in the order of the operations of a batch, with a stop after the first effect that was not applied,
  * - checks of approval expiry, scopeHash freshness and preflightCheck before sending,
  * - resolution of offloaded __certalBlobRef fields from the BlobStore before deliver/compensate,
  * - a strict UNKNOWN -> Reconcile path that keeps the effectKind ('Deliver' | 'Compensate').
@@ -120,6 +124,39 @@ export class OutboxWorker {
     return Math.min(this.baseBackoffMs * 2 ** exp, this.maxBackoffMs);
   }
 
+  /** The kernel state lists effects in the order of commits and operations. The stores do not know that order. */
+  private inBatchOrder(items: readonly OutboxRecord[]): readonly OutboxRecord[] {
+    const { effects } = this.sink.getState();
+    const position = new Map(effects.map((effect, index) => [effect.effectId, index]));
+    const of = (item: OutboxRecord): number => position.get(item.effectId) ?? effects.length;
+    return [...items].sort((a, b) => of(a) - of(b));
+  }
+
+  /**
+   * An effect is sent only when every effect before it in its batch was applied. A failure stops the whole
+   * batch, because releases before 0.6.5 could record one for a later effect first.
+   */
+  private batchOrder(item: OutboxRecord): { readonly kind: 'SEND' | 'STOP' } | { readonly kind: 'WAIT'; readonly effectId: string } {
+    const { batches, effects } = this.sink.getState();
+    const ids = batches.find((batch) => batch.effectIds.includes(item.effectId))?.effectIds ?? [];
+    const open = effects.filter((effect) => ids.includes(effect.effectId) && effect.status !== 'APPLIED');
+    if (open.some((effect) => !UNSETTLED.has(effect.status))) return { kind: 'STOP' };
+    const earlier = open.find((effect) => ids.indexOf(effect.effectId) < ids.indexOf(item.effectId));
+    return earlier ? { kind: 'WAIT', effectId: earlier.effectId } : { kind: 'SEND' };
+  }
+
+  /** The reason why an effect must not be sent at this moment. */
+  private staleReason(item: OutboxRecord, nowMs: number): string | null {
+    if (item.approvalExpiresAtMs !== null && nowMs > item.approvalExpiresAtMs) return 'APPROVAL_EXPIRED_BEFORE_SEND';
+    if (item.scopeHash === null) return null;
+    const liveScopeHash = computeScopeHash(this.sink.getState(), item.scopeId, item.classId, nowMs);
+    return liveScopeHash === item.scopeHash ? null : 'SCOPE_STALE_BEFORE_SEND';
+  }
+
+  private isHalted(): boolean {
+    return this.sink.getState().taskStatus === 'HALTED';
+  }
+
   /**
    * On startup after a crash, switches orphaned IN_FLIGHT records to UNKNOWN
    * and reconciles the kernel state, including a crash before IN_FLIGHT reached the log.
@@ -158,40 +195,39 @@ export class OutboxWorker {
    */
   async processOnce(): Promise<number> {
     const nowMs = this.sink.getNowMs();
-    const items = this.store.listActionable(nowMs);
+    const items = this.inBatchOrder(this.store.listActionable(nowMs));
     let processed = 0;
 
     for (const item of items) {
-      const currentNow = this.sink.getNowMs();
+      let currentNow = this.sink.getNowMs();
 
       // Checks before the first send: approval expiry, scopeHash freshness and the optional domain preflight
       if (item.status === 'INTENT' && item.effectKind === 'Deliver') {
-        let abortReason: string | null = null;
-        if (item.approvalExpiresAtMs !== null && currentNow > item.approvalExpiresAtMs) {
-          abortReason = 'APPROVAL_EXPIRED_BEFORE_SEND';
-        } else if (item.scopeHash !== null) {
-          const liveScopeHash = computeScopeHash(
-            this.sink.getState(),
-            item.scopeId,
-            item.classId,
-            currentNow,
-          );
-          if (liveScopeHash !== item.scopeHash) {
-            abortReason = 'SCOPE_STALE_BEFORE_SEND';
-          }
+        const order = this.batchOrder(item);
+        if (order.kind === 'WAIT') {
+          // Not an event. Both records wake together, because a halted task gets no later round.
+          const earlier = this.store.getOutboxRecord(order.effectId);
+          const due = earlier && earlier.status !== 'IN_FLIGHT' ? earlier.nextRetryAtMs : currentNow + this.baseBackoffMs;
+          if (due > currentNow) this.store.setNextRetryAt(item.effectId, due, currentNow);
+          continue;
         }
+        let abortReason = order.kind === 'STOP' ? 'EARLIER_EFFECT_NOT_APPLIED' : this.staleReason(item, currentNow);
+        // A halted task starts no delivery. The record stays until the operator resets the task.
+        if (abortReason === null && this.isHalted()) continue;
         if (abortReason === null && this.preflightCheck !== undefined) {
           const input = this.hydrateRecordForTransport(item);
           const check = input.ok
             ? await this.preflightCheck(input.record, this.sink.getState(), currentNow)
             : input;
-          if (!check.ok) {
-            abortReason = `PREFLIGHT_REJECTED:${check.reason}`;
-          }
+          // Other events may have run in the meantime, and the kernel refuses an event from the past.
+          currentNow = this.sink.getNowMs();
+          abortReason = check.ok ? this.staleReason(item, currentNow) : `PREFLIGHT_REJECTED:${check.reason}`;
+          if (abortReason === null && this.isHalted()) continue;
         }
         if (abortReason !== null) {
           await this.sink.dispatch({
-            opId: this.deterministicOpId('preflight_abort', item),
+            // Releases before 0.6.5 used the phase `preflight_abort`. A refusal that they logged under it would be repeated for ever.
+            opId: this.deterministicOpId('abort', item),
             nowMs: currentNow,
             auth: this.systemAuth,
             event: {

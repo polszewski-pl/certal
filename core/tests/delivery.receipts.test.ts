@@ -21,7 +21,7 @@ if (phase !== 'check') {
 }
 `;
 
-async function scenario(keys: string[], size = 8, timing?: 'before-restart' | 'after-restart') {
+async function scenario(keys: string[], size = 8, timing?: 'before-restart' | 'after-restart', prepare: (host: CertalHost) => void = () => {}) {
   const cwd = fs.mkdtempSync(path.join(home,'project-'));
   fs.writeFileSync(path.join(cwd,'receiver.mjs'), receiver);
   fs.writeFileSync(path.join(cwd,'certal.json'), JSON.stringify({
@@ -52,6 +52,7 @@ async function scenario(keys: string[], size = 8, timing?: 'before-restart' | 'a
     objectId:`items/${i}`,field:'name',value:'new',effect:{key,payload:{memo:'x'.repeat(size)}}
   }))});
   assert.equal(proposal.decision,'ALLOW',proposal.reason);
+  prepare(host);
   const reply = await gate.finalizeBatch('client',{attemptId});
   const status = async (api=gate) => await api.call('client','certal_status',{batchId:reply.batchId}) as {deliveryStatus?:string; taskStatus:string; effects?:{status:string}[]};
   const settled = async (api=gate) => {
@@ -98,6 +99,56 @@ test('an unresolved delivery never returns done and exposes terminal task status
     assert.equal(s.events().filter(x=>x.startsWith('deliver')).length,1);
   } finally {s.host.close();}
 });
+test('the effects after a delayed one go out in order without another request',async()=>{
+  const s=await scenario(['eventual','next','last']);
+  try {
+    assert.equal((await s.settled()).deliveryStatus,'APPLIED');
+    assert.deepEqual(s.events(),['check:eventual:8','deliver:eventual:8','lookup:eventual:8','check:next:8','deliver:next:8','check:last:8','deliver:last:8']);
+  } finally {s.host.close();}
+});
+
+test('a human event that overtakes a delivery step in the queue does not strand the effect',async()=>{
+  let edits=0;
+  const s=await scenario(['one','two'],8,undefined,({runtime})=>{
+    const dispatch=runtime.dispatch.bind(runtime);
+    runtime.dispatch=(envelope,serverTime)=>{
+      const result=dispatch(envelope,serverTime);
+      if(envelope.event.kind==='EffectTransition'){
+        edits+=1;
+        void dispatch({opId:`human-${edits}`,nowMs:envelope.nowMs+edits,auth:{origin:{kind:'Human',actorId:'operator'},roles:['operator'],authMethod:'session'},
+          event:{kind:'HumanEdit',scopeId:'elsewhere',classId:'item',objectId:`o-${edits}`,field:'name',value:1}});
+      }
+      return result;
+    };
+  });
+  try {
+    assert.equal((await s.settled()).deliveryStatus,'APPLIED');
+    assert.equal(edits,4);
+  } finally {s.host.close();}
+});
+
+test('a halt during a batch holds the next effect until the reset',async()=>{
+  let halted=false;
+  const s=await scenario(['one','two'],8,undefined,(host)=>{
+    const {runtime}=host, dispatch=runtime.dispatch.bind(runtime);
+    runtime.dispatch=async(envelope,serverTime)=>{
+      const result=await dispatch(envelope,serverTime);
+      if(envelope.event.kind==='EffectTransition' && envelope.event.outcome==='APPLIED' && !halted){
+        halted=true;
+        assert.equal((await host.operatorCommand('halt',{scopeId:'items',reason:'stop'})).ok,true);
+      }
+      return result;
+    };
+  });
+  try {
+    assert.deepEqual(s.events(),['check:one:8','deliver:one:8']);
+    assert.equal((await s.status()).taskStatus,'HALTED');
+    assert.equal((await s.host.operatorCommand('reset',{scopeId:'items',reason:'go on'})).ok,true);
+    assert.deepEqual(s.events(),['check:one:8','deliver:one:8','check:two:8','deliver:two:8']);
+    assert.equal((await s.status()).deliveryStatus,'APPLIED');
+  } finally {s.host.close();}
+});
+
 test('a delayed lookup resumes after restart without another request or delivery',async()=>{
   const s=await scenario(['eventual'],8,'after-restart');
   let due: number;
