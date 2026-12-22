@@ -8,6 +8,7 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { test } from 'node:test';
 import { ensureOperatorKey } from '../adapters/operator-auth.ts';
+import { CertalHost } from '../mcp/host.ts';
 import { TOOLS } from '../mcp/server.ts';
 
 const repoRoot = path.resolve(import.meta.dirname, '..', '..');
@@ -402,5 +403,108 @@ test('webhook approval channel: only a token signed by a known operator key over
   } finally {
     server.close();
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+/** The environment of a process that sees `version` as its Node version. */
+function onNode(project: Project, version: string): NodeJS.ProcessEnv {
+  const preload = path.join(project.dir, `node-${version}.cjs`);
+  fs.writeFileSync(preload, `Object.defineProperty(process, 'version', { value: ${JSON.stringify(version)} });\n`);
+  return { ...project.env, NODE_OPTIONS: `--require "${preload.replaceAll('\\', '/')}"` };
+}
+
+test('a server on a vulnerable Node says so at the start, and certal status names the Node of the server', async () => {
+  const project = makeProject();
+  const status = (env: NodeJS.ProcessEnv) => spawnSync(process.execPath, [CLI, 'status', '--cwd', project.dir], { env, encoding: 'utf8' });
+  const runtimeFile = path.join(project.dir, '.certal', 'runtime.json');
+  const server = spawn(process.execPath, [CLI, 'mcp', '--agent-id', 'solo', '--cwd', project.dir], { env: onNode(project, 'v26.15.0') });
+  const log = collectStderr(server);
+  let stdout = '';
+  server.stdout.on('data', (chunk: Buffer) => { stdout += chunk.toString('utf8'); });
+  try {
+    await waitForLine(server, /certal mcp: stdio, agent solo/);
+    assert.match(log.text, /WARNING: Node v26\.15\.0 .*CVE-2026-143945/);
+
+    // The operator runs a fixed version. The answer is still about the server.
+    const seen = status(onNode(project, 'v26.15.1'));
+    assert.equal(seen.status, 0, seen.stderr);
+    assert.match(seen.stdout, /^server {6}running on Node v26\.15\.0, log entries \d+$/m);
+    assert.match(seen.stderr, /WARNING: Node v26\.15\.0 .*CVE-2026-143945/);
+
+    // A file of an older release has no version. A forged one does not reach the terminal.
+    const info = JSON.parse(fs.readFileSync(runtimeFile, 'utf8')) as Record<string, unknown>;
+    for (const node of [undefined, 26, 'v26.15.0\u001b[2J']) {
+      fs.writeFileSync(runtimeFile, JSON.stringify({ ...info, node }));
+      const plain = status(project.env);
+      assert.equal(plain.status, 0, plain.stderr);
+      assert.match(plain.stdout, /^server {6}running, log entries \d+$/m);
+      assert.doesNotMatch(plain.stderr, /WARNING/);
+      assert.equal(`${plain.stdout}${plain.stderr}`.includes('\u001b[2J'), false);
+    }
+
+    // The client closes stdin. The warning changed neither the exit code nor the protocol stream.
+    server.stdin.end();
+    await exited(server);
+    assert.equal(server.exitCode, 0);
+    assert.equal(stdout, '');
+  } finally {
+    server.kill();
+    await exited(server);
+    fs.rmSync(project.dir, { recursive: true, force: true });
+  }
+});
+
+test('a command without a server is not reported as a server on its own Node', async () => {
+  const project = makeProject();
+  const host = await CertalHost.open({ cwd: project.dir, serveOperator: false, watch: false });
+  try {
+    const seen = spawnSync(process.execPath, [CLI, 'status', '--cwd', project.dir], { env: project.env, encoding: 'utf8' });
+    assert.equal(seen.status, 0, seen.stderr);
+    assert.doesNotMatch(seen.stdout, /on Node/);
+  } finally {
+    host.close();
+    fs.rmSync(project.dir, { recursive: true, force: true });
+  }
+});
+
+test('a server that cannot open its project still names a vulnerable Node', () => {
+  const project = makeProject();
+  try {
+    fs.writeFileSync(path.join(project.dir, 'certal.json'), '{');
+    const result = spawnSync(process.execPath, [CLI, 'mcp', '--cwd', project.dir], { env: onNode(project, 'v26.15.0'), encoding: 'utf8', timeout: 20_000 });
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stderr, /WARNING: Node v26\.15\.0 .*CVE-2026-143945/);
+  } finally {
+    fs.rmSync(project.dir, { recursive: true, force: true });
+  }
+});
+
+test('a server on a fixed Node starts without a runtime notice', async () => {
+  const project = makeProject();
+  const server = spawn(process.execPath, [CLI, 'mcp', '--agent-id', 'solo', '--cwd', project.dir], { env: onNode(project, 'v26.15.1') });
+  const log = collectStderr(server);
+  try {
+    await waitForLine(server, /certal mcp: stdio, agent solo/);
+    assert.doesNotMatch(log.text, /WARNING/);
+  } finally {
+    server.kill();
+    await exited(server);
+    fs.rmSync(project.dir, { recursive: true, force: true });
+  }
+});
+
+test('certal doctor reports a vulnerable Node without failing the launch check', () => {
+  const project = makeProject();
+  try {
+    const run = (version: string) => spawnSync(process.execPath, [CLI, 'doctor'], { env: onNode(project, version), cwd: os.tmpdir(), encoding: 'utf8' });
+    const old = run('v26.15.0');
+    assert.equal(old.status, 0, old.stderr);
+    assert.match(old.stdout, /: OK\n$/);
+    assert.match(old.stderr, /WARNING: Node v26\.15\.0 .*CVE-2026-143945/);
+    const fixed = run('v26.15.1');
+    assert.equal(fixed.status, 0, fixed.stderr);
+    assert.doesNotMatch(fixed.stderr, /CVE-2026-143945/);
+  } finally {
+    fs.rmSync(project.dir, { recursive: true, force: true });
   }
 });

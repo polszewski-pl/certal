@@ -167,7 +167,7 @@ These parts turn a declared setup into a running runtime. They decide nothing ab
 | 5 | Run a declared command as a witness stage or as a step of an effect, inside a time limit | `adapters/commands.ts` |
 | 6 | Own one state directory and connect the log, the outbox, the watcher and the operator endpoint | `mcp/host.ts` |
 | 7 | Give an agent five tools over stdio and HTTP | `mcp/server.ts` |
-| 8 | Give the operator one command for every operator action, and show what a declared command would read | `cli/main.ts` |
+| 8 | Give the operator one command for every operator action, and show what a declared command would read | `cli/main.ts`, `cli/node-notice.ts` |
 
 | FR \ DP | operator-auth | approval-channel | file-watcher | manifest | commands | host | server | main |
 |---|---|---|---|---|---|---|---|---|

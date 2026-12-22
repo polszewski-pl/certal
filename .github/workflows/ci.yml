@@ -59,7 +59,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory -Path $env:CERTAL_PAIR_ARCHIVES | Out-Null
-          foreach ($file in 'stopbar/-/stopbar-1.5.2.tgz', 'certal/-/certal-0.6.1.tgz', 'gdp-wired/-/gdp-wired-0.60.0.tgz') {
+          foreach ($file in 'stopbar/-/stopbar-1.6.1.tgz', 'certal/-/certal-0.6.3.tgz', 'gdp-wired/-/gdp-wired-0.60.0.tgz') {
             $out = Join-Path $env:CERTAL_PAIR_ARCHIVES (Split-Path -Leaf $file)
             Invoke-WebRequest "https://registry.npmjs.org/$file" -OutFile $out -TimeoutSec 60 -MaximumRetryCount 2
           }
@@ -97,6 +97,8 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ matrix.node }}
+          # The runner image can hold a Node 26 release without the December 2026 security fix.
+          check-latest: true
           cache: npm
       - run: node tools/check-sqlite.mjs
       - run: npm ci

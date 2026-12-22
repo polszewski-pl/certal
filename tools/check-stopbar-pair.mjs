@@ -16,8 +16,8 @@ const root = fs.mkdtempSync(path.join(os.tmpdir(), 'certal-pair-'));
 after(() => fs.promises.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
 
 const pins = [
-  ['stopbar', '1.5.2', '37836d23f7122cb9e5d8d9b5917d555eae59353a84c561dd1d84f918abc1f164'],
-  ['certal', '0.6.1', 'e127ec6a7bedbcbba60c7102e21d21256c1adb86496c5dab3dd0109ad00820c7'],
+  ['stopbar', '1.6.1', '64e986111ea68a5c4f31fff48deca25843c08905bc365b1602e6e8aaa24fbd37'],
+  ['certal', '0.6.3', '4d3bbcf9d42017f55e299e01da3b39e3c83f00405de25db95e97f23bf71de0a4'],
   ['gdp-wired', '0.60.0', 'ec5998c2d56bb1d203b35412aa607b9567dc7fcd55760c5091323127b6960ef8'],
 ];
 const modules = path.join(root, 'node_modules');
@@ -26,7 +26,7 @@ const versionOf = dir => JSON.parse(read(path.join(dir, 'package.json'))).versio
 const candidate = versionOf(checkout);
 const docs = read(path.join(checkout, 'docs/stopbar.md'));
 before(() => {
-  assert.ok(docs.includes('Stopbar 1.5.2') && docs.includes('Certal 0.6.1'));
+  assert.ok(docs.includes('Stopbar 1.6.1') && docs.includes('Certal 0.6.3'));
   assert.ok(process.env.CERTAL_PAIR_ARCHIVES, 'Set CERTAL_PAIR_ARCHIVES to the directory containing the three npm tarballs.');
   for (const [name, version, digest] of pins) {
     const file = `${name}-${version}.tgz`;
@@ -46,10 +46,10 @@ process.env.GIT_CONFIG_NOSYSTEM = '1';
 process.env.GIT_CONFIG_GLOBAL = path.join(root, 'empty.gitconfig');
 
 for (const [label, certal, version] of [
-  ['published', path.join(modules, 'certal'), '0.6.1'],
+  ['published', path.join(modules, 'certal'), '0.6.3'],
   ['candidate', checkout, candidate],
 ]) {
-  test(`Stopbar 1.5.2 and ${label} Certal ${version}: commit a fresh review and refuse stale evidence`, async () => {
+  test(`Stopbar 1.6.1 and ${label} Certal ${version}: commit a fresh review and refuse stale evidence`, async () => {
     const cwd = path.join(root, label);
     fs.mkdirSync(cwd);
     process.env.CERTAL_HOME = path.join(root, label + '-home');
@@ -82,7 +82,7 @@ for (const [label, certal, version] of [
     const fresh = attest();
     const report = JSON.parse(fresh);
     const hash = report.evidence.inputHash;
-    assert.equal(report.evidence.toolVersion, '1.5.2');
+    assert.equal(report.evidence.toolVersion, '1.6.1');
     assert.equal(report.evidence.outcome, 'PASS');
     assert.equal(report.evidence.decision, 'ALLOW');
     assert.match(hash, /^[a-f0-9]{64}$/);

@@ -118,7 +118,7 @@ const MODULE_MATRICES = {
   },
   'operator-auth | approval-channel | file-watcher | manifest | commands | host | server | main': {
     'operator-auth': ['adapters/operator-auth'], 'approval-channel': ['adapters/approval-channel'], 'file-watcher': ['adapters/file-watcher'],
-    manifest: ['adapters/manifest'], commands: ['adapters/commands', 'adapters/windows-python'], host: ['mcp/host'], server: ['mcp/server'], main: ['cli/main'],
+    manifest: ['adapters/manifest'], commands: ['adapters/commands', 'adapters/windows-python'], host: ['mcp/host'], server: ['mcp/server'], main: ['cli/main', 'cli/node-notice'],
   },
 };
 const DECLARED = /^export\s+(?:declare\s+)?(?:async\s+)?(?:function|class|const|let|interface|type|enum)\s+(\w+)/gm;

@@ -63,6 +63,7 @@ The kernel takes time from `envelope.nowMs` and reaches storage only through `De
 | [mcp/host.ts](mcp/host.ts) | `CertalHost`: manifest, SQLite log, runtime, outbox, checkpoints, the signed operator endpoint, status |
 | [mcp/server.ts](mcp/server.ts) | `McpGateway` with the five agent tools, JSON-RPC, stdio and HTTP transports. `checkAgentOps` and `toStateOps`: the check and the mapping of proposed operations, shared with the dry run of the command line. |
 | [cli/main.ts](cli/main.ts) | `init`, `mcp`, `status`, `approve`, `undo`, `halt`, `reset`, `resume`, `unpin`, `stop`, `accept-manifest`, `verify --offline`, `witness-input` (a dry run of the stdin document of a witness command), and the `--agent` output |
+| [cli/node-notice.ts](cli/node-notice.ts) | The warning about Node 26 before 26.15.1, shown by `mcp`, `status` and `doctor` |
 
 ## Tests
 

@@ -37,6 +37,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (-not (Select-String -Quiet -LiteralPath first-launch.txt -SimpleMatch 'initial command:')) { throw 'No initial command timing recorded' }
           if (-not (Select-String -Quiet -LiteralPath first-launch.txt -Pattern 'initial command: .*"trustMs":\d+.*"trustStage":"verified"')) { throw 'Missing cold signature verification timing' }
+          $line = Select-String -LiteralPath first-launch.txt -Pattern 'initial command: (\d+) ms.*"trustMs":(\d+)' | Select-Object -First 1
+          $groups = $line.Matches[0].Groups
+          $check = [int]$groups[2].Value
+          "Trial ${{ matrix.trial }}: signature check $check ms, worker start and command $([int]$groups[1].Value - $check) ms" | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
       - name: Run the complete Windows suite sequentially
         if: "!cancelled() && steps.install.outcome == 'success'"
         shell: pwsh

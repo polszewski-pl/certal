@@ -60,7 +60,7 @@ The following examples assume that all changes go through Certal and its configu
 
 ## Quick start
 
-Requires Node.js 24 or newer. On Windows see [witness processes](witness-processes.md).
+Requires Node.js 24 or newer. On Node 26 use 26.15.1 or later. On Windows see [witness processes](witness-processes.md).
 
 ```bash
 npm install certal
@@ -150,7 +150,7 @@ certal init --preset sdk          # certal.json, the operator key, .mcp.json, .g
 certal mcp                        # MCP server over stdio, one agent
 certal mcp --transport http --agents alice,bob        # several agents, one bearer token each
 certal status --agent --agent-id builder --attempt <id> --input-hash <hash>
-certal status                     # scope epochs, leases, autonomy tiers, pins, pending approvals
+certal status                     # the server and its Node version, scope epochs, leases, autonomy tiers, pins, pending approvals
 certal approve <attemptId> --ttl 300s
 certal undo <batchId> --policy abort|all-reverted|force
 certal halt <scopeId> --reason "..."
