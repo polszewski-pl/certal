@@ -83,6 +83,9 @@ function identity(file: string): string {
   return [file, stat.dev, stat.ino, stat.size, stat.ctimeNs, stat.mtimeNs].join('|');
 }
 
+/** The limit of one signature check. It is separate from the deadline of the command that waits for the check. */
+export const TRUST_LIMIT_MS = 30_000;
+
 const verify = promisify(execFile);
 let verified: string | undefined;
 

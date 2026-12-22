@@ -1,6 +1,21 @@
 # Changelog
 
+## 0.6.3
+
+- The signature check of the Windows interpreter no longer uses up the deadline of the command that waits for it. The check has its own limit of 30 seconds. The deadline of the command starts after it. Before, a slow first check on a busy machine ended a valid command as a timeout, and a witness stage as `UNKNOWN`.
+- A witness budget is not charged for the check. A near-miss probe keeps the time that the main command left.
+- On Windows a command result can carry `checkMs`, the part of `wallMs` that went to the check.
+
+The check itself is unchanged. No command starts before both signatures are valid. This release includes all changes of 0.6.2, which was tagged but not published to npm.
+
+### Upgrade
+
+No action is needed. On Windows the first command of a server can take up to 30 seconds longer than its deadline to answer. Allow for that in a client with a short request timeout. Linux and macOS do not change.
+
 ## 0.6.2
+
+Tagged but not published to npm. Use 0.6.3.
+
 
 - An unexpected failure no longer returns its message to the caller. MCP requests, the HTTP transport and the operator endpoint answer `internal error (ref …)`. The detail goes to stderr of the server under the same reference. Refusals keep their reason codes.
 - The HTTP transport answers 500 when a reply cannot be serialized. Before, the request got no complete answer.
