@@ -438,7 +438,8 @@ test('a server on a vulnerable Node says so at the start, and certal status name
       const plain = status(project.env);
       assert.equal(plain.status, 0, plain.stderr);
       assert.match(plain.stdout, /^server {6}running, log entries \d+$/m);
-      assert.doesNotMatch(plain.stderr, /WARNING|\u001b\[2J/);
+      assert.doesNotMatch(plain.stderr, /WARNING/);
+      assert.equal(`${plain.stdout}${plain.stderr}`.includes('\u001b[2J'), false);
     }
 
     // The client closes stdin. The warning changed neither the exit code nor the protocol stream.
