@@ -297,9 +297,10 @@ function ownerDecision(store: EventStore, batch: CommittedBatchRecord, agentId: 
   return entry.decision;
 }
 
-function outcomes(batch: CommittedBatchRecord, effects: Receipt['effects']): Pick<Receipt, 'deliveryStatus' | 'recoveryStatus'> {
+function outcomes(batch: CommittedBatchRecord, effects: KernelState['effects']): Pick<Receipt, 'deliveryStatus' | 'recoveryStatus'> {
   if (!batch.effectIds.length) return { deliveryStatus: 'NONE', recoveryStatus: batch.undone ? 'REVERSED' : 'APPLIED' };
-  const ids = new Set(effects.map((e) => e.effectId));
+  // A compensation is an effect of its own. It does not count towards the effects that the batch asked for.
+  const ids = new Set(effects.filter((e) => !e.compensating).map((e) => e.effectId));
   const incomplete = ids.size !== batch.effectIds.length || batch.effectIds.some((id) => !ids.has(id));
   const has = (...states: string[]) => effects.some((e) => states.includes(e.status));
   const failed = has('DELIVERY_FAILED', 'ABORTED_EXPIRED', 'RECONCILE_EXHAUSTED', 'COMP_FAILED', 'MANUAL_COMPENSATION_REQUIRED');
@@ -336,8 +337,9 @@ export function recoverReceipt(state: KernelState, store: EventStore, agentId: s
   const { batchId, scopeId, attemptId, committedAtSeq } = batch;
   const inputHash = hashCanonical('batch_ops', 1, batch.ops);
   if (args.inputHash && args.inputHash !== inputHash) return lookupError('INPUT_HASH_CONFLICT');
-  const effects = state.effects.filter((e) => e.batchId === batchId).map(({ effectId, status }) => ({ effectId, status }));
-  const { deliveryStatus, recoveryStatus } = outcomes(batch, effects);
+  const recorded = state.effects.filter((e) => e.batchId === batchId);
+  const effects = recorded.map(({ effectId, status }) => ({ effectId, status }));
+  const { deliveryStatus, recoveryStatus } = outcomes(batch, recorded);
   const scope = { scopeId, attemptId, committedAtSeq };
   const receipt = { batchId, taskStatus, deliveryStatus, effects };
   const nextLegalAction = taskStatus === 'HALTED' ? 'stop'

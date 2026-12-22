@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.6.5
+
+- Certal sends the effects of a batch in the order of its operations. Earlier releases sorted them by an internal hash, so the second effect could leave first.
+- After a refused effect, nothing more of that batch is sent. Earlier releases still sent the other effects, and an effect that went out after the refusal was not compensated. The rest of the batch also stops when an effect is rejected before it is sent or stays unknown after the last lookup. See [order within a batch](docs/reference.md#command-line-and-mcp-gate).
+- An effect waits until the one before it is applied, also while a lookup is due.
+- After an undo that reversed every effect of a batch, the receipt answers `REVERSED`, as [the documentation](docs/recovery.md#interpret-the-result) says. It answered `UNKNOWN` and asked the agent to check the status again without end. A batch with a refused and a compensated effect now answers `REFUSED`.
+- An event during a preflight command, or a human event that overtakes the outbox in the queue, no longer leaves an effect without a final state. The kernel refused its next step as a clock regression.
+- The approval and the scope are checked again after the preflight command. An effect whose scope changed in the meantime is not sent. That includes a batch that another agent committed in the same scope and class.
+- A halted task starts no new delivery until the operator resets it. The reset sends the held effects that still pass their checks. Earlier releases did not look at the halt before a delivery.
+- `executeToolCall` of the SDK finishes a batch in which many effects need a lookup. It stopped after ten rounds.
+- CI checks the published pair of Stopbar 1.6.1 and Certal 0.6.4 on Windows and Ubuntu.
+
+### Upgrade
+
+The database, the manifest and the kernel stay the same. Effects that were committed before the upgrade and not sent yet follow the new order. If an earlier release already recorded a failure in such a batch, the effects that it has not sent stay unsent. If it already applied a later effect, a failure of an earlier one does not reverse it. An effect with an unknown outcome is still looked up, and it is not reversed when it turns out to be applied. Agents can inspect their batches with `certal_status` and the `batchId`. If your tools rely on independent delivery within one batch, propose one batch for each effect. The key of an effect that was not sent stays used, so a new attempt needs a new key.
+
 ## 0.6.4
 
 - `certal mcp` and `certal doctor` warn on stderr when they run on Node 26 before 26.15.1. These releases have a critical `JSON.parse` vulnerability ([CVE-2026-143945](https://nodejs.org/en/blog/vulnerability/december-2026-json-parse-vulnerability)). Node 24 is not affected.

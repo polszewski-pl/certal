@@ -40,7 +40,7 @@ The kernel takes time from `envelope.nowMs` and reaches storage only through `De
 |---|---|
 | [store.ts](runtime/store.ts) | `InMemoryStore` and `SQLiteStore` (WAL): log, `op_index`, spent approvals, cluster index, outbox table, checkpoints, blobs. Replay with hash verification, from the store alone. |
 | [dp1.ts](runtime/dp1.ts) | Ingress filter: secret redaction, event size limit, offload of large fields to the blob store |
-| [outbox.ts](runtime/outbox.ts) | `OutboxWorker`: write-ahead delivery, checks before send, recovery after a crash |
+| [outbox.ts](runtime/outbox.ts) | `OutboxWorker`: write-ahead delivery in the order of a batch, checks before send, recovery after a crash |
 | [engine.ts](runtime/engine.ts) | `CertalRuntime`: single writer, human priority lane, monotonic clock, origin-restricted ports. Policy overrides given at the first start become log entry 1. |
 
 ## Adapters
@@ -82,6 +82,8 @@ The kernel takes time from `envelope.nowMs` and reaches storage only through `De
 | [audit.hardening.test.ts](tests/audit.hardening.test.ts) | Scope and path checks of the MCP gate, per-agent tokens, process-tree timeouts, the stdio size limit, protocol negotiation, CLI error paths |
 | [host.hardening.test.ts](tests/host.hardening.test.ts) | Host start in a halted task, operation ids, the directory owner, pinned operator keys, witness budgets, the asynchronous preflight, file deletion |
 | [e2e.cli-mcp.test.ts](tests/e2e.cli-mcp.test.ts) | The `certal` processes end to end: MCP over HTTP and stdio, a human cut-in, a signed approval, undo, the offline audit, the webhook channel |
+| [delivery.order.test.ts](tests/delivery.order.test.ts) | The order of the effects in a batch in both stores: refusal, unknown outcome, exhausted lookups, crash during a delivery |
+| [mcp.receipt.test.ts](tests/mcp.receipt.test.ts) | The receipt of a batch with reversed effects |
 | [probe.mutations.ts](tests/probe.mutations.ts) | Mutants. Each one breaks a rule in a copy of the sources, and the test suite must fail. |
 | [bench.human-lane.ts](tests/bench.human-lane.ts) | Latency of human edits under agent load |
 | [bench.cli.ts](tests/bench.cli.ts) | Cold start of `certal status --agent` and round trips of MCP calls |

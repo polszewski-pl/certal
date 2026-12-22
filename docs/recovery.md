@@ -28,7 +28,7 @@ All five tools declare an `outputSchema`. The result's `structuredContent` and t
 | PENDING | Attempt still open or delivery in progress | Check status. A read cannot finalize an attempt or grant approval. |
 | UNKNOWN | Delivery or compensation lacks conclusive evidence | Allow reconciliation to run. Follow `nextLegalAction` if operator review is required. |
 | APPLIED | All effects succeeded or the local batch committed without effects | Finish only if `nextLegalAction` is `done`. |
-| REFUSED | Attempt aborted or at least one effect failed definitively | Inspect each effect. Others may have succeeded. |
+| REFUSED | Attempt aborted or at least one effect failed definitively | Inspect each effect. The ones before it may have been applied, and a compensation may still be running. Since 0.6.5 the ones after it are not sent. |
 | REVERSED | An undo or compensation reversed a change | Ask the operator before starting new work. |
 
 A committed batch retains `decision: ALLOW` even when the recipient refused delivery. The earlier `deliveryStatus` and evidence v1 fields remain available. An unresolved lookup can report `deliveryStatus: PENDING` and `recoveryStatus: UNKNOWN` together. The evidence digest describes the current receipt and can change after reconciliation.

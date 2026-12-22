@@ -180,15 +180,15 @@ const MUTATIONS: readonly MutationSpec[] = [
     id: 'M23',
     file: 'runtime/outbox.ts',
     name: 'approval expiry not checked before send in OutboxWorker',
-    before: "if (item.approvalExpiresAtMs !== null && currentNow > item.approvalExpiresAtMs) {\n          abortReason = 'APPROVAL_EXPIRED_BEFORE_SEND';",
-    after: "if (false && item.approvalExpiresAtMs !== null && currentNow > item.approvalExpiresAtMs) {\n          abortReason = 'APPROVAL_EXPIRED_BEFORE_SEND';",
+    before: "if (item.approvalExpiresAtMs !== null && nowMs > item.approvalExpiresAtMs) return 'APPROVAL_EXPIRED_BEFORE_SEND';",
+    after: '',
   },
   {
     id: 'M24',
     file: 'runtime/outbox.ts',
     name: 'scopeHash freshness not checked before send in OutboxWorker',
-    before: "if (liveScopeHash !== item.scopeHash) {\n            abortReason = 'SCOPE_STALE_BEFORE_SEND';\n          }",
-    after: "if (false && liveScopeHash !== item.scopeHash) {\n            abortReason = 'SCOPE_STALE_BEFORE_SEND';\n          }",
+    before: "return liveScopeHash === item.scopeHash ? null : 'SCOPE_STALE_BEFORE_SEND';",
+    after: 'return null;',
   },
   {
     id: 'M25',
@@ -484,6 +484,76 @@ const MUTATIONS: readonly MutationSpec[] = [
     before: 'const FIXED = [26, 15, 1] as const;',
     after: 'const FIXED = [26, 15, 0] as const;',
   },
+  {
+    id: 'M67',
+    file: 'mcp/server.ts',
+    name: 'a compensation counts as an effect that the batch asked for',
+    before: 'effects.filter((e) => !e.compensating).map((e) => e.effectId)',
+    after: 'effects.map((e) => e.effectId)',
+  },
+  {
+    id: 'M68',
+    file: 'runtime/outbox.ts',
+    name: 'the outbox keeps the order of the store',
+    before: 'return [...items].sort((a, b) => of(a) - of(b));',
+    after: 'return items;',
+  },
+  {
+    id: 'M69',
+    file: 'runtime/outbox.ts',
+    name: 'an effect is sent after a failed one of its batch',
+    before: "return { kind: 'STOP' };",
+    after: "return { kind: 'SEND' };",
+  },
+  {
+    id: 'M70',
+    file: 'runtime/outbox.ts',
+    name: 'an effect does not wait for an unknown one before it',
+    before: "return earlier ? { kind: 'WAIT', effectId: earlier.effectId } : { kind: 'SEND' };",
+    after: "return { kind: 'SEND' };",
+  },
+  {
+    id: 'M71',
+    file: 'runtime/outbox.ts',
+    name: 'a waiting effect sleeps past the lookup that decides about it',
+    before: 'if (due > currentNow) this.store.setNextRetryAt(item.effectId, due, currentNow);',
+    after: 'this.store.setNextRetryAt(item.effectId, Math.max(due, currentNow + this.baseBackoffMs), currentNow);',
+  },
+  {
+    id: 'M72',
+    file: 'runtime/outbox.ts',
+    name: 'a recorded failure stops only the effects after it',
+    before: "ids.includes(effect.effectId) && effect.status !== 'APPLIED');",
+    after: "ids.includes(effect.effectId) && ids.indexOf(effect.effectId) < ids.indexOf(item.effectId) && effect.status !== 'APPLIED');",
+  },
+  {
+    id: 'M73',
+    file: 'runtime/outbox.ts',
+    name: 'an effect keeps the time from before its preflight',
+    before: '          currentNow = this.sink.getNowMs();',
+    after: '',
+  },
+  {
+    id: 'M74',
+    file: 'adapters/tool-sdk.ts',
+    name: 'a human event in the queue makes the kernel refuse the step of an effect',
+    before: 'dispatch: (env) => this.runtime.dispatch(env, true),',
+    after: 'dispatch: (env) => this.runtime.dispatch(env),',
+  },
+  {
+    id: 'M75',
+    file: 'runtime/outbox.ts',
+    name: 'a change during the preflight is not noticed',
+    before: 'abortReason = check.ok ? this.staleReason(item, currentNow) :',
+    after: 'abortReason = check.ok ? null :',
+  },
+  {
+    id: 'M76',
+    file: 'runtime/outbox.ts',
+    name: 'a halted task goes on with deliveries',
+    before: "return this.sink.getState().taskStatus === 'HALTED';",
+    after: 'return false;',
+  },
 ];
 
 /**
@@ -559,6 +629,16 @@ const LAWS: Readonly<Record<string, readonly string[]>> = {
   M64: ['INGRESS'],
   M65: ['INGRESS'],
   M66: ['INGRESS'],
+  M67: ['EFFECTS', 'UNDO'],
+  M68: ['EFFECTS'],
+  M69: ['EFFECTS'],
+  M70: ['EFFECTS'],
+  M71: ['EFFECTS'],
+  M72: ['EFFECTS'],
+  M73: ['EFFECTS'],
+  M74: ['EFFECTS'],
+  M75: ['EFFECTS'],
+  M76: ['EFFECTS'],
 };
 
 /** The law test that must fail for each mutant. Any other failing test does not count. */
@@ -629,6 +709,16 @@ const EXPECTED_LAW_TEST: Readonly<Record<string, string>> = {
   M64: 'HTTP: a reply that cannot be written answers 500 without the detail',
   M65: 'operator endpoint: a failed command answers 500 without the detail',
   M66: 'the runtime notice names every Node 26 release without the JSON.parse fix, and no other',
+  M67: 'a receipt counts a compensation as a reversal, not as an unknown effect of the batch',
+  M68: 'memory store: effects leave in the order of the operations, the oldest batch first',
+  M69: 'memory store: after a refusal nothing more of the batch is sent, and other batches go on',
+  M70: 'memory store: an effect waits while the one before it is unknown, and a lookup that says APPLIED decides',
+  M71: 'memory store: an outcome that stays unknown ends the rest of the batch',
+  M72: 'memory store: a refusal that an earlier release recorded out of order stops the effects before it too',
+  M73: 'memory store: an event during the preflight does not strand the effect or the rest of its batch',
+  M74: 'a human event that overtakes the outbox in the queue does not strand an effect',
+  M75: 'memory store: a human edit in its scope during the preflight keeps the effect back',
+  M76: 'memory store: a halt during the preflight keeps the effect back',
 };
 
 const REQUIRED_LAWS: readonly string[] = ['C1', 'C2', 'C3', 'C4', 'C5', 'C6', 'C7', 'CN1', 'CN3', 'EFFECTS'];
@@ -654,26 +744,29 @@ function cleanupDir(dir: string): void {
   }
 }
 
-/** Names of the tests that failed, read from the node:test report. */
-function failedTests(output: string): string[] {
+const TEST_FILES = [
+  'kernel.laws.test.ts',
+  'interleavings.bfs.test.ts',
+  'sqlite.replay.test.ts',
+  'e2e.sdk.test.ts',
+  'mcp.errors.test.ts',
+  'node-notice.test.ts',
+  'mcp.receipt.test.ts',
+  'delivery.order.test.ts',
+];
+
+/** Names of the tests with the given mark, read from the node:test report. */
+function markedTests(output: string, mark: '✔' | '✖'): string[] {
   const names = new Set<string>();
   for (const line of output.split('\n')) {
-    const m = /^\s*✖ (.+?) \(\d+(?:\.\d+)?ms\)\s*$/.exec(line);
-    if (m && m[1]) names.add(m[1]);
+    const m = /^\s*([✔✖]) (.+?) \(\d+(?:\.\d+)?ms\)\s*$/.exec(line);
+    if (m && m[1] === mark && m[2]) names.add(m[2]);
   }
   return [...names];
 }
 
-async function runTestSuiteIn(workRoot: string): Promise<{ ok: boolean; output: string }> {
-  const coreRoot = path.join(workRoot, 'core');
-  const testFiles = [
-    path.join(coreRoot, 'tests', 'kernel.laws.test.ts'),
-    path.join(coreRoot, 'tests', 'interleavings.bfs.test.ts'),
-    path.join(coreRoot, 'tests', 'sqlite.replay.test.ts'),
-    path.join(coreRoot, 'tests', 'e2e.sdk.test.ts'),
-    path.join(coreRoot, 'tests', 'mcp.errors.test.ts'),
-    path.join(coreRoot, 'tests', 'node-notice.test.ts'),
-  ];
+async function runTestsIn(workRoot: string, files: readonly string[]): Promise<{ ok: boolean; output: string }> {
+  const testFiles = files.map((file) => path.join(workRoot, 'core', 'tests', file));
   try {
     const { stdout } = await execFileAsync(process.execPath, ['--test', ...testFiles], {
       cwd: workRoot,
@@ -706,14 +799,17 @@ async function main(): Promise<number> {
 
   try {
     const baseRoot = createWorkspaceCopy(srcCore, tmpBase, 'baseline');
-    const baseline = await runTestSuiteIn(baseRoot);
+    const baseline = await Promise.all(TEST_FILES.map(async (file) => ({ file, ...(await runTestsIn(baseRoot, [file])) })));
     cleanupDir(baseRoot);
 
-    if (!baseline.ok) {
+    const red = baseline.filter((run) => !run.ok);
+    if (red.length > 0) {
       console.error('ERROR: the baseline test suite failed in the working copy:');
-      console.error(baseline.output);
+      for (const run of red) console.error(run.output);
       return 1;
     }
+    const passed = baseline.map((run) => ({ file: run.file, tests: markedTests(run.output, '✔') }));
+    const filesWith = (test: string) => passed.filter((run) => run.tests.includes(test)).map((run) => run.file);
     console.log(`Baseline is green. Running ${MUTATIONS.length} mutants...`);
 
     const discover = process.argv.includes('--discover');
@@ -739,9 +835,12 @@ async function main(): Promise<number> {
             );
           }
           fs.writeFileSync(targetPath, original.replace(mut.before, mut.after), 'utf8');
-          const res = await runTestSuiteIn(workRoot);
-          const failed = res.ok ? [] : failedTests(res.output);
           const expected = EXPECTED_LAW_TEST[mut.id] ?? '';
+          const failuresIn = async (files: readonly string[]) => markedTests((await runTestsIn(workRoot, files)).output, '✖');
+          // The file with the expected test decides. The whole suite runs for a survivor and for --discover.
+          const first = discover ? [] : filesWith(expected);
+          let failed = first.length > 0 ? await failuresIn(first) : [];
+          if (!failed.includes(expected)) failed = await failuresIn(TEST_FILES);
           // A mutant counts as killed only when the test of the law it attacks fails.
           results[idx] = { id: mut.id, name: mut.name, killed: failed.includes(expected), failed, expected };
         } finally {
