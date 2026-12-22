@@ -744,28 +744,29 @@ function cleanupDir(dir: string): void {
   }
 }
 
-/** Names of the tests that failed, read from the node:test report. */
-function failedTests(output: string): string[] {
+const TEST_FILES = [
+  'kernel.laws.test.ts',
+  'interleavings.bfs.test.ts',
+  'sqlite.replay.test.ts',
+  'e2e.sdk.test.ts',
+  'mcp.errors.test.ts',
+  'node-notice.test.ts',
+  'mcp.receipt.test.ts',
+  'delivery.order.test.ts',
+];
+
+/** Names of the tests with the given mark, read from the node:test report. */
+function markedTests(output: string, mark: '✔' | '✖'): string[] {
   const names = new Set<string>();
   for (const line of output.split('\n')) {
-    const m = /^\s*✖ (.+?) \(\d+(?:\.\d+)?ms\)\s*$/.exec(line);
-    if (m && m[1]) names.add(m[1]);
+    const m = /^\s*([✔✖]) (.+?) \(\d+(?:\.\d+)?ms\)\s*$/.exec(line);
+    if (m && m[1] === mark && m[2]) names.add(m[2]);
   }
   return [...names];
 }
 
-async function runTestSuiteIn(workRoot: string): Promise<{ ok: boolean; output: string }> {
-  const coreRoot = path.join(workRoot, 'core');
-  const testFiles = [
-    path.join(coreRoot, 'tests', 'kernel.laws.test.ts'),
-    path.join(coreRoot, 'tests', 'interleavings.bfs.test.ts'),
-    path.join(coreRoot, 'tests', 'sqlite.replay.test.ts'),
-    path.join(coreRoot, 'tests', 'e2e.sdk.test.ts'),
-    path.join(coreRoot, 'tests', 'mcp.errors.test.ts'),
-    path.join(coreRoot, 'tests', 'node-notice.test.ts'),
-    path.join(coreRoot, 'tests', 'mcp.receipt.test.ts'),
-    path.join(coreRoot, 'tests', 'delivery.order.test.ts'),
-  ];
+async function runTestsIn(workRoot: string, files: readonly string[]): Promise<{ ok: boolean; output: string }> {
+  const testFiles = files.map((file) => path.join(workRoot, 'core', 'tests', file));
   try {
     const { stdout } = await execFileAsync(process.execPath, ['--test', ...testFiles], {
       cwd: workRoot,
@@ -798,14 +799,17 @@ async function main(): Promise<number> {
 
   try {
     const baseRoot = createWorkspaceCopy(srcCore, tmpBase, 'baseline');
-    const baseline = await runTestSuiteIn(baseRoot);
+    const baseline = await Promise.all(TEST_FILES.map(async (file) => ({ file, ...(await runTestsIn(baseRoot, [file])) })));
     cleanupDir(baseRoot);
 
-    if (!baseline.ok) {
+    const red = baseline.filter((run) => !run.ok);
+    if (red.length > 0) {
       console.error('ERROR: the baseline test suite failed in the working copy:');
-      console.error(baseline.output);
+      for (const run of red) console.error(run.output);
       return 1;
     }
+    const passed = baseline.map((run) => ({ file: run.file, tests: markedTests(run.output, '✔') }));
+    const filesWith = (test: string) => passed.filter((run) => run.tests.includes(test)).map((run) => run.file);
     console.log(`Baseline is green. Running ${MUTATIONS.length} mutants...`);
 
     const discover = process.argv.includes('--discover');
@@ -831,9 +835,12 @@ async function main(): Promise<number> {
             );
           }
           fs.writeFileSync(targetPath, original.replace(mut.before, mut.after), 'utf8');
-          const res = await runTestSuiteIn(workRoot);
-          const failed = res.ok ? [] : failedTests(res.output);
           const expected = EXPECTED_LAW_TEST[mut.id] ?? '';
+          const failuresIn = async (files: readonly string[]) => markedTests((await runTestsIn(workRoot, files)).output, '✖');
+          // The file with the expected test decides. The whole suite runs for a survivor and for --discover.
+          const first = discover ? [] : filesWith(expected);
+          let failed = first.length > 0 ? await failuresIn(first) : [];
+          if (!failed.includes(expected)) failed = await failuresIn(TEST_FILES);
           // A mutant counts as killed only when the test of the law it attacks fails.
           results[idx] = { id: mut.id, name: mut.name, killed: failed.includes(expected), failed, expected };
         } finally {
