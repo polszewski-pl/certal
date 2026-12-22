@@ -456,6 +456,27 @@ const MUTATIONS: readonly MutationSpec[] = [
     before: '      afterValue: op.value,\n      reversibility: tool.reversibility,',
     after: '      afterValue: null,\n      reversibility: tool.reversibility,',
   },
+  {
+    id: 'M63',
+    file: 'mcp/server.ts',
+    name: 'an MCP error reply carries the internal detail',
+    before: "internalError('an MCP request', err)",
+    after: 'String((err as Error).message)',
+  },
+  {
+    id: 'M64',
+    file: 'mcp/server.ts',
+    name: 'an HTTP 500 reply carries the internal detail',
+    before: "internalError('an HTTP reply', err)",
+    after: 'String((err as Error).message)',
+  },
+  {
+    id: 'M65',
+    file: 'mcp/host.ts',
+    name: 'an operator error reply carries the internal detail',
+    before: "internalError('an operator command', err)",
+    after: 'String((err as Error).message)',
+  },
 ];
 
 /**
@@ -527,6 +548,9 @@ const LAWS: Readonly<Record<string, readonly string[]>> = {
   M60: ['REPLAY'],
   M61: ['REPLAY'],
   M62: ['WITNESS'],
+  M63: ['INGRESS'],
+  M64: ['INGRESS'],
+  M65: ['INGRESS'],
 };
 
 /** The law test that must fail for each mutant. Any other failing test does not count. */
@@ -593,6 +617,9 @@ const EXPECTED_LAW_TEST: Readonly<Record<string, string>> = {
   M60: "the live state is the state that the log gives, also after repeated requests with redacted secrets",
   M61: 'a store that opens while another process holds the database waits for it',
   M62: 'witness document: an operation of an agent reaches the witness with the value, the effect and the normal form of its object',
+  M63: 'an unexpected failure in a tool call reaches the agent without its detail',
+  M64: 'HTTP: a reply that cannot be written answers 500 without the detail',
+  M65: 'operator endpoint: a failed command answers 500 without the detail',
 };
 
 const REQUIRED_LAWS: readonly string[] = ['C1', 'C2', 'C3', 'C4', 'C5', 'C6', 'C7', 'CN1', 'CN3', 'EFFECTS'];
@@ -635,6 +662,7 @@ async function runTestSuiteIn(workRoot: string): Promise<{ ok: boolean; output: 
     path.join(coreRoot, 'tests', 'interleavings.bfs.test.ts'),
     path.join(coreRoot, 'tests', 'sqlite.replay.test.ts'),
     path.join(coreRoot, 'tests', 'e2e.sdk.test.ts'),
+    path.join(coreRoot, 'tests', 'mcp.errors.test.ts'),
   ];
   try {
     const { stdout } = await execFileAsync(process.execPath, ['--test', ...testFiles], {
