@@ -4,7 +4,7 @@
 
 [![CI](https://github.com/polszewski-pl/certal/actions/workflows/ci.yml/badge.svg)](https://github.com/polszewski-pl/certal/actions/workflows/ci.yml)
 [![npm](https://img.shields.io/npm/v/certal)](https://www.npmjs.com/package/certal)
-[Try it](#try-a-lost-reply) · [Connect an MCP client](#connect-an-mcp-client) · [Git example](tools/examples/git-receiver/README.md) · [Releases](https://github.com/polszewski-pl/certal/releases)
+[Try it](#try-a-lost-reply) · [Connect an MCP client](#connect-an-mcp-client) · [MCP client example](tools/examples/mcp-consumer/README.md) · [Test witness example](tools/examples/test-witness/README.md) · [Git example](tools/examples/git-receiver/README.md) · [Releases](https://github.com/polszewski-pl/certal/releases)
 
 A coding agent asks a service to advance `main`. Git accepts the update, but the reply never arrives. Did the change land? Checking the branch tip alone cannot tell you who moved it.
 
@@ -30,7 +30,7 @@ Use Node.js 24 or newer and Bash or Git Bash. Stop if a setup step fails. This e
 ```bash
 work=$(mktemp -d) && mkdir "$work/certal-demo" && cd "$work/certal-demo"
 npm init -y
-npm install certal@0.6.5
+npm install certal@0.7.0
 ```
 
 The receiver reserves seat 7 and drops the reply. You should see **one delivery and one lookup**.

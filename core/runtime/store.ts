@@ -1237,6 +1237,8 @@ export function replayFromStore(
      * position, and the operation and approval indexes with the log.
      */
     readonly audit?: boolean;
+    /** Sees the state after each replayed entry. The state itself keeps only a limited history. */
+    readonly visit?: (state: KernelState) => void;
   },
 ): {
   readonly state: KernelState;
@@ -1360,6 +1362,7 @@ export function replayFromStore(
     }
     state = res.state;
     checkCheckpoint();
+    options?.visit?.(state);
   }
 
   if (audit) {

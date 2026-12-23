@@ -21,6 +21,8 @@ Keep a stable agent identity across restarts. For stdio, set `certal mcp --agent
 
 All five tools declare an `outputSchema`. The result's `structuredContent` and the JSON in `content[0].text` describe the same object. Read `isError` first. Missing and inaccessible receipts both return `ATTEMPT_NOT_FOUND`. Stop and check the identity and project with the operator. Absence does not prove that delivery failed.
 
+The [reference MCP client](../tools/examples/mcp-consumer/README.md) follows these steps over stdio and HTTP.
+
 ## Interpret the result
 
 | recoveryStatus | Meaning | Action |

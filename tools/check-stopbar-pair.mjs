@@ -17,7 +17,7 @@ after(() => fs.promises.rm(root, { recursive: true, force: true, maxRetries: 10,
 
 const pins = [
   ['stopbar', '1.6.1', '64e986111ea68a5c4f31fff48deca25843c08905bc365b1602e6e8aaa24fbd37'],
-  ['certal', '0.6.4', 'c52502f1cc7972057667a503135eaaa5c1399fa014501a1384068ec87c3a6b45'],
+  ['certal', '0.6.5', 'b4f4716cf70fa49549aebffe9f4314cf9afb84661b54a09c52b57e6dff3474c1'],
   ['gdp-wired', '0.60.0', 'ec5998c2d56bb1d203b35412aa607b9567dc7fcd55760c5091323127b6960ef8'],
 ];
 const modules = path.join(root, 'node_modules');
@@ -26,7 +26,7 @@ const versionOf = dir => JSON.parse(read(path.join(dir, 'package.json'))).versio
 const candidate = versionOf(checkout);
 const docs = read(path.join(checkout, 'docs/stopbar.md'));
 before(() => {
-  assert.ok(docs.includes('Stopbar 1.6.1') && docs.includes('Certal 0.6.4'));
+  assert.ok(docs.includes('Stopbar 1.6.1') && docs.includes('Certal 0.6.5'));
   assert.ok(process.env.CERTAL_PAIR_ARCHIVES, 'Set CERTAL_PAIR_ARCHIVES to the directory containing the three npm tarballs.');
   for (const [name, version, digest] of pins) {
     const file = `${name}-${version}.tgz`;
@@ -46,7 +46,7 @@ process.env.GIT_CONFIG_NOSYSTEM = '1';
 process.env.GIT_CONFIG_GLOBAL = path.join(root, 'empty.gitconfig');
 
 for (const [label, certal, version] of [
-  ['published', path.join(modules, 'certal'), '0.6.4'],
+  ['published', path.join(modules, 'certal'), '0.6.5'],
   ['candidate', checkout, candidate],
 ]) {
   test(`Stopbar 1.6.1 and ${label} Certal ${version}: commit a fresh review and refuse stale evidence`, async () => {

@@ -157,6 +157,8 @@ certal halt <scopeId> --reason "..."
 certal reset <scopeId> --reason "..."
 certal unpin <pinId>               # end the pin of a manual edit before its time
 certal verify --offline .certal/certal.db
+certal evidence export --attempt <id> --artifacts <dir> --out <dir>   # what happened to one attempt, for a reviewer
+certal evidence verify <dir>
 certal witness-input --tool <id> --scope <id> --ops <file.json>   # dry run: what a witness command would read
 ```
 
@@ -188,7 +190,7 @@ A path that still has two owners is refused with `OBJECT_SCOPE_AMBIGUOUS` under 
 | What the witness checks | The proposal that will be delivered: `ops[].effect` on stdin | The declaration on stdin: `ops[].value` is the declared hash. It runs before the file is written, so it does not see the file. |
 | What Certal guarantees | Delivery requires a fresh verdict and any approval the policy requires. After an uncertain delivery, Certal schedules a lookup. | Leases, scope epochs, pins and the audit log. It does not guarantee that the file on disk matches the declared hash. |
 
-**Structured checks.** See the [witness result protocol](witness-results.md) for bound JSON results and path filters, and [Stopbar integration](stopbar.md) for a complete example. A filtered stage still requires a matching witness response.
+**Structured checks.** See the [witness result protocol](witness-results.md) for bound JSON results and path filters, [Stopbar integration](stopbar.md) for a complete example and the [reference test witness](../tools/examples/test-witness/README.md) for a check that requires tests which really ran. A filtered stage still requires a matching witness response.
 
 **Delivery receipts.** Save the lease's `attemptId` and the proposal's `inputHash`. If the finalization reply is lost, call `certal_status` with both values under the same agent identity. An ALLOW decision commits a batch. Check `recoveryStatus`, `effects` and `nextLegalAction` before claiming completion. Never send another delivery for an unknown result. See [receipt recovery](recovery.md) and the [Git receiver](../tools/examples/git-receiver/README.md).
 
@@ -244,6 +246,8 @@ Use `--agent` for machine-readable CLI output. Response fields depend on the com
 **File watcher.** With `"watch": true`, a file in a declared scope that changes without a matching batch becomes a human edit: it raises the epoch of that scope and evicts a colliding agent lease. A deleted file counts too. Other scopes are not touched. A write that matches the hash declared in a finalized batch is the agent's own and is not reported.
 
 **The pin of a manual edit.** A human edit also sets a timed pin on its scope and class, so an agent does not write over work in progress. The pin ends after `policy.autoPinTtlMs` milliseconds, 600000 (10 minutes) by default, counted from the last edit in that scope. An agent that meets it gets `PIN_TEMP_BLOCKED` with `nextLegalAction: "wait_for_pin_expiry"`. `certal status` lists the pin with the time left, and `certal unpin <pinId>` ends it at once. A pin that the manifest declares is not removed this way. A subdirectory manifest may make the time longer, not shorter.
+
+**Evidence for a reviewer.** `certal evidence export` puts the log, the kept files of the witnesses and a report about one attempt into a directory. `certal evidence verify` checks it on any machine. See [Evidence bundle](evidence-bundle.md).
 
 **Offline audit.** `certal verify --offline <db>` replays a copy of the database from the first entry. It compares every stored entry with the replayed one, field by field, checks the chain between entries, compares every stored checkpoint with the replayed state at its position, and compares the operation, approval and effect key indexes with the log. A log entry holds a hash of its whole stored envelope: the event, the time, the origin, the roles and the auth method. A change of any of these fields is found as `REPLAY_ENTRY_HASH_MISMATCH`. It needs no manifest: the operator public keys are stored in the database. A running server starts from its newest checkpoint and does not repeat this audit, so run `verify` on a database that someone else could write. A repeated request with the same operation id is answered from the record of the first one. It leaves no log entry and does not change the state, so the state of a running server is always the state that the log gives, and `verify` compares a checkpoint in full.
 

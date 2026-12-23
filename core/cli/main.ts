@@ -2,15 +2,15 @@ import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createKeyringSignatureVerifier } from '../kernel/index.ts';
 import type { CompensationPolicy, UndoReport, WitnessStage } from '../kernel/index.ts';
-import { SQLiteStore, replayFromStore } from '../runtime/index.ts';
 import { runCommand, witnessInput } from '../adapters/commands.ts';
 import { pythonLocationNotice } from '../adapters/windows-python.ts';
 import { MANIFEST_FILE, ManifestError, changedSections, manifestFingerprint } from '../adapters/manifest.ts';
 import { agentTokenDir, ensureOperatorKey, loadOperatorKey, operatorKeyPath, signApprovalToken, signOperatorCommand } from '../adapters/operator-auth.ts';
-import { CertalHost, DB_FILE, projectManifest as loadManifest, readManifestPin, readRuntimeInfo, readStatus, withProjectState, readStoredOperatorKeys, writeManifestPin } from '../mcp/host.ts';
+import { CertalHost, DB_FILE, projectManifest as loadManifest, readManifestPin, readRuntimeInfo, readStatus, withProjectState, writeManifestPin } from '../mcp/host.ts';
 import type { HostStatus, OperatorReply, RuntimeInfo } from '../mcp/host.ts';
+import { EvidenceError, LogError, exportEvidence, verifyEvidence, withAuditedLog } from '../mcp/evidence.ts';
+import type { EvidenceReport } from '../mcp/evidence.ts';
 import { AGENT_ID_PATTERN, McpGateway, checkAgentOps, packageVersion, recoverReceipt, serveHttp, serveStdio, toStateOps } from '../mcp/server.ts';
 import { isNodeVersion, nodeNotice } from './node-notice.ts';
 
@@ -40,6 +40,8 @@ const HELP = `certal ${packageVersion()}
   certal stop
   certal accept-manifest
   certal verify --offline <dbPath>
+  certal evidence export --attempt <id> --out <dir> [--artifacts <dir>]
+  certal evidence verify <dir>
   certal witness-input --tool <id> --scope <id> --ops <file.json> [--stage L0]
 
 Options for every command: --agent (one JSON line per answer), --cwd <dir>, --help
@@ -383,18 +385,9 @@ function cmdVerify(parsed: Parsed, out: Output): number {
   const dbPath = typeof parsed.flags.offline === 'string' ? parsed.flags.offline : parsed.positional[0];
   if (!dbPath) throw new UsageError('usage: certal verify --offline <dbPath>');
   if (!fs.existsSync(dbPath)) throw new UsageError(`no such file: ${dbPath}`);
-  const work = fs.mkdtempSync(path.join(os.tmpdir(), 'certal-verify-'));
   try {
-    const copy = path.join(work, DB_FILE);
-    for (const suffix of ['', '-wal', '-shm']) {
-      if (fs.existsSync(dbPath + suffix)) fs.copyFileSync(dbPath + suffix, copy + suffix);
-    }
-    const keys = readStoredOperatorKeys(copy);
-    let store: SQLiteStore | null = null;
-    try {
-      store = new SQLiteStore(copy);
-      const replayed = replayFromStore(store, { signatureVerifier: createKeyringSignatureVerifier({ ed25519PublicKeysPem: keys }) }, { fromGenesis: true, audit: true });
-      const report = { entries: replayed.replayedEntries, lastEntryHash: replayed.lastEntryHash, stateHash: replayed.stateHash, taskStatus: replayed.state.taskStatus, operatorKeys: Object.keys(keys) };
+    return withAuditedLog(dbPath, ({ replayedEntries, lastEntryHash, stateHash, state, operatorKeys }) => {
+      const report = { entries: replayedEntries, lastEntryHash, stateHash, taskStatus: state.taskStatus, operatorKeys };
       if (out.agent) out.json({ decision: 'ALLOW', reason: 'LOG_VERIFIED', ...report });
       else {
         out.line(`OK: ${report.entries} log entries, hash chain intact, replay matches every entry, every checkpoint and both indexes.`);
@@ -405,16 +398,52 @@ function cmdVerify(parsed: Parsed, out: Output): number {
         out.line('Compare the last entry hash and the key ids with values you hold elsewhere: a file rewritten from scratch is consistent with itself.');
       }
       return 0;
-    } catch (err) {
-      const reason = String((err as Error).message ?? err);
-      if (out.agent) out.json({ decision: 'REJECT', reason: reason.split(/[ :]/)[0], detail: reason });
-      else out.line(`FAILED: ${reason}`);
-      return 1;
-    } finally {
-      store?.close();
+    });
+  } catch (err) {
+    if (!(err instanceof LogError)) throw err;
+    const reason = err.message;
+    if (out.agent) out.json({ decision: 'REJECT', reason: reason.split(/[ :]/)[0], detail: reason });
+    else out.line(`FAILED: ${reason}`);
+    return 1;
+  }
+}
+
+function printReport({ attempt, result, trajectory, coverage, delivery }: EvidenceReport, lastEntryHash: string | null, out: Output): void {
+  out.line(`attempt          ${attempt.attemptId} (${attempt.agentId}, ${attempt.toolId}, ${attempt.scopeId})`);
+  out.line(`result           ${result.outcome}: ${result.reason}`);
+  out.line(`trajectory       ${trajectory.status}: ${trajectory.refusals.length} refusals, ${trajectory.outsideChanges.length} changes from outside, log entries ${trajectory.fromSeq} to ${trajectory.toSeq}`);
+  out.line(`coverage         ${coverage.status}${coverage.gaps.length > 0 ? `: gaps ${coverage.gaps.join(', ')}` : ''}`);
+  out.line(`delivery         ${delivery.status}: ${delivery.effects.length} effects`);
+  out.line(`last entry hash  ${lastEntryHash ?? 'none'}`);
+  out.line('Compare the last entry hash with a value you hold elsewhere: a log rewritten from scratch is consistent with itself.');
+}
+
+function cmdEvidence(cwd: string, parsed: Parsed, out: Output): number {
+  const [action, dir] = parsed.positional;
+  const { attempt, out: target, artifacts } = parsed.flags;
+  if (action === 'verify' && dir !== undefined) {
+    const { status, problems, report, lastEntryHash } = verifyEvidence(path.resolve(cwd, dir));
+    const ok = status === 'VERIFIED';
+    if (out.agent) out.json({ decision: ok ? 'ALLOW' : 'REJECT', reason: `EVIDENCE_${status}`, problems, lastEntryHash, report });
+    else {
+      out.line(ok ? 'OK: the files are unchanged, and the report follows from them.' : `FAILED: ${problems.join(', ')}`);
+      if (ok && report) printReport(report, lastEntryHash, out);
     }
-  } finally {
-    fs.rmSync(work, { recursive: true, force: true });
+    return ok ? 0 : 1;
+  }
+  if (action !== 'export' || typeof attempt !== 'string' || typeof target !== 'string') {
+    throw new UsageError('usage: certal evidence export --attempt <id> --out <dir> [--artifacts <dir>]\n       certal evidence verify <dir>');
+  }
+  const dbPath = path.join(loadManifest(cwd).stateDir, DB_FILE);
+  if (!fs.existsSync(dbPath)) throw new UsageError(`no such file: ${dbPath}`);
+  try {
+    const { report, lastEntryHash } = exportEvidence(dbPath, attempt, typeof artifacts === 'string' ? path.resolve(cwd, artifacts) : null, path.resolve(cwd, target));
+    if (out.agent) out.json({ decision: 'ALLOW', reason: 'EVIDENCE_EXPORTED', lastEntryHash, report });
+    else printReport(report, lastEntryHash, out);
+    return 0;
+  } catch (err) {
+    if (err instanceof EvidenceError) throw new UsageError(err.message);
+    throw err;
   }
 }
 
@@ -459,7 +488,7 @@ function cmdWitnessInput(cwd: string, flags: Parsed['flags'], out: Output): numb
   const classId = scope?.classId ?? 'default';
   // The state is not read: every slot counts as new.
   const ops = toStateOps(rawOps as Record<string, unknown>[], checked.objectIds, classId, toolId, tool, () => undefined);
-  const document = witnessInput(
+  const input = witnessInput(
     {
       verifyId: DRY_RUN,
       attemptId: DRY_RUN,
@@ -474,6 +503,7 @@ function cmdWitnessInput(cwd: string, flags: Parsed['flags'], out: Output): numb
     },
     declared.budgetCpuMs,
   );
+  const document = declared.resultMode === 'json-v1' ? { ...(input as object), resultVersion: 1, phase: 'main', applicability: 'REQUIRED' } : input;
   if (out.agent) out.json(document);
   else out.line(JSON.stringify(document, null, 2));
   return 0;
@@ -516,6 +546,7 @@ export async function main(argv: readonly string[]): Promise<number> {
       case 'stop': return printReply(out, await operatorCall(cwd, 'shutdown', {}), cwd, '*', 'done');
       case 'accept-manifest': return cmdAcceptManifest(cwd, out);
       case 'verify': return cmdVerify(parsed, out);
+      case 'evidence': return cmdEvidence(cwd, parsed, out);
       case 'witness-input': return cmdWitnessInput(cwd, parsed.flags, out);
       default: throw new UsageError(`unknown command: ${parsed.command}\n\n${HELP}`);
     }

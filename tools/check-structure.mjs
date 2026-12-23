@@ -116,9 +116,9 @@ const MODULE_MATRICES = {
     store: ['runtime/store'], dp1: ['runtime/dp1'], outbox: ['runtime/outbox'], engine: ['runtime/engine'],
     contracts: ['adapters/contracts'], 'in-memory': ['adapters/in-memory'], 'tool-sdk': ['adapters/tool-sdk'],
   },
-  'operator-auth | approval-channel | file-watcher | manifest | commands | host | server | main': {
+  'operator-auth | approval-channel | file-watcher | manifest | commands | host | server | evidence | main': {
     'operator-auth': ['adapters/operator-auth'], 'approval-channel': ['adapters/approval-channel'], 'file-watcher': ['adapters/file-watcher'],
-    manifest: ['adapters/manifest'], commands: ['adapters/commands', 'adapters/windows-python'], host: ['mcp/host'], server: ['mcp/server'], main: ['cli/main', 'cli/node-notice'],
+    manifest: ['adapters/manifest'], commands: ['adapters/commands', 'adapters/windows-python'], host: ['mcp/host'], server: ['mcp/server'], evidence: ['mcp/evidence'], main: ['cli/main', 'cli/node-notice'],
   },
 };
 const DECLARED = /^export\s+(?:declare\s+)?(?:async\s+)?(?:function|class|const|let|interface|type|enum)\s+(\w+)/gm;

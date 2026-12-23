@@ -59,7 +59,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory -Path $env:CERTAL_PAIR_ARCHIVES | Out-Null
-          foreach ($file in 'stopbar/-/stopbar-1.6.1.tgz', 'certal/-/certal-0.6.4.tgz', 'gdp-wired/-/gdp-wired-0.60.0.tgz') {
+          foreach ($file in 'stopbar/-/stopbar-1.6.1.tgz', 'certal/-/certal-0.6.5.tgz', 'gdp-wired/-/gdp-wired-0.60.0.tgz') {
             $out = Join-Path $env:CERTAL_PAIR_ARCHIVES (Split-Path -Leaf $file)
             Invoke-WebRequest "https://registry.npmjs.org/$file" -OutFile $out -TimeoutSec 60 -MaximumRetryCount 2
           }
