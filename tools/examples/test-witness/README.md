@@ -5,7 +5,7 @@ An exit code of 0 does not show that a test ran. `node --test` answers 0 for a f
 | Verdict | When |
 | --- | --- |
 | `PASS` | Every declared test file ran to its end, every required test passed, and nothing else failed |
-| `FAIL` | An assertion failed |
+| `FAIL` | An assertion of `node:assert` failed. An assertion of another library gives `UNKNOWN` |
 | `UNKNOWN` | A required test is missing, skipped, `todo` or ambiguous, a test file is missing, empty or ended early, a test broke without a failed assertion, the time ran out, or the report is absent, cut, inconsistent or from another run |
 
 Certal accepts only `PASS`. `FAIL` means that a test showed a wrong answer. `UNKNOWN` means that nothing was shown, also when the change itself throws a `TypeError`. Both reject the batch and count toward the failures in a row that halt a task.
