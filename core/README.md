@@ -85,6 +85,10 @@ The kernel takes time from `envelope.nowMs` and reaches storage only through `De
 | [e2e.cli-mcp.test.ts](tests/e2e.cli-mcp.test.ts) | The `certal` processes end to end: MCP over HTTP and stdio, a human cut-in, a signed approval, undo, the offline audit, the webhook channel |
 | [delivery.order.test.ts](tests/delivery.order.test.ts) | The order of the effects in a batch in both stores: refusal, unknown outcome, exhausted lookups, crash during a delivery |
 | [mcp.receipt.test.ts](tests/mcp.receipt.test.ts) | The receipt of a batch with reversed effects |
+| [mcp.consumer.test.ts](tests/mcp.consumer.test.ts) | The reference MCP client over stdio and HTTP, with lost replies and a server that ends during a delivery |
+| [witness.reference.test.ts](tests/witness.reference.test.ts) | The reference test witness: what gives `PASS`, `FAIL` and `UNKNOWN` |
+| [witness.evidence.test.ts](tests/witness.evidence.test.ts) | The evidence that the reference test witness keeps, and every change that its check finds |
+| [evidence.bundle.test.ts](tests/evidence.bundle.test.ts) | The report of an attempt, the export and the check of an evidence bundle, and the commands for them |
 | [probe.mutations.ts](tests/probe.mutations.ts) | Mutants. Each one breaks a rule in a copy of the sources, and the test suite must fail. |
 | [bench.human-lane.ts](tests/bench.human-lane.ts) | Latency of human edits under agent load |
 | [bench.cli.ts](tests/bench.cli.ts) | Cold start of `certal status --agent` and round trips of MCP calls |

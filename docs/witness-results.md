@@ -40,6 +40,12 @@ The `sha` field identifies the input snapshot. A Git commit identifier may only 
 
 Phase `main` and phase `probe` require separate results. Invalid JSON, absent or stale fields, invalid digest syntax, timeout, cancellation and nonzero process exit all give `UNKNOWN` in this mode. The execution result exposes `evidenceDigest`, optional `probeEvidenceDigest` and `applicability`.
 
+## Keep the evidence
+
+Certal records the digest and does not read or keep the evidence itself. A witness that wants a reviewer to see it writes the bytes to a file named `<digest>.json`. If the evidence is a JSON object that depends on further files, it lists their digests in a top-level `attachments` array, and each of them has a file with the same kind of name.
+
+`certal evidence export --artifacts <dir>` collects these files into an [evidence bundle](evidence-bundle.md), and names the ones it cannot find. The [reference test witness](../tools/examples/test-witness/README.md) keeps its evidence this way.
+
 ## Applicability and replay
 
 A host can pass a third argument to `runStage(context, signal, pathEvidence)`. It supplies `attemptId`, `verifyId`, `binding` and a list of relative `paths` for the whole proposed file change. Only supply paths from an independently checked scope. This describes the proposal. It does not assert that a separate working tree contains no other changes.
