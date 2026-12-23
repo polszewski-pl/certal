@@ -43,7 +43,7 @@ export interface AuditedLog {
  */
 export function withAuditedLog<T>(dbPath: string, use: (log: AuditedLog) => T, visit?: (state: KernelState) => void): T {
   const work = fs.mkdtempSync(path.join(os.tmpdir(), 'certal-verify-'));
-  let done = false;
+  let result: T;
   try {
     const copy = path.join(work, LOG_FILE);
     for (const suffix of ['', '-wal', '-shm']) {
@@ -59,16 +59,20 @@ export function withAuditedLog<T>(dbPath: string, use: (log: AuditedLog) => T, v
       } catch (error) {
         throw new LogError(String((error as Error).message ?? error));
       }
-      const result = use({ ...replayed, store, operatorKeys: Object.keys(keys) });
-      done = true;
-      return result;
+      result = use({ ...replayed, store, operatorKeys: Object.keys(keys) });
     } finally {
       store?.close();
     }
-  } finally {
-    // A database that could not be opened may stay locked on Windows. Its own error matters more.
-    try { fs.rmSync(work, { recursive: true, force: true }); } catch (error) { if (done) throw error; }
+  } catch (error) {
+    try {
+      fs.rmSync(work, { recursive: true, force: true });
+    } catch {
+      // A database that could not be opened may stay locked on Windows. Its own error matters more.
+    }
+    throw error;
   }
+  fs.rmSync(work, { recursive: true, force: true });
+  return result;
 }
 
 type Phase = 'main' | 'probe';

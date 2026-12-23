@@ -11,7 +11,6 @@ import { main } from '../cli/main.ts';
 import { exportEvidence, verifyEvidence } from '../mcp/evidence.ts';
 import { CertalHost } from '../mcp/host.ts';
 import { McpGateway, recoverReceipt } from '../mcp/server.ts';
-import { SQLiteStore } from '../runtime/index.ts';
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'certal-bundle-'));
 process.env.CERTAL_HOME = home;
@@ -79,10 +78,10 @@ async function setup(witness: Record<string, unknown> | null = {}, policy: Recor
     return assert.fail('the delivery did not end');
   };
   const edit = (objectId: string, field = 'name', scopeId = 'items') =>
-    host.runtime.submit(`edit-${now += 1}`, HUMAN, { kind: 'HumanEdit', scopeId, classId: 'item', objectId, field, value: 'x' });
+    host.runtime.submit(`edit-${++now}`, HUMAN, { kind: 'HumanEdit', scopeId, classId: 'item', objectId, field, value: 'x' });
   let count = 0;
   const bundle = (attemptId: string, artifacts: string | null = path.join(cwd, 'kept')) => {
-    const dir = path.join(cwd, `bundle-${count += 1}`);
+    const dir = path.join(cwd, `bundle-${++count}`);
     exportEvidence(path.join(cwd, '.certal/certal.db'), attemptId, artifacts, dir);
     return dir;
   };
@@ -510,7 +509,7 @@ test('every change of a bundle is found', async () => {
   const [attachment] = JSON.parse(fs.readFileSync(path.join(original, artifact), 'utf8')).attachments;
   let count = 0;
   const check = (change: (dir: string, write: (next: unknown) => void) => void) => {
-    const dir = path.join(home, `changed-${count += 1}`);
+    const dir = path.join(home, `changed-${++count}`);
     fs.cpSync(original, dir, { recursive: true });
     change(dir, (next) => fs.writeFileSync(path.join(dir, 'bundle.json'), JSON.stringify(next)));
     const { status, problems } = verifyEvidence(dir);
@@ -576,7 +575,9 @@ test('the command line exports and verifies a bundle', async () => {
     let out = '';
     const write = process.stdout.write;
     const writeError = process.stderr.write;
-    process.stdout.write = process.stderr.write = ((chunk: string) => { out += chunk; return true; }) as typeof process.stdout.write;
+    const collect = ((chunk: string) => { out += chunk; return true; }) as typeof process.stdout.write;
+    process.stdout.write = collect;
+    process.stderr.write = collect;
     try { return { code: await main([...args, '--cwd', s.cwd]), out }; } finally { process.stdout.write = write; process.stderr.write = writeError; }
   };
   const dir = path.join(s.cwd, 'out');

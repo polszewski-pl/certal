@@ -109,12 +109,13 @@ test('evidence does not transfer to another attempt, phase or setup', async (t) 
   assert.deepEqual(problems([main, probe, '--attempt', 'a2']), ['OTHER_ATTEMPT:main', 'OTHER_ATTEMPT:probe']);
   assert.deepEqual(problems([probe]), ['OTHER_PHASE:main']);
   assert.deepEqual(problems([main, main]), ['OTHER_PHASE:probe']);
-  for (const change of [
-    (record: Record<string, any>) => { record.verifyId = 'v2'; },
-    (record: Record<string, any>) => { record.binding.diffHash = 'other'; },
-    (record: Record<string, any>) => { record.files.checks['checks/price.test.mjs'] = sha256('other'); },
-    (record: Record<string, any>) => { record.node.sha256 = sha256('other'); },
-  ]) assert.deepEqual(problems([main, forge(p, probe, change)]), ['PHASES_DIFFER']);
+  const changes: Parameters<typeof forge>[2][] = [
+    (record) => { record.verifyId = 'v2'; },
+    (record) => { record.binding.diffHash = 'other'; },
+    (record) => { record.files.checks['checks/price.test.mjs'] = sha256('other'); },
+    (record) => { record.node.sha256 = sha256('other'); },
+  ];
+  for (const change of changes) assert.deepEqual(problems([main, forge(p, probe, change)]), ['PHASES_DIFFER']);
 });
 
 test('a verdict that its report does not support is rejected', async (t) => {
