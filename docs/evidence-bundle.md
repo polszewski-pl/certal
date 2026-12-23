@@ -22,12 +22,12 @@ A single "passed" would hide too much. The report keeps four findings apart, and
 | `coverage.status` | Which checks of the attempt can the bundle show? | `COMPLETE`, `PARTIAL`, `NONE` |
 | `delivery.status` | What became of the effects? | `NOT_COMMITTED`, `NOT_REQUESTED`, `PENDING`, `APPLIED`, `REFUSED`, `REVERSED`, `UNKNOWN` |
 
-- **Result.** `UNDONE` means that an undo restored every field of the batch, and `PARTLY_UNDONE` that it left a field that somebody had changed since. `OPEN` means that nothing has refused the attempt and nothing has accepted it. It can wait for an approval, or the agent has given it up.
-- **Trajectory.** It covers this attempt and the earlier attempts that led to it: those that proposed a change of the same object after its last accepted version. An undone batch does not count as accepted. `fromSeq` and `toSeq` are the first and the last log entry.
-  - `refusals` lists the steps of these attempts that Certal stopped. A wait for an approval is not a refusal. An accepted retry does not remove it. An agent that was stopped before it proposed anything has no objects in the log, so such a refusal counts for its next attempts until a batch is accepted in the scope.
-  - `outsideChanges` lists edits that were reported and undos in the scope during that time, on any object.
+- **Result.** `UNDONE` means that an undo restored every field of the batch, and `PARTLY_UNDONE` that it left a field that somebody had changed since. `REFUSED` means that Certal stopped the last step, or that the attempt was cancelled or halted. `OPEN` means that nobody has accepted or stopped the attempt. It can wait for an approval, or the agent has given it up.
+- **Trajectory.** It covers this attempt and what other attempts did to the same objects after the last accepted version, up to the decision. An undone batch does not count as accepted. `fromSeq` and `toSeq` are the first and the last log entry.
+  - `refusals` lists the steps that Certal stopped. An accepted retry does not remove a refusal. An attempt that waits for its own approval is not refused. While it waits, the task is paused, and a stopped step of another attempt is a refusal. An agent that was stopped before it proposed anything has no objects in the log, so that refusal counts for its next attempts until a batch is accepted in the scope.
+  - `outsideChanges` lists changes without a batch: reported edits and undos in the scope since the first of these attempts, and every edit of the same objects since their last accepted version. For an object that no batch has changed yet, that is every edit in the log.
 - **Coverage.** `gaps` names what is missing for the checks of this attempt. Export an earlier attempt to see the evidence of its checks.
-- **Delivery.** It comes from the original receipt. While the server still holds the batch, `receiptDigest` equals `evidence.evidenceDigest` in the reply of `certal_status`. The export starts no delivery.
+- **Delivery.** It has the status and the effects of the original receipt. Compare `effects` and `attempt.inputHash` with the reply of `certal_status` that the agent received. The export starts no delivery.
 
 | Gap | Meaning |
 | --- | --- |
@@ -69,6 +69,6 @@ The log does not hold requests that the gate refused before they became an event
 
 A witness that keeps files names each one after the SHA-256 of its bytes, with the extension `.json`. A JSON file can list the digests of further files in a top-level `attachments` array.
 
-Later work in the project does not change the report of an attempt that has ended. An undo, a delivery that ends later and an approval do.
+After the last delivery has ended, only an undo changes the report of an accepted batch. Other later work in the project does not.
 
 **Compatibility.** A change of the fields, of their values or of the way they are derived gets a new `version`. A reader must refuse a version that it does not know. Later versions of Certal keep checking version 1.

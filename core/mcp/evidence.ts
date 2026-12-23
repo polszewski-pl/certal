@@ -100,11 +100,10 @@ export interface EvidenceReport {
     readonly stages: readonly { readonly stage: string; readonly verdict: string; readonly evidence: Readonly<Partial<Record<Phase, string>>> }[];
     readonly gaps: readonly string[];
   };
-  /** What became of the effects, from the original receipt. */
+  /** What became of the effects, as in the original receipt. */
   readonly delivery: {
     readonly status: string;
     readonly effects: readonly { readonly effectId: string; readonly status: string }[];
-    readonly receiptDigest: string | null;
   };
 }
 
@@ -118,9 +117,16 @@ const accepts = ({ entry }: StoredLogRow): boolean => entry.kind === 'FinalizeBa
 /** The steps of an attempt that decide about its change. Leases only coordinate the agents. */
 const STEPS: readonly string[] = ['OpenAttempt', 'SubmitBatch', 'WitnessVerdict', 'FinalizeBatch', 'CancelAttempt'];
 
-/** Certal stopped a step of an attempt. A wait for an approval is not a refusal. */
-const refuses = ({ entry: { kind, decision } }: StoredLogRow): boolean =>
-  STEPS.includes(kind) && decision.code !== 'ALLOW' && !(decision.code === 'PAUSE' && /^[A-Z_]*APPROVAL(_REQUIRED)?$/.test(decision.reason));
+const waits = ({ entry: { decision } }: StoredLogRow): boolean => decision.code === 'PAUSE' && /^[A-Z_]*APPROVAL(_REQUIRED)?$/.test(decision.reason);
+
+/**
+ * The steps that Certal stopped. A wait for an approval is not a refusal. While one attempt waits, the task is
+ * paused, and the steps of all others stop with the same reason. So only an attempt that asked for the approval waits.
+ */
+function refusedIn(rows: readonly StoredLogRow[]): readonly StoredLogRow[] {
+  const asked = new Set(rows.filter((row) => row.entry.applied && waits(row)).map(attemptOf));
+  return rows.filter((row) => STEPS.includes(row.entry.kind) && row.entry.decision.code !== 'ALLOW' && !(waits(row) && asked.has(attemptOf(row))));
+}
 
 interface Attempt {
   readonly rows: readonly StoredLogRow[];
@@ -134,7 +140,7 @@ interface Attempt {
 function attemptsIn(rows: readonly StoredLogRow[]): ReadonlyMap<string, Attempt> {
   const byId = Map.groupBy(rows.filter((row) => attemptOf(row) !== null), (row) => attemptOf(row) as string);
   const undos = new Map(rows.flatMap(({ entry, envelope: { event } }) =>
-    event.kind === 'OriginUndo' && entry.applied && entry.undoReport !== undefined && entry.undoReport.appliedFields.length > 0
+    event.kind === 'OriginUndo' && entry.undoReport !== undefined && entry.undoReport.appliedFields.length > 0
       ? [[event.batchId, { seq: entry.serverSeq, all: entry.undoReport.skippedConflicts.length === 0 }] as const] : []));
   return new Map([...byId].map(([id, own]) => {
     const accepted = own.find(accepts);
@@ -148,35 +154,47 @@ function attemptsIn(rows: readonly StoredLogRow[]): ReadonlyMap<string, Attempt>
   }));
 }
 
-/**
- * The attempts that led to this one: they proposed a change of the same object after its last accepted version.
- * An attempt that was stopped before it proposed anything counts for its agent, since the last accepted batch of the scope.
- */
-function earlierAttempts(own: Attempt, others: readonly Attempt[]): readonly Attempt[] {
+type LastAccepted = ReadonlyMap<string | undefined, number>;
+
+/** For every object of the attempt, and for the whole scope under `undefined`, the last batch that was accepted before it. */
+function lastAccepted(own: Attempt, others: readonly Attempt[]): LastAccepted {
   const from = seqOf(own.rows[0] as StoredLogRow);
   const settled = others.filter(({ acceptedAt, undone }) => acceptedAt !== null && acceptedAt < from && (undone === null || undone.seq > from));
-  const lastOf = (list: readonly Attempt[]) => list.reduce((last, { acceptedAt }) => Math.max(last, acceptedAt ?? 0), 0);
-  const settledAt = new Map([...own.objects].map((object) => [object, lastOf(settled.filter(({ objects }) => objects.has(object)))]));
-  const scopeSettledAt = lastOf(settled);
-  return others.filter((other) => {
-    const last = seqOf(other.rows.at(-1) as StoredLogRow);
-    if (settled.includes(other) || seqOf(other.rows[0] as StoredLogRow) > from) return false;
-    if (other.objects.size === 0) return other.agentId === own.agentId && last > scopeSettledAt && other.rows.some(refuses);
-    return [...settledAt].some(([object, seq]) => other.objects.has(object) && last > seq);
+  const last = (list: readonly Attempt[]) => list.reduce((seq, { acceptedAt }) => Math.max(seq, acceptedAt ?? 0), 0);
+  return new Map([[undefined, last(settled)], ...[...own.objects].map((object) => [object, last(settled.filter(({ objects }) => objects.has(object)))] as const)]);
+}
+
+/**
+ * What other attempts did to the same objects after their last accepted version.
+ * An attempt that was stopped before it proposed anything counts for its agent, since the last accepted batch of the scope.
+ */
+function relatedRows(own: Attempt, others: readonly Attempt[], accepted: LastAccepted): readonly StoredLogRow[] {
+  return others.flatMap(({ rows, agentId, objects }) => {
+    const shared = objects.size > 0 ? [...own.objects].filter((object) => objects.has(object))
+      : agentId === own.agentId && refusedIn(rows).length > 0 ? [undefined] : [];
+    const since = shared.reduce((seq, object) => Math.min(seq, accepted.get(object) ?? 0), Number.POSITIVE_INFINITY);
+    return rows.filter((row) => seqOf(row) > since);
   });
 }
 
-function trajectoryOf(own: Attempt, earlier: readonly Attempt[], scope: readonly StoredLogRow[], toSeq: number): EvidenceReport['trajectory'] {
-  const steps = [own, ...earlier].flatMap(({ rows }) => rows).filter((row) => seqOf(row) <= toSeq).sort((a, b) => seqOf(a) - seqOf(b));
-  const fromSeq = seqOf(steps[0] as StoredLogRow);
-  const refusals = steps.filter(refuses).map((row) => ({
+function trajectoryOf(own: Attempt, others: readonly Attempt[], scope: readonly StoredLogRow[], toSeq: number): EvidenceReport['trajectory'] {
+  const accepted = lastAccepted(own, others);
+  const rows = [...own.rows, ...relatedRows(own, others, accepted)].filter((row) => seqOf(row) <= toSeq).sort((a, b) => seqOf(a) - seqOf(b));
+  const start = seqOf(rows[0] as StoredLogRow);
+  const refusals = refusedIn(rows).map((row) => ({
     seq: seqOf(row), attemptId: attemptOf(row) as string, kind: row.entry.kind, decision: row.entry.decision.code, reason: row.entry.decision.reason,
   }));
-  // A reported edit took place, also when the halted task did not take it over.
-  const outsideChanges = scope.filter((row) => seqOf(row) >= fromSeq && seqOf(row) <= toSeq).flatMap(({ entry, envelope: { event } }) =>
-    event.kind === 'HumanEdit' || (event.kind === 'OriginUndo' && entry.applied)
-      ? [{ seq: entry.serverSeq, actorId: entry.origin.actorId, kind: event.kind, target: event.kind === 'HumanEdit' ? event.objectId : event.batchId }] : []);
-  return { status: outsideChanges.length > 0 ? 'OUTSIDE_CHANGE' : refusals.length > 0 ? 'REFUSALS' : 'CLEAN', fromSeq, toSeq, refusals, outsideChanges };
+  const outsideChanges = scope.flatMap(({ entry, envelope: { event } }): EvidenceReport['trajectory']['outsideChanges'] => {
+    const { serverSeq: seq, origin: { actorId } } = entry;
+    if (seq > toSeq) return [];
+    // A reported edit took place, also when the halted task did not take it over.
+    if (event.kind === 'HumanEdit' && (seq >= start || seq > (accepted.get(event.objectId) ?? seq))) return [{ seq, actorId, kind: event.kind, target: event.objectId }];
+    return event.kind === 'OriginUndo' && entry.applied && seq >= start ? [{ seq, actorId, kind: event.kind, target: event.batchId }] : [];
+  });
+  return {
+    status: outsideChanges.length > 0 ? 'OUTSIDE_CHANGE' : refusals.length > 0 ? 'REFUSALS' : 'CLEAN',
+    fromSeq: Math.min(start, outsideChanges[0]?.seq ?? start), toSeq, refusals, outsideChanges,
+  };
 }
 
 /** The digests of further files that a kept file names in its `attachments`. */
@@ -231,11 +249,12 @@ function evidenceReport({ store }: AuditedLog, last: LastStates, attemptId: stri
   const { taskId, toolId, scopeId, executorId: agentId } = opened.envelope.event;
 
   const scope = log.filter(({ entry }) => entry.scopeId === scopeId);
-  const attempts = attemptsIn(scope);
-  const own = attempts.get(attemptId) as Attempt;
+  const own = attemptsIn(scope).get(attemptId) as Attempt;
   const committed = own.rows.find(accepts);
   const decided = committed ?? (own.rows.findLast(({ entry }) => STEPS.includes(entry.kind)) as StoredLogRow);
   const toSeq = seqOf(decided);
+  // What another attempt did after the decision is not part of the way there.
+  const others = [...attemptsIn(scope.filter((row) => seqOf(row) <= toSeq))].flatMap(([id, attempt]) => (id === attemptId ? [] : [attempt]));
 
   const batches = own.rows.filter(({ entry }) => entry.kind === 'SubmitBatch');
   const submitted = batches.findLast(({ entry }) => entry.applied) ?? batches.at(-1);
@@ -245,7 +264,7 @@ function evidenceReport({ store }: AuditedLog, last: LastStates, attemptId: stri
 
   const status = last.attempt && [...last.attempt.activeAttempts, ...last.attempt.recentArchivedAttempts].find((attempt) => attempt.attemptId === attemptId)?.status;
   const outcome = committed ? (own.undone ? (own.undone.all ? 'UNDONE' : 'PARTLY_UNDONE') : 'ACCEPTED')
-    : status === 'ABORTED' || status === 'HALTED' || refuses(decided) ? 'REFUSED' : 'OPEN';
+    : status === 'ABORTED' || status === 'HALTED' || refusedIn(own.rows).includes(decided) ? 'REFUSED' : 'OPEN';
   const receipt = last.batch && recoverReceipt(last.batch, store, agentId, { attemptId });
 
   return {
@@ -256,15 +275,14 @@ function evidenceReport({ store }: AuditedLog, last: LastStates, attemptId: stri
       policyHash: hashCanonical('policy_history', 1, policies),
     },
     result: { outcome, decision: decided.entry.decision.code, reason: decided.entry.decision.reason, seq: toSeq },
-    trajectory: trajectoryOf(own, earlierAttempts(own, [...attempts].flatMap(([id, attempt]) => (id === attemptId ? [] : [attempt]))), scope, toSeq),
+    trajectory: trajectoryOf(own, others, scope, toSeq),
     coverage: coverageOf(own.rows, required, read),
     delivery: receipt
       ? {
           status: receipt.deliveryStatus === 'NONE' ? 'NOT_REQUESTED' : receipt.recoveryStatus ?? 'UNKNOWN',
           effects: receipt.effects ?? [],
-          receiptDigest: receipt.evidence?.evidenceDigest ?? null,
         }
-      : { status: 'NOT_COMMITTED', effects: [], receiptDigest: null },
+      : { status: 'NOT_COMMITTED', effects: [] },
   };
 }
 

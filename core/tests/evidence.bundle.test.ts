@@ -15,9 +15,15 @@ import { SQLiteStore } from '../runtime/index.ts';
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'certal-bundle-'));
 process.env.CERTAL_HOME = home;
-after(() => fs.promises.rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
+const hosts: CertalHost[] = [];
+after(() => {
+  // A host that a failed test left open would keep the process alive.
+  for (const host of hosts) host.close();
+  return fs.promises.rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+});
 
 const HUMAN = { origin: { kind: 'Human', actorId: 'operator' }, roles: ['operator'], authMethod: 'session' } as const;
+const SYSTEM = { origin: { kind: 'System', actorId: 'certal-runtime' }, roles: ['system'], authMethod: 'internal' } as const;
 const sha256 = (bytes: string | Buffer) => createHash('sha256').update(bytes).digest('hex');
 
 /** Answers with the verdict in the proposed value, and keeps a record with one attachment for each phase. */
@@ -48,18 +54,19 @@ async function setup(witness: Record<string, unknown> | null = {}, policy: Recor
   }));
   let now = Date.now();
   const host = await CertalHost.open({ cwd, serveOperator: false, watch: false, clock: () => now });
+  hosts.push(host);
   const gate = new McpGateway(host);
 
-  const propose = async (value: string, toolId = 'save', key?: string, scopeId = 'items', object = '1', field = 'name') => {
-    const { attemptId = '' } = await gate.leaseAcquire('alice', { scopeId });
+  const propose = async (value: string, toolId = 'save', key?: string, scopeId = 'items', object = '1', field = 'name', agent = 'alice') => {
+    const { attemptId = '' } = await gate.leaseAcquire(agent, { scopeId });
     const effect = key === undefined ? {} : { effect: { key, payload: { key }, inversePayload: {} } };
-    const reply = await gate.proposeBatch('alice', { attemptId, toolId, ops: [{ objectId: `${scopeId}/${object}`, field, value, ...effect }] });
+    const reply = await gate.proposeBatch(agent, { attemptId, toolId, ops: [{ objectId: `${scopeId}/${object}`, field, value, ...effect }] });
     if (value === 'PASS') assert.equal(reply.decision, 'ALLOW', reply.reason);
     return attemptId;
   };
-  const accept = async (value = 'PASS', toolId?: string, key?: string, scopeId?: string, object?: string, field?: string) => {
-    const attemptId = await propose(value, toolId, key, scopeId, object, field);
-    const reply = await gate.finalizeBatch('alice', { attemptId });
+  const accept = async (value = 'PASS', toolId?: string, key?: string, scopeId?: string, object?: string, field?: string, agent = 'alice') => {
+    const attemptId = await propose(value, toolId, key, scopeId, object, field, agent);
+    const reply = await gate.finalizeBatch(agent, { attemptId });
     assert.equal(reply.decision, 'ALLOW', reply.reason);
     return attemptId;
   };
@@ -111,7 +118,7 @@ test('a delivered batch has four separate findings, and its bundle holds without
   assert.deepEqual([report.coverage.status, report.coverage.gaps], ['COMPLETE', []]);
   assert.deepEqual(Object.keys(report.coverage.stages[0]?.evidence ?? {}), ['main', 'probe']);
   assert.deepEqual([report.delivery.status, report.delivery.effects.length], ['APPLIED', 1]);
-  assert.equal(report.delivery.receiptDigest, receipt.evidence?.evidenceDigest);
+  assert.deepEqual(report.delivery.effects, receipt.effects);
   assert.deepEqual([report.attempt.agentId, report.attempt.toolId, report.attempt.inputHash], ['alice', 'send', receipt.inputHash]);
   assert.equal(before.filter(([file]) => /^evidence.[a-f0-9]{64}\.json$/.test(file ?? '')).length, 4);
 });
@@ -204,7 +211,7 @@ test('later entries do not change what a report says', async () => {
   const attemptId = await s.accept();
   const before = s.report(s.bundle(attemptId));
   await s.propose('FAIL');
-  await s.host.systemPort.submit('policy', { origin: { kind: 'System', actorId: 'certal-runtime' }, roles: ['system'], authMethod: 'internal' }, { kind: 'PolicyUpdated', policy: { requiredWitnessStages: ['L0', 'L1'] } });
+  await s.host.systemPort.submit('policy', SYSTEM, { kind: 'PolicyUpdated', policy: { requiredWitnessStages: ['L0', 'L1'] } });
   assert.deepEqual(s.host.runtime.getState().policy.requiredWitnessStages, ['L0', 'L1']);
   assert.deepEqual(s.report(s.bundle(attemptId)), before);
   s.host.close();
@@ -240,14 +247,96 @@ test('a spent budget is a refusal, and a wait for an approval is not', async () 
 test('what the operator does is told apart from a refusal', async () => {
   const s = await setup();
   await s.propose('FAIL');
-  await s.host.operatorCommand('halt', { reason: 'look at this' });
+  assert.equal((await s.host.operatorCommand('halt', { scopeId: '*', reason: 'look at this' })).ok, true);
   await s.edit('items/1'); // not taken over by the halted task, but it took place
-  await s.host.operatorCommand('reset', { reason: 'continue' });
+  assert.equal((await s.host.operatorCommand('reset', { scopeId: '*', reason: 'continue' })).ok, true);
   s.wait(3_600_000);
   const { trajectory } = s.report(s.bundle(await s.accept()));
   assert.equal(trajectory.status, 'OUTSIDE_CHANGE');
   assert.deepEqual(trajectory.refusals.map(({ reason }) => reason), ['WITNESS_FAIL']);
   assert.deepEqual(trajectory.outsideChanges.map(({ kind, target }) => [kind, target]), [['HumanEdit', 'items/1']]);
+  s.host.close();
+});
+
+test('an edit of the object after its last accepted version counts, and one of another object does not', async () => {
+  const s = await setup();
+  await s.accept();
+  await s.edit('items/1');
+  await s.edit('items/2');
+  s.wait(3_600_000);
+  const { trajectory } = s.report(s.bundle(await s.accept()));
+  assert.deepEqual([trajectory.status, trajectory.outsideChanges.map(({ target }) => target)], ['OUTSIDE_CHANGE', ['items/1']]);
+  assert.equal(trajectory.fromSeq, trajectory.outsideChanges[0]?.seq);
+  assert.equal(s.report(s.bundle(await s.accept())).trajectory.status, 'CLEAN');
+  s.host.close();
+});
+
+test('only the attempt that asked for an approval waits for it', async () => {
+  const s = await setup();
+  const first = await s.propose('FAIL', undefined, undefined, 'other', '1', undefined, 'bob');
+  await s.host.systemPort.submit('ladder', SYSTEM, { kind: 'PolicyUpdated', policy: { enforceAutonomyLadder: true } });
+  const waiting = await s.propose('PASS wait');
+  assert.deepEqual([s.host.runtime.getState().taskStatus, s.report(s.bundle(waiting)).result.outcome], ['PAUSED', 'OPEN']);
+  const { attemptId = '' } = await s.gate.leaseAcquire('bob', { scopeId: 'other' });
+  assert.equal(attemptId, '');
+  assert.equal((await s.host.runtime.submit('open-bob', { origin: { kind: 'Agent', actorId: 'bob', taskId: 't', attemptId: 'stopped' }, roles: ['executor'], authMethod: 'mcp' }, {
+    kind: 'OpenAttempt', attemptId: 'stopped', taskId: 't', toolId: 'save', clusterId: 'c', executorId: 'bob', scopeId: 'other', classId: 'item', expectedScopeHash: 'x',
+  })).decision.code, 'PAUSE');
+  const { result, trajectory } = s.report(s.bundle('stopped'));
+  assert.deepEqual([result.outcome, result.decision, trajectory.refusals.map((refusal) => refusal.attemptId)], ['REFUSED', 'PAUSE', ['stopped']]);
+  assert.equal(s.report(s.bundle(first)).result.outcome, 'REFUSED');
+  s.host.close();
+});
+
+test('coordination between agents and the work of others leave the history clean', async () => {
+  const s = await setup();
+  const undone = await s.accept('PASS', undefined, undefined, undefined, '2');
+  assert.equal((await s.host.operatorCommand('undo', { batchId: undone })).ok, true);
+  const held = await s.propose('PASS', undefined, undefined, undefined, '3');
+  assert.equal((await s.gate.leaseAcquire('bob', { scopeId: 'items' })).decision, 'REJECT');
+  assert.equal((await s.gate.finalizeBatch('alice', { attemptId: held })).decision, 'ALLOW');
+  const stop = (agent: string) => s.host.runtime.submit(`open-${agent}`, { origin: { kind: 'Agent', actorId: agent, taskId: 't', attemptId: `lost-${agent}` }, roles: ['executor'], authMethod: 'mcp' }, {
+    kind: 'OpenAttempt', attemptId: `lost-${agent}`, taskId: 't', toolId: 'save', clusterId: 'c', executorId: agent, scopeId: 'items', classId: 'item', expectedScopeHash: 'x',
+  });
+  assert.equal((await stop('bob')).decision.code, 'REJECT');
+  await s.accept('PASS', undefined, undefined, undefined, '4');
+  assert.equal((await stop('carol')).decision.code, 'REJECT');
+  // Before this batch: an undo and refusals that belong to other objects, to an earlier version of the scope or to another agent.
+  const { trajectory } = s.report(s.bundle(await s.accept('PASS', undefined, undefined, undefined, '1', undefined, 'bob')));
+  assert.deepEqual(trajectory, { status: 'CLEAN', fromSeq: trajectory.fromSeq, toSeq: trajectory.toSeq, refusals: [], outsideChanges: [] });
+  s.host.close();
+});
+
+test('an undo that Certal refused changed nothing', async () => {
+  const s = await setup();
+  const batchId = await s.accept();
+  await s.edit('items/1');
+  s.wait(3_600_000);
+  const attemptId = await s.propose('PASS');
+  assert.equal((await s.host.operatorCommand('undo', { batchId, compensationPolicy: 'ABORT_ON_CONFLICT' })).ok, false);
+  const { trajectory } = s.report(s.bundle(attemptId));
+  await s.gate.finalizeBatch('alice', { attemptId });
+  assert.deepEqual(s.report(s.bundle(attemptId)).trajectory.outsideChanges.map(({ kind }) => kind), ['HumanEdit']);
+  assert.equal(trajectory.status, 'OUTSIDE_CHANGE');
+  s.host.close();
+});
+
+test('the report names the proposal that was taken over, not a later one', async () => {
+  const s = await setup();
+  const attemptId = await s.propose('PASS');
+  await s.gate.proposeBatch('alice', { attemptId, toolId: 'save', ops: [{ objectId: 'items/1', field: 'name', value: 'PASS later' }] });
+  await s.gate.finalizeBatch('alice', { attemptId });
+  const { attempt } = s.report(s.bundle(attemptId));
+  assert.equal(attempt.inputHash, recoverReceipt(s.host.runtime.getState(), s.host.runtime.getStore(), 'alice', { attemptId }).inputHash);
+  s.host.close();
+});
+
+test('a cancelled attempt has ended without a refused step', async () => {
+  const s = await setup();
+  const attemptId = await s.propose('PASS');
+  assert.equal((await s.host.runtime.submit('cancel', HUMAN, { kind: 'CancelAttempt', attemptId, reason: 'not needed' })).decision.code, 'ALLOW');
+  const { result, trajectory } = s.report(s.bundle(attemptId));
+  assert.deepEqual([result.outcome, result.decision, result.reason, trajectory.status], ['REFUSED', 'ALLOW', 'ATTEMPT_CANCELLED', 'CLEAN']);
   s.host.close();
 });
 
@@ -294,15 +383,15 @@ test('a report stays the same after the state has dropped the attempt', async ()
   const s = await setup(null, { maxAttempts: 1_000 });
   const delivered = await s.accept('PASS', 'send', 'k1');
   await s.settled(delivered);
-  await s.edit('items/9');
-  const refused = await s.propose('BLOCKED', undefined, undefined, undefined, '9');
-  const before = [delivered, refused].map((attemptId) => s.report(s.bundle(attemptId)));
-  assert.deepEqual(before.map(({ delivery }) => delivery.status), ['APPLIED', 'NOT_COMMITTED']);
+  const cancelled = await s.propose('PASS', undefined, undefined, undefined, '9');
+  await s.host.runtime.submit('cancel', HUMAN, { kind: 'CancelAttempt', attemptId: cancelled, reason: 'not needed' });
+  const before = [delivered, cancelled].map((attemptId) => s.report(s.bundle(attemptId)));
+  assert.deepEqual(before.map(({ result, delivery }) => [result.outcome, delivery.status]), [['ACCEPTED', 'APPLIED'], ['REFUSED', 'NOT_COMMITTED']]);
   s.wait(7 * 24 * 3_600_000);
   for (let i = 0; i < 135; i += 1) await s.accept('PASS', undefined, undefined, undefined, '2');
   const state = s.host.runtime.getState();
-  assert.ok(!state.batches.some((batch) => batch.batchId === delivered) && !state.recentArchivedAttempts.some((attempt) => attempt.attemptId === refused));
-  assert.deepEqual([delivered, refused].map((attemptId) => s.report(s.bundle(attemptId))), before);
+  assert.ok(!state.batches.some((batch) => batch.batchId === delivered) && !state.recentArchivedAttempts.some((attempt) => attempt.attemptId === cancelled));
+  assert.deepEqual([delivered, cancelled].map((attemptId) => s.report(s.bundle(attemptId))), before);
   s.host.close();
 });
 
@@ -425,27 +514,41 @@ test('the command line exports and verifies a bundle', async () => {
   assert.match((await cli('evidence', 'export', '--attempt', 'nobody', '--out', 'x')).out, /ATTEMPT_NOT_FOUND/);
 });
 
+/** Every attempt of one log, with its report, as release 0.7.0 derived it. */
+interface Recorded {
+  readonly schema: readonly string[];
+  readonly tables: Readonly<Record<string, readonly Record<string, string | number | null>[]>>;
+  readonly evidence: readonly string[];
+  readonly lastEntryHash: string;
+  readonly reports: readonly { readonly attempt: { readonly attemptId: string }; readonly coverage: { readonly stages: readonly { readonly evidence: Record<string, string> }[] } }[];
+}
+
 // The compatibility rule of docs/evidence-bundle.md. If this test fails, the way a report is derived has changed: use a new version.
-test('a recorded bundle of version 1 still holds', () => {
-  const { index, evidence, tables } = JSON.parse(fs.readFileSync(new URL('./fixtures/evidence-bundle-v1.json', import.meta.url), 'utf8')) as
-    { index: Record<string, unknown>; evidence: string[]; tables: Record<string, Record<string, string | number | null>[]> };
-  const dir = path.join(home, 'version-1');
-  fs.mkdirSync(path.join(dir, 'evidence'), { recursive: true });
-  const files: Record<string, string> = {};
-  for (const text of evidence) {
-    fs.writeFileSync(path.join(dir, `evidence/${sha256(text)}.json`), text);
-    files[`evidence/${sha256(text)}.json`] = sha256(text);
-  }
-  const log = path.join(dir, 'certal.db');
-  new SQLiteStore(log).close();
+test('recorded bundles of version 1 still hold', () => {
+  const { schema, tables, evidence, lastEntryHash, reports } = JSON.parse(fs.readFileSync(new URL('./fixtures/evidence-bundle-v1.json', import.meta.url), 'utf8')) as Recorded;
+  const log = path.join(home, 'version-1.db');
   const db = new DatabaseSync(log);
-  db.exec('PRAGMA journal_mode = DELETE; DELETE FROM meta');
+  for (const statement of schema) db.exec(statement);
   for (const [table, rows] of Object.entries(tables)) {
     for (const row of rows) db.prepare(`INSERT INTO ${table} (${Object.keys(row).join()}) VALUES (${Object.keys(row).map(() => '?').join()})`).run(...Object.values(row));
   }
   db.close();
-  fs.writeFileSync(path.join(dir, 'bundle.json'), JSON.stringify({ ...index, files: { ...files, 'certal.db': sha256(fs.readFileSync(log)) } }));
-  const { status, problems, report } = verifyEvidence(dir);
-  assert.deepEqual([status, problems], ['VERIFIED', []]);
-  assert.deepEqual(report, index.report);
+  const texts = new Map(evidence.map((text) => [sha256(text), text]));
+  for (const report of reports) {
+    const dir = path.join(home, `version-1-${report.attempt.attemptId}`);
+    fs.mkdirSync(path.join(dir, 'evidence'), { recursive: true });
+    fs.copyFileSync(log, path.join(dir, 'certal.db'));
+    const files: Record<string, string> = { 'certal.db': sha256(fs.readFileSync(log)) };
+    const add = (digest: string) => {
+      const text = texts.get(digest);
+      if (text === undefined || files[`evidence/${digest}.json`] !== undefined) return;
+      fs.writeFileSync(path.join(dir, `evidence/${digest}.json`), text);
+      files[`evidence/${digest}.json`] = digest;
+      for (const attachment of JSON.parse(text).attachments ?? []) add(attachment);
+    };
+    for (const stage of report.coverage.stages) for (const digest of Object.values(stage.evidence)) add(digest);
+    fs.writeFileSync(path.join(dir, 'bundle.json'), JSON.stringify({ format: 'certal-evidence', version: 1, createdBy: 'certal 0.7.0', lastEntryHash, files, report }));
+    const found = verifyEvidence(dir);
+    assert.deepEqual([found.status, found.problems], ['VERIFIED', []], report.attempt.attemptId);
+  }
 });
