@@ -12,7 +12,7 @@ Certal accepts only `PASS`. `FAIL` means that a test showed a wrong answer. `UNK
 
 ## Set it up
 
-It needs Node 24 or newer and no packages. Copy [witness.mjs](witness.mjs), [judge.mjs](judge.mjs) and [report.mjs](report.mjs) into one directory, here `witness/`. The operator owns that directory, the configuration, the checks and the known bad version. Keep them out of every scope that an agent may write.
+It needs Node 24 or newer and no packages. Copy the `.mjs` files of this example into one directory, here `witness/`. The operator owns that directory, the configuration, the checks, the known bad version and the evidence. Keep them out of every scope that an agent may write.
 
 `witness.json`:
 
@@ -25,7 +25,8 @@ It needs Node 24 or newer and no packages. Copy [witness.mjs](witness.mjs), [jud
   "checks": "checks",
   "tests": ["checks/price.test.mjs"],
   "required": ["cents > rounds 0.29 to 29"],
-  "knownBad": "known-bad"
+  "knownBad": "known-bad",
+  "evidence": "evidence"
 }
 ```
 
@@ -39,6 +40,7 @@ It needs Node 24 or newer and no packages. Copy [witness.mjs](witness.mjs), [jud
 | `required` | Tests that must run and pass. Join the names of suites and tests with ` > `. |
 | `minPassed` | Optional. The smallest number of passed tests. The default is the number of required tests. |
 | `knownBad` | A version of the files with the defect that the tests must find, under the same relative paths |
+| `evidence` | Optional. The directory that keeps the evidence. It must lie outside all other paths of this file. |
 
 All paths are relative to the directory of `certal.json` and use forward slashes.
 
@@ -74,17 +76,40 @@ With the default policy a new tool starts in SHADOW, so a batch that passes stil
 3. It runs the tests with a small environment and a time limit, and judges the report.
 4. The probe repeats this with the known bad version. The same tests must find a failed assertion there. If they do not, the batch gets `UNKNOWN`, because the tests cannot see the defect.
 
-The reason of each verdict is the first word on stderr, such as `REQUIRED_TEST_NOT_RUN`. `evidenceDigest` is the SHA-256 of the report. The witness does not keep the report.
+The witness writes the reason of each verdict to stderr, such as `REQUIRED_TEST_NOT_RUN`.
+
+## Keep and check the evidence
+
+`evidenceDigest` is the SHA-256 of a record. The record names the attempt, the proposal, the verdict with its reason, the digest of the test report, and the digests of everything that decided the verdict: `certal.json`, the configuration, the scripts of the witness, the checks, the known bad version, the tested files and the Node executable. Certal writes the digests of both phases to its audit log, in the operation id of the witness entry.
+
+With `evidence` set, the witness keeps each record and report in a file named after its digest. If it cannot write them, the verdict is `UNKNOWN`. Check them later, also on another machine:
+
+```sh
+node witness/verify.mjs evidence <main digest> <probe digest> --attempt <attempt id>
+```
+
+The check runs no test and writes nothing. It compares the digests, judges the report again and requires both phases to describe the same attempt and setup.
+
+| Exit code | `status` | Meaning |
+| --- | --- | --- |
+| 0 | `VERIFIED` | The evidence is complete and supports the recorded verdicts. The verdict itself can be `UNKNOWN`. |
+| 1 | `REJECTED` | Something was changed, belongs to another attempt or does not support the verdict. `problems` says what. |
+| 2 | `INCOMPLETE` | A record or a report is missing |
+
+Add `--current witness.json` in the project to ask if the evidence still describes it. Any changed file of the setup, another Node executable or a project that differs from the tested files gives `NOT_CURRENT` with the name, also when the command in `certal.json` stays the same. Do not reuse such evidence.
+
+A report contains the names of your tests. To share a result without them, send only the record. Its check is then `INCOMPLETE`, and the digest still identifies the full report.
 
 ## Limits
 
 - The tests load the change in their own process. They find mistakes. Code that wants to deceive can forge test results or read files of the same user. Run untrusted code in a container or under another account.
 - The witness deletes nothing in your project and does not check the files listed in `copy`. Other uncommitted work in them takes part in the run.
+- The evidence is as trustworthy as the digest you compare it with. Take the digest from the audit log, not from the evidence directory.
 - It checks new content for a file. A proposal to delete a file gets `UNKNOWN`.
 - Packages from `node_modules` are available only when `copy` lists that directory.
 
 From the Certal checkout, run the scenarios with real test files.
 
 ```sh
-node --test core/tests/witness.reference.test.ts
+node --test core/tests/witness.reference.test.ts core/tests/witness.evidence.test.ts
 ```

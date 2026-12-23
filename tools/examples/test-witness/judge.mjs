@@ -5,13 +5,13 @@ const isObject = (value) => typeof value === 'object' && value !== null && !Arra
 const isTest = (test) => isObject(test) && typeof test.name === 'string' && (test.kind === 'test' || test.kind === 'file') && OUTCOMES.includes(test.outcome);
 
 /**
- * `expected` has the `run` id, the `exitCode` of the test runner, the `required` test names and `minPassed`.
+ * `expected` has the `id` of the run, the `exitCode` of the test runner, the `required` test names and `minPassed`.
  * FAIL needs an assertion that failed in this run. PASS needs every required test. Anything else is UNKNOWN.
  */
 export function judge(report, expected) {
   const unknown = (reason) => ({ verdict: 'UNKNOWN', reason });
   if (!isObject(report) || report.version !== 1 || !isObject(report.counts) || !Array.isArray(report.tests) || !report.tests.every(isTest)) return unknown('INVALID_REPORT');
-  if (report.run !== expected.run) return unknown('REPORT_OF_ANOTHER_RUN');
+  if (report.run !== expected.id) return unknown('REPORT_OF_ANOTHER_RUN');
 
   const { counts, tests } = report;
   const count = (outcome) => tests.filter((test) => test.outcome === outcome).length;
@@ -32,4 +32,10 @@ export function judge(report, expected) {
   }
   if (executed.filter((test) => test.outcome === 'passed').length < expected.minPassed) return unknown('TOO_FEW_TESTS');
   return { verdict: 'PASS', reason: 'REQUIRED_TESTS_PASSED' };
+}
+
+/** The verdict of a phase. The probe passes when the same tests reject the known bad version. */
+export function conclude(phase, result) {
+  if (phase !== 'probe') return result;
+  return result.verdict === 'FAIL' ? { verdict: 'PASS', reason: 'KNOWN_BAD_VERSION_REJECTED' } : { verdict: 'UNKNOWN', reason: 'KNOWN_BAD_VERSION_NOT_REJECTED' };
 }

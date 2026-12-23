@@ -1,36 +1,18 @@
 // A witness that runs declared tests against the proposed files. Usage: node witness.mjs <config.json>
 import { spawnSync } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { judge } from './judge.mjs';
+import { Inconclusive, need, readConfig } from './config.mjs';
+import { describeFiles, describeNode, keep, sha256 } from './evidence.mjs';
+import { conclude, judge } from './judge.mjs';
 
 const RESERVE_MS = 1000;
 const ENVIRONMENT = ['PATH', 'SystemRoot', 'TEMP', 'TMP', 'TMPDIR'];
-const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
 
-class Inconclusive extends Error {}
-const need = (condition, reason) => { if (!condition) throw new Inconclusive(reason); };
-
-/** A relative path with forward slashes that stays in the project. */
-const isInside = (file) => typeof file === 'string' && file !== '' && !path.isAbsolute(file) && !/[\\:]/.test(file) &&
-  file.split('/').every((part) => part !== '' && part !== '.' && part !== '..');
-const isBelow = (file, dir) => file === dir || file.startsWith(`${dir}/`);
-
-function readConfig(file) {
-  const config = JSON.parse(fs.readFileSync(file, 'utf8'));
-  const paths = (list) => Array.isArray(list) && list.length > 0 && list.every(isInside);
-  need(config.version === 1 && paths(config.copy) && paths(config.files) && paths(config.tests) && isInside(config.staged) && isInside(config.checks), 'INVALID_CONFIG');
-  need(config.knownBad === undefined || isInside(config.knownBad), 'INVALID_CONFIG');
-  need(Array.isArray(config.required) && config.required.length > 0 && config.required.every((name) => typeof name === 'string' && name !== ''), 'INVALID_CONFIG');
-  need(config.minPassed === undefined || (Number.isInteger(config.minPassed) && config.minPassed > 0), 'INVALID_CONFIG');
-  need(config.tests.every((file) => isBelow(file, config.checks)) && !config.files.some((file) => isBelow(file, config.checks)), 'INVALID_CONFIG');
-  return config;
-}
-
-/** Builds a private copy of the project: its files, then the proposal, then the known bad version, then the checks. */
-function prepare(work, config, input) {
+/** Builds a private copy: the project with the proposal, then the known bad version, then the checks. Returns what is in it. */
+function prepare(work, configFile, config, input) {
   const copy = (from, to) => fs.cpSync(from, path.join(work, to), { recursive: true, dereference: true });
   for (const entry of config.copy) copy(entry, entry);
   for (const op of input.ops) {
@@ -43,51 +25,62 @@ function prepare(work, config, input) {
     fs.mkdirSync(path.dirname(path.join(work, op.objectId)), { recursive: true });
     fs.writeFileSync(path.join(work, op.objectId), bytes);
   }
+  fs.rmSync(path.join(work, config.checks), { recursive: true, force: true });
+  copy(config.checks, config.checks);
+  const files = describeFiles(configFile, config, work, work);
   if (input.phase === 'probe') {
     need(config.knownBad !== undefined, 'NO_KNOWN_BAD_VERSION');
     copy(config.knownBad, '.');
+    copy(config.checks, config.checks);
   }
-  fs.rmSync(path.join(work, config.checks), { recursive: true, force: true });
-  copy(config.checks, config.checks);
+  return files;
 }
 
-function runTests(dir, work, config, input) {
-  const run = randomUUID();
+function runTests(dir, work, config, budgetMs) {
+  const id = randomUUID();
   const file = path.join(dir, 'report.json');
-  const timeout = Math.floor(input.budgetCpuMs - performance.now() - RESERVE_MS);
+  const timeout = Math.floor(budgetMs - performance.now() - RESERVE_MS);
   need(timeout > 0, 'BUDGET_TOO_SMALL');
   const env = Object.fromEntries(ENVIRONMENT.filter((name) => process.env[name] !== undefined).map((name) => [name, process.env[name]]));
   const reporter = new URL('report.mjs', import.meta.url).href;
   const child = spawnSync(process.execPath, ['--test', `--test-reporter=${reporter}`, `--test-reporter-destination=${file}`, ...config.tests], {
-    cwd: work, env: { ...env, CERTAL_TEST_RUN: run }, timeout, killSignal: 'SIGKILL', stdio: 'ignore', windowsHide: true,
+    cwd: work, env: { ...env, CERTAL_TEST_RUN: id }, timeout, killSignal: 'SIGKILL', stdio: 'ignore', windowsHide: true,
   });
   need(child.error?.code !== 'ETIMEDOUT', 'TESTS_TIMED_OUT');
-  const bytes = fs.existsSync(file) ? fs.readFileSync(file) : Buffer.alloc(0);
-  let report;
-  try { report = JSON.parse(bytes.toString('utf8')); } catch { /* judge() refuses a missing or cut report */ }
-  const minPassed = config.minPassed ?? config.required.length;
-  return { ...judge(report, { run, exitCode: child.status, required: config.required, minPassed }), bytes, counts: report?.counts, minPassed };
+  const run = { id, exitCode: child.status, required: config.required, minPassed: config.minPassed ?? config.required.length };
+  return { run, bytes: fs.existsSync(file) ? fs.readFileSync(file) : Buffer.alloc(0) };
 }
 
+/** Runs one phase. Returns the record of it, the bytes of its report and the directory that keeps both. */
 function check(input, configFile) {
+  const { attemptId, verifyId, stage, phase, applicability, binding, ops } = input;
+  const record = {
+    version: 1, attemptId, verifyId, stage, applicability, binding, proposal: ops.map((op) => ({ path: op.objectId, sha256: op.value })),
+    node: null, files: null, phase, run: null, report: null,
+  };
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'certal-tests-'));
+  let evidence;
+  let bytes = null;
+  let report;
   try {
     const config = readConfig(configFile);
+    evidence = config.evidence;
     const work = path.join(dir, 'work');
     fs.mkdirSync(work);
-    prepare(work, config, input);
-    const result = runTests(dir, work, config, input);
-    if (input.phase !== 'probe') return result;
-    // The probe passes when the same tests reject the known bad version.
-    return result.verdict === 'FAIL' ? { ...result, verdict: 'PASS', reason: 'KNOWN_BAD_VERSION_REJECTED' }
-      : { ...result, verdict: 'UNKNOWN', reason: 'KNOWN_BAD_VERSION_NOT_REJECTED' };
+    record.node = describeNode();
+    record.files = prepare(work, configFile, config, input);
+    ({ run: record.run, bytes } = runTests(dir, work, config, input.budgetCpuMs));
+    record.report = sha256(bytes);
+    try { report = JSON.parse(bytes.toString('utf8')); } catch { /* judge() refuses a missing or cut report */ }
+    Object.assign(record, conclude(phase, judge(report, record.run)));
   } catch (error) {
-    if (error instanceof Inconclusive) return { verdict: 'UNKNOWN', reason: error.message };
-    return { verdict: 'UNKNOWN', reason: 'WITNESS_ERROR', detail: error.message };
+    Object.assign(record, { verdict: 'UNKNOWN', reason: error instanceof Inconclusive ? error.message : 'WITNESS_ERROR' });
+    if (!(error instanceof Inconclusive)) process.stderr.write(`${error.stack}\n`);
   } finally {
     // A test that never returns can still hold the directory on Windows. Certal ends it with this command.
     try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 }); } catch { /* left in the temporary directory */ }
   }
+  return { record, bytes, counts: report?.counts, evidence };
 }
 
 const input = JSON.parse(fs.readFileSync(0, 'utf8'));
@@ -96,10 +89,22 @@ if (input.resultVersion !== 1) {
   process.stderr.write('NEEDS_JSON_RESULT_MODE: set "resultMode": "json-v1" for this stage\n');
   process.exit(2);
 }
+const { record, bytes, counts, evidence } = check(input, process.argv[2]);
+const recordBytes = Buffer.from(`${JSON.stringify(record)}\n`);
+let { verdict, reason } = record;
+if (evidence !== undefined) {
+  try {
+    if (bytes !== null) keep(evidence, bytes);
+    keep(evidence, recordBytes);
+  } catch {
+    verdict = 'UNKNOWN';
+    reason = 'EVIDENCE_NOT_KEPT';
+  }
+}
 const { attemptId, verifyId, stage, phase, applicability, binding } = input;
-const { verdict, reason, detail, bytes, counts, minPassed } = check(input, process.argv[2]);
-process.stderr.write(`${reason}${detail ? `: ${detail}` : ''}\n`);
+process.stderr.write(`${reason}\n`);
 process.stdout.write(JSON.stringify({
   version: 1, attemptId, verifyId, stage, phase, applicability, sha: binding.inputSnapshotHash, scopeHash: binding.scopeHash, diffHash: binding.diffHash,
-  verdict, evidenceDigest: sha256(bytes ?? reason), ...(verdict !== 'UNKNOWN' ? { metrics: { passed: counts.passed, failed: counts.failed }, thresholds: { passed: minPassed } } : {}),
+  verdict, evidenceDigest: sha256(recordBytes),
+  ...(verdict !== 'UNKNOWN' ? { metrics: { passed: counts.passed, failed: counts.failed }, thresholds: { passed: record.run.minPassed } } : {}),
 }));
