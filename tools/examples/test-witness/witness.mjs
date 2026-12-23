@@ -33,7 +33,7 @@ function prepare(work, configFile, config, input) {
     fs.writeFileSync(path.join(work, op.objectId), bytes);
   }
   copy('.', config.checks);
-  const files = describeFiles(configFile, config, work, work);
+  const files = describeFiles(configFile, config, work);
   if (input.phase === 'probe') {
     need(config.knownBad !== undefined, 'NO_KNOWN_BAD_VERSION');
     need(filesBelow(config.knownBad, '.').every((file) => config.files.includes(file)), 'UNDECLARED_FILE');

@@ -30,13 +30,13 @@ export function describeNode() {
 }
 
 /** The files that decide a verdict. `tree` is the project with the proposed change, without the checks. */
-export function describeFiles(configFile, config, treeRoot = '.', checksRoot = '.') {
-  const tree = Object.entries(digests(treeRoot, config.copy)).filter(([file]) => !isBelow(file, config.checks));
+export function describeFiles(configFile, config, root = '.') {
+  const tree = Object.entries(digests(root, config.copy)).filter(([file]) => !isBelow(file, config.checks));
   return {
     manifest: digests('.', ['certal.json']),
     config: digests('.', [configFile]),
     witness: digests(import.meta.dirname, SCRIPTS),
-    checks: digests(checksRoot, [config.checks]),
+    checks: digests(root, [config.checks]),
     knownBad: config.knownBad === undefined ? {} : digests(config.knownBad, ['.']),
     tree: Object.fromEntries(tree),
   };

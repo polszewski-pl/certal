@@ -1,0 +1,420 @@
+{
+ "index": {
+  "format": "certal-evidence",
+  "version": 1,
+  "createdBy": "certal 0.7.0",
+  "lastEntryHash": "8f68dc5742ac3ebba42ff8f17a00eac7ec3ff23d64d00fea701982f680f8285c",
+  "report": {
+   "attempt": {
+    "attemptId": "alice-6-2-0efbbf",
+    "taskId": "alice-6-2-0efbbf",
+    "agentId": "alice",
+    "toolId": "send",
+    "scopeId": "items",
+    "inputHash": "316c76886f76230b079b1797e7f18e9de689eaf7837297f2ae083f20ef1bc826",
+    "binding": {
+     "diffHash": "3744e29b6bf27e03844d6860c835e00088037116d25aae1057e406f50822e8a0",
+     "scopeHash": "4aa08d42f654cf853094fe4239202137f589bb9cc23f7c81e03bf3f2e3c94fad",
+     "inputSnapshotHash": "9a3163d0e76ff980ccd8e8fe01624b6ee39c3dfab2f5a07ceb6dfb3a352a2690"
+    },
+    "policyHash": "813e2f0e46eb01a7b14cc819418b09d7bd50381b68bea604230a30cc40334dc8"
+   },
+   "result": {
+    "outcome": "UNDONE",
+    "decision": "ALLOW",
+    "reason": "BATCH_FINALIZED",
+    "seq": 11
+   },
+   "trajectory": {
+    "status": "OUTSIDE_CHANGE",
+    "fromSeq": 2,
+    "toSeq": 11,
+    "refusals": [
+     {
+      "seq": 5,
+      "attemptId": "alice-1-1-8b210d",
+      "kind": "WitnessVerdict",
+      "decision": "REJECT",
+      "reason": "WITNESS_FAIL"
+     }
+    ],
+    "outsideChanges": [
+     {
+      "seq": 6,
+      "actorId": "operator",
+      "kind": "HumanEdit",
+      "target": "items/2"
+     }
+    ]
+   },
+   "coverage": {
+    "status": "COMPLETE",
+    "stages": [
+     {
+      "stage": "L0",
+      "verdict": "PASS",
+      "evidence": {
+       "main": "4f493e67063d9fa0304f46cda1c8b504b9736754117393bc042cc3217c9afb48",
+       "probe": "44b924f05bb5061635298d2ccbe0a0245ee6b8a93ae74f361b4dab0ac1b17ebc"
+      }
+     }
+    ],
+    "gaps": []
+   },
+   "delivery": {
+    "status": "REVERSED",
+    "effects": [
+     {
+      "effectId": "87b11ef8d07201eefe091e802f1a8396e21d92dd393cdea795c75e3a111de2a5",
+      "status": "APPLIED"
+     },
+     {
+      "effectId": "b2b74cf3166e5300a5295c740aa33a39c1a9ddf755007af303dff24d5ba29317",
+      "status": "COMPENSATED"
+     }
+    ],
+    "receiptDigest": "f4ea7a480646641082e1e8604c09ed3d6a84d113eb88a60cd165f7f233f664e4"
+   }
+  }
+ },
+ "evidence": [
+  "[\"alice-6-2-0efbbf\",\"main\",\"output\"]",
+  "[\"alice-6-2-0efbbf\",\"probe\",\"output\"]",
+  "{\"attemptId\":\"alice-6-2-0efbbf\",\"phase\":\"probe\",\"verdict\":\"PASS\",\"attachments\":[\"36447472923ec81fecfa5147992916ac56ec9a76c5b4cc66a80a13f75e88d350\"]}",
+  "{\"attemptId\":\"alice-6-2-0efbbf\",\"phase\":\"main\",\"verdict\":\"PASS\",\"attachments\":[\"2ec4f593ababb6f7d9e193338e50d931f3888445f33923be3aac26847bc5106f\"]}"
+ ],
+ "tables": {
+  "blobs": [],
+  "clusters_index": [
+   {
+    "tool_id": "save",
+    "cluster_id": "924b4a780c4da9c5a8dab393b86ac37acc0761aa6a60de61a25ea72167dc3385",
+    "first_clean_seq": null,
+    "first_violation_seq": 5
+   },
+   {
+    "tool_id": "send",
+    "cluster_id": "924b4a780c4da9c5a8dab393b86ac37acc0761aa6a60de61a25ea72167dc3385",
+    "first_clean_seq": 11,
+    "first_violation_seq": null
+   }
+  ],
+  "effect_keys": [
+   {
+    "recipient_id": "send",
+    "effect_key": "k1",
+    "effect_id": "87b11ef8d07201eefe091e802f1a8396e21d92dd393cdea795c75e3a111de2a5",
+    "payload_hash": "65280edb6b6546a0b23fbaee8897efc0cd38423e5650a49e1e222d26ddcec642",
+    "server_seq": 11
+   }
+  ],
+  "log_entries": [
+   {
+    "server_seq": 1,
+    "op_id": "genesis:policy",
+    "entry_hash": "cc10fe778fab03c1c9d64a761170710b226f0ed8332895ec70b5003bbb17e517",
+    "prev_entry_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+    "entry_json": "{\"applied\":true,\"classId\":\"*\",\"decision\":{\"code\":\"ALLOW\",\"reason\":\"POLICY_UPDATED\"},\"diffHash\":null,\"entryHash\":\"cc10fe778fab03c1c9d64a761170710b226f0ed8332895ec70b5003bbb17e517\",\"envelopeHash\":\"4b80614f76525a353bfa03a74032f0206e3a039a394e1a19fff8b0192282e667\",\"epoch\":0,\"hashAlg\":\"sha256-jcs-v1\",\"inputSnapshotHash\":\"ca40ce82514f2f11e3becb0707aec7c4a1f3a2f8bf7effb05740df90d342b9c4\",\"kind\":\"PolicyUpdated\",\"opId\":\"genesis:policy\",\"origin\":{\"actorId\":\"certal-runtime\",\"kind\":\"System\"},\"payloadHash\":\"e2179952d5a5b26171a377aced7c3d40adc23f1b3aaba8637c837c329b3c0f6a\",\"prevEntryHash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"schemaVersion\":2,\"scopeHash\":\"c38d4fec8a8982ad63c702b8e1649f0beb25386163943c32239cdd7a9d7e268d\",\"scopeId\":\"*\",\"serverSeq\":1,\"timestampMs\":1797988854484}",
+    "envelope_json": "{\"auth\":{\"authMethod\":\"internal\",\"origin\":{\"actorId\":\"certal-runtime\",\"kind\":\"System\"},\"roles\":[\"system\"]},\"event\":{\"kind\":\"PolicyUpdated\",\"policy\":{\"enforceAutonomyLadder\":false,\"requiredWitnessStages\":[\"L0\"]}},\"nowMs\":1797988854484,\"opId\":\"genesis:policy\"}"
+   },
+   {
+    "server_seq": 2,
+    "op_id": "alice-1-1-8b210d:lease",
+    "entry_hash": "b0a7349cddbf046df730a3ec8edb69f69e3256d3cf085f9ce88a144c375d8cd6",
+    "prev_entry_hash": "cc10fe778fab03c1c9d64a761170710b226f0ed8332895ec70b5003bbb17e517",
+    "entry_json": "{\"applied\":true,\"classId\":\"item\",\"decision\":{\"code\":\"ALLOW\",\"reason\":\"LEASE_ACQUIRED\"},\"diffHash\":null,\"entryHash\":\"b0a7349cddbf046df730a3ec8edb69f69e3256d3cf085f9ce88a144c375d8cd6\",\"envelopeHash\":\"511550178d3bc22b1ea3f1bc76cdba2ca032622a220fb3e75dacfed2976031ec\",\"epoch\":0,\"hashAlg\":\"sha256-jcs-v1\",\"inputSnapshotHash\":\"ca40ce82514f2f11e3becb0707aec7c4a1f3a2f8bf7effb05740df90d342b9c4\",\"kind\":\"AcquireLease\",\"opId\":\"alice-1-1-8b210d:lease\",\"origin\":{\"actorId\":\"alice\",\"attemptId\":\"alice-1-1-8b210d\",\"kind\":\"Agent\",\"taskId\":\"alice-1-1-8b210d\"},\"payloadHash\":\"f33472699a6e4786a7c577421acd8814bf38311597d8bb6bd843c6965f1dac5a\",\"prevEntryHash\":\"cc10fe778fab03c1c9d64a761170710b226f0ed8332895ec70b5003bbb17e517\",\"schemaVersion\":2,\"scopeHash\":\"4a97309a4484b089a2c40c068c37f3a8599274e9baf232c4e074cd88c8d98987\",\"scopeId\":\"items\",\"serverSeq\":2,\"timestampMs\":1797988854484}",
+    "envelope_json": "{\"auth\":{\"authMethod\":\"mcp\",\"origin\":{\"actorId\":\"alice\",\"attemptId\":\"alice-1-1-8b210d\",\"kind\":\"Agent\",\"taskId\":\"alice-1-1-8b210d\"},\"roles\":[\"executor\"]},\"event\":{\"attemptId\":\"alice-1-1-8b210d\",\"classId\":\"item\",\"kind\":\"AcquireLease\",\"leaseId\":\"lease:alice-1-1-8b210d\",\"scopeId\":\"items\",\"units\":{\"inferenceSlots\":1,\"mutationSlots\":1,\"witnessSlots\":1}},\"nowMs\":1797988854484,\"opId\":\"alice-1-1-8b210d:lease\"}"
+   },
+   {
+    "server_seq": 3,
+    "op_id": "alice-1-1-8b210d:open",
+    "entry_hash": "2118074979933b58e619591651701188febc0ab96d2e85e09e29bd7c3c9f591b",
+    "prev_entry_hash": "b0a7349cddbf046df730a3ec8edb69f69e3256d3cf085f9ce88a144c375d8cd6",
+    "entry_json": "{\"applied\":true,\"classId\":\"item\",\"decision\":{\"code\":\"ALLOW\",\"reason\":\"ATTEMPT_OPENED\"},\"diffHash\":null,\"entryHash\":\"2118074979933b58e619591651701188febc0ab96d2e85e09e29bd7c3c9f591b\",\"envelopeHash\":\"603cb383c74b83a76fae35c761338a4c5c3bc627692fa6c1e3190e7eb0c74717\",\"epoch\":0,\"hashAlg\":\"sha256-jcs-v1\",\"inputSnapshotHash\":\"ca40ce82514f2f11e3becb0707aec7c4a1f3a2f8bf7effb05740df90d342b9c4\",\"kind\":\"OpenAttempt\",\"opId\":\"alice-1-1-8b210d:open\",\"origin\":{\"actorId\":\"alice\",\"attemptId\":\"alice-1-1-8b210d\",\"kind\":\"Agent\",\"taskId\":\"alice-1-1-8b210d\"},\"payloadHash\":\"34f7c0ff145e8bf9cb22168c07ebe315cde0340064528f40e444a0fa612e95ee\",\"prevEntryHash\":\"b0a7349cddbf046df730a3ec8edb69f69e3256d3cf085f9ce88a144c375d8cd6\",\"schemaVersion\":2,\"scopeHash\":\"4a97309a4484b089a2c40c068c37f3a8599274e9baf232c4e074cd88c8d98987\",\"scopeId\":\"items\",\"serverSeq\":3,\"timestampMs\":1797988854484}",
+    "envelope_json": "{\"auth\":{\"authMethod\":\"mcp\",\"origin\":{\"actorId\":\"alice\",\"attemptId\":\"alice-1-1-8b210d\",\"kind\":\"Agent\",\"taskId\":\"alice-1-1-8b210d\"},\"roles\":[\"executor\"]},\"event\":{\"attemptId\":\"alice-1-1-8b210d\",\"classId\":\"item\",\"clusterId\":\"924b4a780c4da9c5a8dab393b86ac37acc0761aa6a60de61a25ea72167dc3385\",\"executorId\":\"alice\",\"expectedScopeHash\":\"4a97309a4484b089a2c40c068c37f3a8599274e9baf232c4e074cd88c8d98987\",\"kind\":\"OpenAttempt\",\"scopeId\":\"items\",\"taskId\":\"alice-1-1-8b210d\",\"toolId\":\"save\"},\"nowMs\":1797988854484,\"opId\":\"alice-1-1-8b210d:open\"}"
+   },
+   {
+    "server_seq": 4,
+    "op_id": "alice-1-1-8b210d:submit",
+    "entry_hash": "ef35ed2b84e399bebf2387c0df66d6f51ed521ca84af827d50852540dafd50f6",
+    "prev_entry_hash": "2118074979933b58e619591651701188febc0ab96d2e85e09e29bd7c3c9f591b",
+    "entry_json": "{\"applied\":true,\"classId\":\"item\",\"decision\":{\"code\":\"ALLOW\",\"reason\":\"VERIFY_DISPATCHED\"},\"diffHash\":\"6d0fb0eb5dc714d447b8586b0e789c24006b4e836ed97528443b6dd9997d53e0\",\"entryHash\":\"ef35ed2b84e399bebf2387c0df66d6f51ed521ca84af827d50852540dafd50f6\",\"envelopeHash\":\"2bf0c99c35efc45b5a1f6d6c29ca1972cd9800f8e8f879feef677c2374e03677\",\"epoch\":0,\"hashAlg\":\"sha256-jcs-v1\",\"inputSnapshotHash\":\"9a3163d0e76ff980ccd8e8fe01624b6ee39c3dfab2f5a07ceb6dfb3a352a2690\",\"kind\":\"SubmitBatch\",\"opId\":\"alice-1-1-8b210d:submit\",\"origin\":{\"actorId\":\"alice\",\"attemptId\":\"alice-1-1-8b210d\",\"kind\":\"Agent\",\"taskId\":\"alice-1-1-8b210d\"},\"payloadHash\":\"ecf23b5abcfc2a96958c6c8dee4a26b6200d253b3b9f7ca018b4eb2a1da23d92\",\"prevEntryHash\":\"2118074979933b58e619591651701188febc0ab96d2e85e09e29bd7c3c9f591b\",\"schemaVersion\":2,\"scopeHash\":\"4a97309a4484b089a2c40c068c37f3a8599274e9baf232c4e074cd88c8d98987\",\"scopeId\":\"items\",\"serverSeq\":4,\"timestampMs\":1797988854484}",
+    "envelope_json": "{\"auth\":{\"authMethod\":\"mcp\",\"origin\":{\"actorId\":\"alice\",\"attemptId\":\"alice-1-1-8b210d\",\"kind\":\"Agent\",\"taskId\":\"alice-1-1-8b210d\"},\"roles\":[\"executor\"]},\"event\":{\"attemptId\":\"alice-1-1-8b210d\",\"executorId\":\"alice\",\"expectedScopeHash\":\"4a97309a4484b089a2c40c068c37f3a8599274e9baf232c4e074cd88c8d98987\",\"kind\":\"SubmitBatch\",\"leaseEpoch\":1,\"leaseId\":\"lease:alice-1-1-8b210d\",\"ops\":[{\"afterValue\":\"FAIL\",\"beforeValue\":null,\"classId\":\"item\",\"expectedBeforeRev\":0,\"field\":\"name\",\"objectId\":\"items/1\",\"opIndex\":0,\"reversibility\":\"REVERSIBLE\"}],\"requireNearMiss\":true,\"snapshot\":{\"capturedAtMs\":1797988854484,\"confidence\":\"exact\",\"dataRef\":\"mcp://items/alice-1-1-8b210d\",\"hash\":\"9a3163d0e76ff980ccd8e8fe01624b6ee39c3dfab2f5a07ceb6dfb3a352a2690\",\"schemaVersion\":1}},\"nowMs\":1797988854484,\"opId\":\"alice-1-1-8b210d:submit\"}"
+   },
+   {
+    "server_seq": 5,
+    "op_id": "alice-1-1-8b210d:witness:L0:v1:REQUIRED:7006dc75656b80cbc42976d3c6dd72e03c6b64fb2dc02b39e1d44f1081a674ab:-",
+    "entry_hash": "9e9d9274f6d700b396e1c0b171c184fa71db17987327d9bc62f52604158a84f6",
+    "prev_entry_hash": "ef35ed2b84e399bebf2387c0df66d6f51ed521ca84af827d50852540dafd50f6",
+    "entry_json": "{\"applied\":false,\"classId\":\"item\",\"decision\":{\"code\":\"REJECT\",\"reason\":\"WITNESS_FAIL\"},\"diffHash\":\"6d0fb0eb5dc714d447b8586b0e789c24006b4e836ed97528443b6dd9997d53e0\",\"entryHash\":\"9e9d9274f6d700b396e1c0b171c184fa71db17987327d9bc62f52604158a84f6\",\"envelopeHash\":\"56bdd5bb834e3e2760213cdeb4ebf4810d7716bc2b5d335507230130e90bde4f\",\"epoch\":0,\"hashAlg\":\"sha256-jcs-v1\",\"inputSnapshotHash\":\"9a3163d0e76ff980ccd8e8fe01624b6ee39c3dfab2f5a07ceb6dfb3a352a2690\",\"kind\":\"WitnessVerdict\",\"opId\":\"alice-1-1-8b210d:witness:L0:v1:REQUIRED:7006dc75656b80cbc42976d3c6dd72e03c6b64fb2dc02b39e1d44f1081a674ab:-\",\"origin\":{\"actorId\":\"certal-witness\",\"kind\":\"System\"},\"payloadHash\":\"b22944520610b09d3254d2cc85b6597f7733d13f334ed4ca1fa2078f4ca9a7e0\",\"prevEntryHash\":\"ef35ed2b84e399bebf2387c0df66d6f51ed521ca84af827d50852540dafd50f6\",\"schemaVersion\":2,\"scopeHash\":\"4a97309a4484b089a2c40c068c37f3a8599274e9baf232c4e074cd88c8d98987\",\"scopeId\":\"items\",\"serverSeq\":5,\"timestampMs\":1797988854484}",
+    "envelope_json": "{\"auth\":{\"authMethod\":\"internal\",\"origin\":{\"actorId\":\"certal-witness\",\"kind\":\"System\"},\"roles\":[\"witness\"]},\"event\":{\"attemptId\":\"alice-1-1-8b210d\",\"cpuMs\":496,\"epoch\":0,\"inputSnapshotHash\":\"9a3163d0e76ff980ccd8e8fe01624b6ee39c3dfab2f5a07ceb6dfb3a352a2690\",\"kind\":\"WitnessVerdict\",\"nearMissPassed\":false,\"scopeHash\":\"4a97309a4484b089a2c40c068c37f3a8599274e9baf232c4e074cd88c8d98987\",\"stage\":\"L0\",\"verdict\":\"FAIL\",\"verifyId\":\"d4bafbbd6f54fc828eacf3f5a6a394508025fcc01dfd32c4474438c644e4cb3a\"},\"nowMs\":1797988854484,\"opId\":\"alice-1-1-8b210d:witness:L0:v1:REQUIRED:7006dc75656b80cbc42976d3c6dd72e03c6b64fb2dc02b39e1d44f1081a674ab:-\"}"
+   },
+   {
+    "server_seq": 6,
+    "op_id": "edit-1797988854485",
+    "entry_hash": "0990d8c5fe52c9e69991e38869efdfe25fd754489ad285ddbf6706ce9d627292",
+    "prev_entry_hash": "9e9d9274f6d700b396e1c0b171c184fa71db17987327d9bc62f52604158a84f6",
+    "entry_json": "{\"applied\":true,\"classId\":\"item\",\"decision\":{\"code\":\"ALLOW\",\"reason\":\"HUMAN_EDIT_APPLIED\"},\"diffHash\":null,\"entryHash\":\"0990d8c5fe52c9e69991e38869efdfe25fd754489ad285ddbf6706ce9d627292\",\"envelopeHash\":\"8cec44f23fbd3e43cdf6de8c7b34e5a106d40010c178c5166858ebb54aff0434\",\"epoch\":1,\"hashAlg\":\"sha256-jcs-v1\",\"inputSnapshotHash\":\"ca40ce82514f2f11e3becb0707aec7c4a1f3a2f8bf7effb05740df90d342b9c4\",\"kind\":\"HumanEdit\",\"opId\":\"edit-1797988854485\",\"origin\":{\"actorId\":\"operator\",\"kind\":\"Human\"},\"payloadHash\":\"8e19e150a518b624c95ac84279d2beda67f80c15e31ef04f7169a43d6d15df02\",\"prevEntryHash\":\"9e9d9274f6d700b396e1c0b171c184fa71db17987327d9bc62f52604158a84f6\",\"schemaVersion\":2,\"scopeHash\":\"771c33c61f93d8ebf3fbb10b8fea479d67ab9c86250c3bd30cfcc1fd2444cb94\",\"scopeId\":\"items\",\"serverSeq\":6,\"timestampMs\":1797988854485}",
+    "envelope_json": "{\"auth\":{\"authMethod\":\"session\",\"origin\":{\"actorId\":\"operator\",\"kind\":\"Human\"},\"roles\":[\"operator\"]},\"event\":{\"classId\":\"item\",\"field\":\"name\",\"kind\":\"HumanEdit\",\"objectId\":\"items/2\",\"scopeId\":\"items\",\"value\":\"x\"},\"nowMs\":1797988854485,\"opId\":\"edit-1797988854485\"}"
+   },
+   {
+    "server_seq": 7,
+    "op_id": "alice-6-2-0efbbf:lease",
+    "entry_hash": "8d7fa966a25b09468b8179446d95632054c6f653966610ac284e9aaae2e58943",
+    "prev_entry_hash": "0990d8c5fe52c9e69991e38869efdfe25fd754489ad285ddbf6706ce9d627292",
+    "entry_json": "{\"applied\":true,\"classId\":\"item\",\"decision\":{\"code\":\"ALLOW\",\"reason\":\"LEASE_ACQUIRED\"},\"diffHash\":null,\"entryHash\":\"8d7fa966a25b09468b8179446d95632054c6f653966610ac284e9aaae2e58943\",\"envelopeHash\":\"a6f43864bdf157a5411bd9fe90989edcd9117a542ca64e27e9e326c800406aac\",\"epoch\":1,\"hashAlg\":\"sha256-jcs-v1\",\"inputSnapshotHash\":\"ca40ce82514f2f11e3becb0707aec7c4a1f3a2f8bf7effb05740df90d342b9c4\",\"kind\":\"AcquireLease\",\"opId\":\"alice-6-2-0efbbf:lease\",\"origin\":{\"actorId\":\"alice\",\"attemptId\":\"alice-6-2-0efbbf\",\"kind\":\"Agent\",\"taskId\":\"alice-6-2-0efbbf\"},\"payloadHash\":\"432cd7040ef5ec760dd375bf2048eed1fdc61807edd81ce0ac10ad34bc5ebbf6\",\"prevEntryHash\":\"0990d8c5fe52c9e69991e38869efdfe25fd754489ad285ddbf6706ce9d627292\",\"schemaVersion\":2,\"scopeHash\":\"4aa08d42f654cf853094fe4239202137f589bb9cc23f7c81e03bf3f2e3c94fad\",\"scopeId\":\"items\",\"serverSeq\":7,\"timestampMs\":1797992454485}",
+    "envelope_json": "{\"auth\":{\"authMethod\":\"mcp\",\"origin\":{\"actorId\":\"alice\",\"attemptId\":\"alice-6-2-0efbbf\",\"kind\":\"Agent\",\"taskId\":\"alice-6-2-0efbbf\"},\"roles\":[\"executor\"]},\"event\":{\"attemptId\":\"alice-6-2-0efbbf\",\"classId\":\"item\",\"kind\":\"AcquireLease\",\"leaseId\":\"lease:alice-6-2-0efbbf\",\"scopeId\":\"items\",\"units\":{\"inferenceSlots\":1,\"mutationSlots\":1,\"witnessSlots\":1}},\"nowMs\":1797992454485,\"opId\":\"alice-6-2-0efbbf:lease\"}"
+   },
+   {
+    "server_seq": 8,
+    "op_id": "alice-6-2-0efbbf:open",
+    "entry_hash": "5b1e21e3b59a8102ecc50b6eae32e21b8233587cd47f66dba8b8f66ed47e41b1",
+    "prev_entry_hash": "8d7fa966a25b09468b8179446d95632054c6f653966610ac284e9aaae2e58943",
+    "entry_json": "{\"applied\":true,\"classId\":\"item\",\"decision\":{\"code\":\"ALLOW\",\"reason\":\"ATTEMPT_OPENED\"},\"diffHash\":null,\"entryHash\":\"5b1e21e3b59a8102ecc50b6eae32e21b8233587cd47f66dba8b8f66ed47e41b1\",\"envelopeHash\":\"c938aaff814de499a85f72293e2ad2ea5e9d3575cc8886412cf51a01b77ab773\",\"epoch\":1,\"hashAlg\":\"sha256-jcs-v1\",\"inputSnapshotHash\":\"ca40ce82514f2f11e3becb0707aec7c4a1f3a2f8bf7effb05740df90d342b9c4\",\"kind\":\"OpenAttempt\",\"opId\":\"alice-6-2-0efbbf:open\",\"origin\":{\"actorId\":\"alice\",\"attemptId\":\"alice-6-2-0efbbf\",\"kind\":\"Agent\",\"taskId\":\"alice-6-2-0efbbf\"},\"payloadHash\":\"b28b119f6f20daf4bc9f9e6e6b9c3363604581e008b695e25d1d7f8dd4c9b402\",\"prevEntryHash\":\"8d7fa966a25b09468b8179446d95632054c6f653966610ac284e9aaae2e58943\",\"schemaVersion\":2,\"scopeHash\":\"4aa08d42f654cf853094fe4239202137f589bb9cc23f7c81e03bf3f2e3c94fad\",\"scopeId\":\"items\",\"serverSeq\":8,\"timestampMs\":1797992454485}",
+    "envelope_json": "{\"auth\":{\"authMethod\":\"mcp\",\"origin\":{\"actorId\":\"alice\",\"attemptId\":\"alice-6-2-0efbbf\",\"kind\":\"Agent\",\"taskId\":\"alice-6-2-0efbbf\"},\"roles\":[\"executor\"]},\"event\":{\"attemptId\":\"alice-6-2-0efbbf\",\"classId\":\"item\",\"clusterId\":\"924b4a780c4da9c5a8dab393b86ac37acc0761aa6a60de61a25ea72167dc3385\",\"executorId\":\"alice\",\"expectedScopeHash\":\"4aa08d42f654cf853094fe4239202137f589bb9cc23f7c81e03bf3f2e3c94fad\",\"kind\":\"OpenAttempt\",\"scopeId\":\"items\",\"taskId\":\"alice-6-2-0efbbf\",\"toolId\":\"send\"},\"nowMs\":1797992454485,\"opId\":\"alice-6-2-0efbbf:open\"}"
+   },
+   {
+    "server_seq": 9,
+    "op_id": "alice-6-2-0efbbf:submit",
+    "entry_hash": "ba1d9eb7aac18303f0a5e6a9414308322012c413220f19629d782996e4ea57cc",
+    "prev_entry_hash": "5b1e21e3b59a8102ecc50b6eae32e21b8233587cd47f66dba8b8f66ed47e41b1",
+    "entry_json": "{\"applied\":true,\"classId\":\"item\",\"decision\":{\"code\":\"ALLOW\",\"reason\":\"VERIFY_DISPATCHED\"},\"diffHash\":\"3744e29b6bf27e03844d6860c835e00088037116d25aae1057e406f50822e8a0\",\"entryHash\":\"ba1d9eb7aac18303f0a5e6a9414308322012c413220f19629d782996e4ea57cc\",\"envelopeHash\":\"f20444c767de68cdee4b90a134b920635e8f86b761aeb206310c7fb966176861\",\"epoch\":1,\"hashAlg\":\"sha256-jcs-v1\",\"inputSnapshotHash\":\"9a3163d0e76ff980ccd8e8fe01624b6ee39c3dfab2f5a07ceb6dfb3a352a2690\",\"kind\":\"SubmitBatch\",\"opId\":\"alice-6-2-0efbbf:submit\",\"origin\":{\"actorId\":\"alice\",\"attemptId\":\"alice-6-2-0efbbf\",\"kind\":\"Agent\",\"taskId\":\"alice-6-2-0efbbf\"},\"payloadHash\":\"822eef6ad518d2f6ad04f265b2eead3c8f83d21a60bdf9f2e7931bd1f5779c03\",\"prevEntryHash\":\"5b1e21e3b59a8102ecc50b6eae32e21b8233587cd47f66dba8b8f66ed47e41b1\",\"schemaVersion\":2,\"scopeHash\":\"4aa08d42f654cf853094fe4239202137f589bb9cc23f7c81e03bf3f2e3c94fad\",\"scopeId\":\"items\",\"serverSeq\":9,\"timestampMs\":1797992454485}",
+    "envelope_json": "{\"auth\":{\"authMethod\":\"mcp\",\"origin\":{\"actorId\":\"alice\",\"attemptId\":\"alice-6-2-0efbbf\",\"kind\":\"Agent\",\"taskId\":\"alice-6-2-0efbbf\"},\"roles\":[\"executor\"]},\"event\":{\"attemptId\":\"alice-6-2-0efbbf\",\"executorId\":\"alice\",\"expectedScopeHash\":\"4aa08d42f654cf853094fe4239202137f589bb9cc23f7c81e03bf3f2e3c94fad\",\"kind\":\"SubmitBatch\",\"leaseEpoch\":2,\"leaseId\":\"lease:alice-6-2-0efbbf\",\"ops\":[{\"afterValue\":\"PASS\",\"beforeValue\":null,\"classId\":\"item\",\"expectedBeforeRev\":0,\"externalEffect\":{\"actionPayload\":{\"key\":\"k1\"},\"effectKey\":\"k1\",\"inversePayload\":{},\"recipientId\":\"send\",\"supportsCas\":true},\"field\":\"name\",\"objectId\":\"items/1\",\"opIndex\":0,\"reversibility\":\"COMPENSABLE\"}],\"requireNearMiss\":true,\"snapshot\":{\"capturedAtMs\":1797992454485,\"confidence\":\"exact\",\"dataRef\":\"mcp://items/alice-6-2-0efbbf\",\"hash\":\"9a3163d0e76ff980ccd8e8fe01624b6ee39c3dfab2f5a07ceb6dfb3a352a2690\",\"schemaVersion\":1}},\"nowMs\":1797992454485,\"opId\":\"alice-6-2-0efbbf:submit\"}"
+   },
+   {
+    "server_seq": 10,
+    "op_id": "alice-6-2-0efbbf:witness:L0:v1:REQUIRED:4f493e67063d9fa0304f46cda1c8b504b9736754117393bc042cc3217c9afb48:44b924f05bb5061635298d2ccbe0a0245ee6b8a93ae74f361b4dab0ac1b17ebc",
+    "entry_hash": "92bc464f57568a17562fae76c09c00c317083fb954ad733d74acc261ee8e5ed2",
+    "prev_entry_hash": "ba1d9eb7aac18303f0a5e6a9414308322012c413220f19629d782996e4ea57cc",
+    "entry_json": "{\"applied\":true,\"classId\":\"item\",\"decision\":{\"code\":\"ALLOW\",\"reason\":\"WITNESS_VERIFIED\"},\"diffHash\":\"3744e29b6bf27e03844d6860c835e00088037116d25aae1057e406f50822e8a0\",\"entryHash\":\"92bc464f57568a17562fae76c09c00c317083fb954ad733d74acc261ee8e5ed2\",\"envelopeHash\":\"d67a28dc8c848db6b20e300dc599d3ee3e061de6a7fa80da98fb324115a20b6b\",\"epoch\":1,\"hashAlg\":\"sha256-jcs-v1\",\"inputSnapshotHash\":\"9a3163d0e76ff980ccd8e8fe01624b6ee39c3dfab2f5a07ceb6dfb3a352a2690\",\"kind\":\"WitnessVerdict\",\"opId\":\"alice-6-2-0efbbf:witness:L0:v1:REQUIRED:4f493e67063d9fa0304f46cda1c8b504b9736754117393bc042cc3217c9afb48:44b924f05bb5061635298d2ccbe0a0245ee6b8a93ae74f361b4dab0ac1b17ebc\",\"origin\":{\"actorId\":\"certal-witness\",\"kind\":\"System\"},\"payloadHash\":\"e53b9d4d5ce263f5e5dc430b806d8b461ba880666a23703d42907560d33f486b\",\"prevEntryHash\":\"ba1d9eb7aac18303f0a5e6a9414308322012c413220f19629d782996e4ea57cc\",\"schemaVersion\":2,\"scopeHash\":\"4aa08d42f654cf853094fe4239202137f589bb9cc23f7c81e03bf3f2e3c94fad\",\"scopeId\":\"items\",\"serverSeq\":10,\"timestampMs\":1797992454485}",
+    "envelope_json": "{\"auth\":{\"authMethod\":\"internal\",\"origin\":{\"actorId\":\"certal-witness\",\"kind\":\"System\"},\"roles\":[\"witness\"]},\"event\":{\"attemptId\":\"alice-6-2-0efbbf\",\"cpuMs\":649,\"epoch\":1,\"inputSnapshotHash\":\"9a3163d0e76ff980ccd8e8fe01624b6ee39c3dfab2f5a07ceb6dfb3a352a2690\",\"kind\":\"WitnessVerdict\",\"nearMissPassed\":true,\"scopeHash\":\"4aa08d42f654cf853094fe4239202137f589bb9cc23f7c81e03bf3f2e3c94fad\",\"stage\":\"L0\",\"verdict\":\"PASS\",\"verifyId\":\"7ae9ea0e9de1c1c501872160a86bb6e76d38ee8405e7cfcbfe9ede6795fe6498\"},\"nowMs\":1797992454485,\"opId\":\"alice-6-2-0efbbf:witness:L0:v1:REQUIRED:4f493e67063d9fa0304f46cda1c8b504b9736754117393bc042cc3217c9afb48:44b924f05bb5061635298d2ccbe0a0245ee6b8a93ae74f361b4dab0ac1b17ebc\"}"
+   },
+   {
+    "server_seq": 11,
+    "op_id": "alice-6-2-0efbbf:finalize:10",
+    "entry_hash": "cace9b3dc82fb2d86d88300c535e5603c4d2661c4387376b75a35deb9bbdc949",
+    "prev_entry_hash": "92bc464f57568a17562fae76c09c00c317083fb954ad733d74acc261ee8e5ed2",
+    "entry_json": "{\"applied\":true,\"classId\":\"item\",\"decision\":{\"code\":\"ALLOW\",\"reason\":\"BATCH_FINALIZED\"},\"diffHash\":\"3744e29b6bf27e03844d6860c835e00088037116d25aae1057e406f50822e8a0\",\"entryHash\":\"cace9b3dc82fb2d86d88300c535e5603c4d2661c4387376b75a35deb9bbdc949\",\"envelopeHash\":\"00db9bef2dea1b6bd4538ff5c8217693cf2ed9fb9ee28752065e6b740945fcfb\",\"epoch\":1,\"hashAlg\":\"sha256-jcs-v1\",\"inputSnapshotHash\":\"9a3163d0e76ff980ccd8e8fe01624b6ee39c3dfab2f5a07ceb6dfb3a352a2690\",\"kind\":\"FinalizeBatch\",\"opId\":\"alice-6-2-0efbbf:finalize:10\",\"origin\":{\"actorId\":\"alice\",\"attemptId\":\"alice-6-2-0efbbf\",\"kind\":\"Agent\",\"taskId\":\"alice-6-2-0efbbf\"},\"payloadHash\":\"9ab8c96a577bd96c17b0add6b2156f9a20cd03f8743916777531bdf27f1d5092\",\"prevEntryHash\":\"92bc464f57568a17562fae76c09c00c317083fb954ad733d74acc261ee8e5ed2\",\"schemaVersion\":2,\"scopeHash\":\"8978aff54087d99cd2e806cd2e5d6cad25ea353862f5b9a3ef43c5a5fcac5978\",\"scopeId\":\"items\",\"serverSeq\":11,\"timestampMs\":1797992454485}",
+    "envelope_json": "{\"auth\":{\"authMethod\":\"mcp\",\"origin\":{\"actorId\":\"alice\",\"attemptId\":\"alice-6-2-0efbbf\",\"kind\":\"Agent\",\"taskId\":\"alice-6-2-0efbbf\"},\"roles\":[\"executor\"]},\"event\":{\"attemptId\":\"alice-6-2-0efbbf\",\"kind\":\"FinalizeBatch\"},\"nowMs\":1797992454485,\"opId\":\"alice-6-2-0efbbf:finalize:10\"}"
+   },
+   {
+    "server_seq": 12,
+    "op_id": "outbox:inflight:87b11ef8d07201eefe091e802f1a8396e21d92dd393cdea795c75e3a111de2a5:Deliver:1",
+    "entry_hash": "21ebc7ee373f58633de13f152031abe56b0cdca6dc0df520fe7fc18ccaaad925",
+    "prev_entry_hash": "cace9b3dc82fb2d86d88300c535e5603c4d2661c4387376b75a35deb9bbdc949",
+    "entry_json": "{\"applied\":true,\"classId\":\"item\",\"decision\":{\"code\":\"ALLOW\",\"reason\":\"EFFECT_IN_FLIGHT\"},\"diffHash\":\"3744e29b6bf27e03844d6860c835e00088037116d25aae1057e406f50822e8a0\",\"entryHash\":\"21ebc7ee373f58633de13f152031abe56b0cdca6dc0df520fe7fc18ccaaad925\",\"envelopeHash\":\"cac97ecfacdb2855834545a5a8b8f9d4afcba80315bf39602093b39fd4ea3df3\",\"epoch\":1,\"hashAlg\":\"sha256-jcs-v1\",\"inputSnapshotHash\":\"9a3163d0e76ff980ccd8e8fe01624b6ee39c3dfab2f5a07ceb6dfb3a352a2690\",\"kind\":\"EffectTransition\",\"opId\":\"outbox:inflight:87b11ef8d07201eefe091e802f1a8396e21d92dd393cdea795c75e3a111de2a5:Deliver:1\",\"origin\":{\"actorId\":\"outbox-worker\",\"kind\":\"System\"},\"payloadHash\":\"e8e88245aedb7930e660b5e64ef782e33555e49f2b5802d9057220791b3a6036\",\"prevEntryHash\":\"cace9b3dc82fb2d86d88300c535e5603c4d2661c4387376b75a35deb9bbdc949\",\"schemaVersion\":2,\"scopeHash\":\"8978aff54087d99cd2e806cd2e5d6cad25ea353862f5b9a3ef43c5a5fcac5978\",\"scopeId\":\"items\",\"serverSeq\":12,\"timestampMs\":1797992454485}",
+    "envelope_json": "{\"auth\":{\"authMethod\":\"internal\",\"origin\":{\"actorId\":\"outbox-worker\",\"kind\":\"System\"},\"roles\":[\"outbox\"]},\"event\":{\"effectId\":\"87b11ef8d07201eefe091e802f1a8396e21d92dd393cdea795c75e3a111de2a5\",\"kind\":\"EffectTransition\",\"outcome\":\"IN_FLIGHT\"},\"nowMs\":1797992454485,\"opId\":\"outbox:inflight:87b11ef8d07201eefe091e802f1a8396e21d92dd393cdea795c75e3a111de2a5:Deliver:1\"}"
+   },
+   {
+    "server_seq": 13,
+    "op_id": "outbox:applied:87b11ef8d07201eefe091e802f1a8396e21d92dd393cdea795c75e3a111de2a5:Deliver:1",
+    "entry_hash": "26859c785b0a3c3c66e163b0304e028df9ed255d7a2b79fc0a1f42b3a6eb5af3",
+    "prev_entry_hash": "21ebc7ee373f58633de13f152031abe56b0cdca6dc0df520fe7fc18ccaaad925",
+    "entry_json": "{\"applied\":true,\"classId\":\"item\",\"decision\":{\"code\":\"ALLOW\",\"reason\":\"EFFECT_APPLIED\"},\"diffHash\":\"3744e29b6bf27e03844d6860c835e00088037116d25aae1057e406f50822e8a0\",\"entryHash\":\"26859c785b0a3c3c66e163b0304e028df9ed255d7a2b79fc0a1f42b3a6eb5af3\",\"envelopeHash\":\"cc155096b6a2afea651f99c32471bd0e1bce124bbece9469f0adb6bbac52f3df\",\"epoch\":1,\"hashAlg\":\"sha256-jcs-v1\",\"inputSnapshotHash\":\"9a3163d0e76ff980ccd8e8fe01624b6ee39c3dfab2f5a07ceb6dfb3a352a2690\",\"kind\":\"EffectTransition\",\"opId\":\"outbox:applied:87b11ef8d07201eefe091e802f1a8396e21d92dd393cdea795c75e3a111de2a5:Deliver:1\",\"origin\":{\"actorId\":\"outbox-worker\",\"kind\":\"System\"},\"payloadHash\":\"6a98604782ce5a8011c9cd65c7dd85f30b273b9bab616ae465236f71b9c82ea3\",\"prevEntryHash\":\"21ebc7ee373f58633de13f152031abe56b0cdca6dc0df520fe7fc18ccaaad925\",\"schemaVersion\":2,\"scopeHash\":\"8978aff54087d99cd2e806cd2e5d6cad25ea353862f5b9a3ef43c5a5fcac5978\",\"scopeId\":\"items\",\"serverSeq\":13,\"timestampMs\":1797992454485}",
+    "envelope_json": "{\"auth\":{\"authMethod\":\"internal\",\"origin\":{\"actorId\":\"outbox-worker\",\"kind\":\"System\"},\"roles\":[\"outbox\"]},\"event\":{\"effectId\":\"87b11ef8d07201eefe091e802f1a8396e21d92dd393cdea795c75e3a111de2a5\",\"kind\":\"EffectTransition\",\"outcome\":\"APPLIED\"},\"nowMs\":1797992454485,\"opId\":\"outbox:applied:87b11ef8d07201eefe091e802f1a8396e21d92dd393cdea795c75e3a111de2a5:Deliver:1\"}"
+   },
+   {
+    "server_seq": 14,
+    "op_id": "undo:13:1797992454485:27400-1",
+    "entry_hash": "a5f80a74bf63748d92168118fccd4d31c0bd3e3d592645c7eb407a6eec04fb64",
+    "prev_entry_hash": "26859c785b0a3c3c66e163b0304e028df9ed255d7a2b79fc0a1f42b3a6eb5af3",
+    "entry_json": "{\"applied\":true,\"classId\":\"*\",\"decision\":{\"code\":\"ALLOW\",\"reason\":\"ORIGIN_UNDO_APPLIED\"},\"diffHash\":null,\"entryHash\":\"a5f80a74bf63748d92168118fccd4d31c0bd3e3d592645c7eb407a6eec04fb64\",\"envelopeHash\":\"7fdf469c2acc4b823e9acd21cbcea10d027d13475257a9dbc6c6c1f7e7e9acc9\",\"epoch\":2,\"hashAlg\":\"sha256-jcs-v1\",\"inputSnapshotHash\":\"ca40ce82514f2f11e3becb0707aec7c4a1f3a2f8bf7effb05740df90d342b9c4\",\"kind\":\"OriginUndo\",\"opId\":\"undo:13:1797992454485:27400-1\",\"origin\":{\"actorId\":\"operator\",\"kind\":\"Human\"},\"payloadHash\":\"b13c82537cb0211097e0983dd6111eb50ef15541bdfdbd7817dcb3f838161a67\",\"prevEntryHash\":\"26859c785b0a3c3c66e163b0304e028df9ed255d7a2b79fc0a1f42b3a6eb5af3\",\"schemaVersion\":2,\"scopeHash\":\"23f89338c97f118ea27249475fe00f6554db1a02171ac57cbbc4205b9be22c7f\",\"scopeId\":\"items\",\"serverSeq\":14,\"timestampMs\":1797992454485,\"undoReport\":{\"appliedFields\":[{\"field\":\"name\",\"objectId\":\"items/1\"}],\"batchId\":\"alice-6-2-0efbbf\",\"compensationMode\":\"QUEUED\",\"skippedConflicts\":[]}}",
+    "envelope_json": "{\"auth\":{\"authMethod\":\"session\",\"origin\":{\"actorId\":\"operator\",\"kind\":\"Human\"},\"roles\":[\"operator\"]},\"event\":{\"batchId\":\"alice-6-2-0efbbf\",\"kind\":\"OriginUndo\",\"reason\":\"operator undo\",\"scopeId\":\"items\"},\"nowMs\":1797992454485,\"opId\":\"undo:13:1797992454485:27400-1\"}"
+   },
+   {
+    "server_seq": 15,
+    "op_id": "outbox:inflight:b2b74cf3166e5300a5295c740aa33a39c1a9ddf755007af303dff24d5ba29317:Compensate:1",
+    "entry_hash": "fe52733ddf0e7cd51299b569359e8b5020f885f7dde4c4e6f4fc7e7a0b83023e",
+    "prev_entry_hash": "a5f80a74bf63748d92168118fccd4d31c0bd3e3d592645c7eb407a6eec04fb64",
+    "entry_json": "{\"applied\":true,\"classId\":\"item\",\"decision\":{\"code\":\"ALLOW\",\"reason\":\"EFFECT_IN_FLIGHT\"},\"diffHash\":\"3744e29b6bf27e03844d6860c835e00088037116d25aae1057e406f50822e8a0\",\"entryHash\":\"fe52733ddf0e7cd51299b569359e8b5020f885f7dde4c4e6f4fc7e7a0b83023e\",\"envelopeHash\":\"7747b801c38448bfa347d16d73b1f41e55da30e027e932c08c5659c10ac3006c\",\"epoch\":2,\"hashAlg\":\"sha256-jcs-v1\",\"inputSnapshotHash\":\"9a3163d0e76ff980ccd8e8fe01624b6ee39c3dfab2f5a07ceb6dfb3a352a2690\",\"kind\":\"EffectTransition\",\"opId\":\"outbox:inflight:b2b74cf3166e5300a5295c740aa33a39c1a9ddf755007af303dff24d5ba29317:Compensate:1\",\"origin\":{\"actorId\":\"outbox-worker\",\"kind\":\"System\"},\"payloadHash\":\"1cf41049715140694062067df594586343e614e167574f07cf276eee12a38ad6\",\"prevEntryHash\":\"a5f80a74bf63748d92168118fccd4d31c0bd3e3d592645c7eb407a6eec04fb64\",\"schemaVersion\":2,\"scopeHash\":\"89b7056fd9efd37d829a1f147a2427402f215b0ed5f4bab5957eafaddbe4687b\",\"scopeId\":\"items\",\"serverSeq\":15,\"timestampMs\":1797992454485}",
+    "envelope_json": "{\"auth\":{\"authMethod\":\"internal\",\"origin\":{\"actorId\":\"outbox-worker\",\"kind\":\"System\"},\"roles\":[\"outbox\"]},\"event\":{\"effectId\":\"b2b74cf3166e5300a5295c740aa33a39c1a9ddf755007af303dff24d5ba29317\",\"kind\":\"EffectTransition\",\"outcome\":\"IN_FLIGHT\"},\"nowMs\":1797992454485,\"opId\":\"outbox:inflight:b2b74cf3166e5300a5295c740aa33a39c1a9ddf755007af303dff24d5ba29317:Compensate:1\"}"
+   },
+   {
+    "server_seq": 16,
+    "op_id": "outbox:applied:b2b74cf3166e5300a5295c740aa33a39c1a9ddf755007af303dff24d5ba29317:Compensate:1",
+    "entry_hash": "8f68dc5742ac3ebba42ff8f17a00eac7ec3ff23d64d00fea701982f680f8285c",
+    "prev_entry_hash": "fe52733ddf0e7cd51299b569359e8b5020f885f7dde4c4e6f4fc7e7a0b83023e",
+    "entry_json": "{\"applied\":true,\"classId\":\"item\",\"decision\":{\"code\":\"ALLOW\",\"reason\":\"COMPENSATION_APPLIED\"},\"diffHash\":\"3744e29b6bf27e03844d6860c835e00088037116d25aae1057e406f50822e8a0\",\"entryHash\":\"8f68dc5742ac3ebba42ff8f17a00eac7ec3ff23d64d00fea701982f680f8285c\",\"envelopeHash\":\"bf6d144ee35d9549306274b9d9f66086a1d1870128d12f4e1c1f01a6082c1db9\",\"epoch\":2,\"hashAlg\":\"sha256-jcs-v1\",\"inputSnapshotHash\":\"9a3163d0e76ff980ccd8e8fe01624b6ee39c3dfab2f5a07ceb6dfb3a352a2690\",\"kind\":\"EffectTransition\",\"opId\":\"outbox:applied:b2b74cf3166e5300a5295c740aa33a39c1a9ddf755007af303dff24d5ba29317:Compensate:1\",\"origin\":{\"actorId\":\"outbox-worker\",\"kind\":\"System\"},\"payloadHash\":\"68695e0fbabe0186116c7d6af9a553f937718a000a1a12cd7242bf215bb8ba8d\",\"prevEntryHash\":\"fe52733ddf0e7cd51299b569359e8b5020f885f7dde4c4e6f4fc7e7a0b83023e\",\"schemaVersion\":2,\"scopeHash\":\"89b7056fd9efd37d829a1f147a2427402f215b0ed5f4bab5957eafaddbe4687b\",\"scopeId\":\"items\",\"serverSeq\":16,\"timestampMs\":1797992454485}",
+    "envelope_json": "{\"auth\":{\"authMethod\":\"internal\",\"origin\":{\"actorId\":\"outbox-worker\",\"kind\":\"System\"},\"roles\":[\"outbox\"]},\"event\":{\"effectId\":\"b2b74cf3166e5300a5295c740aa33a39c1a9ddf755007af303dff24d5ba29317\",\"kind\":\"EffectTransition\",\"outcome\":\"APPLIED\"},\"nowMs\":1797992454485,\"opId\":\"outbox:applied:b2b74cf3166e5300a5295c740aa33a39c1a9ddf755007af303dff24d5ba29317:Compensate:1\"}"
+   }
+  ],
+  "meta": [
+   {
+    "key": "last_persisted_now_ms",
+    "value": "1797992454485"
+   },
+   {
+    "key": "schema_version",
+    "value": "2"
+   }
+  ],
+  "op_index": [
+   {
+    "op_id": "genesis:policy",
+    "payload_hash": "e2179952d5a5b26171a377aced7c3d40adc23f1b3aaba8637c837c329b3c0f6a",
+    "decision_json": "{\"code\":\"ALLOW\",\"reason\":\"POLICY_UPDATED\"}",
+    "applied": 1,
+    "server_seq": 1,
+    "undo_report_json": null
+   },
+   {
+    "op_id": "alice-1-1-8b210d:lease",
+    "payload_hash": "f33472699a6e4786a7c577421acd8814bf38311597d8bb6bd843c6965f1dac5a",
+    "decision_json": "{\"code\":\"ALLOW\",\"reason\":\"LEASE_ACQUIRED\"}",
+    "applied": 1,
+    "server_seq": 2,
+    "undo_report_json": null
+   },
+   {
+    "op_id": "alice-1-1-8b210d:open",
+    "payload_hash": "34f7c0ff145e8bf9cb22168c07ebe315cde0340064528f40e444a0fa612e95ee",
+    "decision_json": "{\"code\":\"ALLOW\",\"reason\":\"ATTEMPT_OPENED\"}",
+    "applied": 1,
+    "server_seq": 3,
+    "undo_report_json": null
+   },
+   {
+    "op_id": "alice-1-1-8b210d:submit",
+    "payload_hash": "ecf23b5abcfc2a96958c6c8dee4a26b6200d253b3b9f7ca018b4eb2a1da23d92",
+    "decision_json": "{\"code\":\"ALLOW\",\"reason\":\"VERIFY_DISPATCHED\"}",
+    "applied": 1,
+    "server_seq": 4,
+    "undo_report_json": null
+   },
+   {
+    "op_id": "alice-1-1-8b210d:witness:L0:v1:REQUIRED:7006dc75656b80cbc42976d3c6dd72e03c6b64fb2dc02b39e1d44f1081a674ab:-",
+    "payload_hash": "b22944520610b09d3254d2cc85b6597f7733d13f334ed4ca1fa2078f4ca9a7e0",
+    "decision_json": "{\"code\":\"REJECT\",\"reason\":\"WITNESS_FAIL\"}",
+    "applied": 0,
+    "server_seq": 5,
+    "undo_report_json": null
+   },
+   {
+    "op_id": "edit-1797988854485",
+    "payload_hash": "8e19e150a518b624c95ac84279d2beda67f80c15e31ef04f7169a43d6d15df02",
+    "decision_json": "{\"code\":\"ALLOW\",\"reason\":\"HUMAN_EDIT_APPLIED\"}",
+    "applied": 1,
+    "server_seq": 6,
+    "undo_report_json": null
+   },
+   {
+    "op_id": "alice-6-2-0efbbf:lease",
+    "payload_hash": "432cd7040ef5ec760dd375bf2048eed1fdc61807edd81ce0ac10ad34bc5ebbf6",
+    "decision_json": "{\"code\":\"ALLOW\",\"reason\":\"LEASE_ACQUIRED\"}",
+    "applied": 1,
+    "server_seq": 7,
+    "undo_report_json": null
+   },
+   {
+    "op_id": "alice-6-2-0efbbf:open",
+    "payload_hash": "b28b119f6f20daf4bc9f9e6e6b9c3363604581e008b695e25d1d7f8dd4c9b402",
+    "decision_json": "{\"code\":\"ALLOW\",\"reason\":\"ATTEMPT_OPENED\"}",
+    "applied": 1,
+    "server_seq": 8,
+    "undo_report_json": null
+   },
+   {
+    "op_id": "alice-6-2-0efbbf:submit",
+    "payload_hash": "822eef6ad518d2f6ad04f265b2eead3c8f83d21a60bdf9f2e7931bd1f5779c03",
+    "decision_json": "{\"code\":\"ALLOW\",\"reason\":\"VERIFY_DISPATCHED\"}",
+    "applied": 1,
+    "server_seq": 9,
+    "undo_report_json": null
+   },
+   {
+    "op_id": "alice-6-2-0efbbf:witness:L0:v1:REQUIRED:4f493e67063d9fa0304f46cda1c8b504b9736754117393bc042cc3217c9afb48:44b924f05bb5061635298d2ccbe0a0245ee6b8a93ae74f361b4dab0ac1b17ebc",
+    "payload_hash": "e53b9d4d5ce263f5e5dc430b806d8b461ba880666a23703d42907560d33f486b",
+    "decision_json": "{\"code\":\"ALLOW\",\"reason\":\"WITNESS_VERIFIED\"}",
+    "applied": 1,
+    "server_seq": 10,
+    "undo_report_json": null
+   },
+   {
+    "op_id": "alice-6-2-0efbbf:finalize:10",
+    "payload_hash": "9ab8c96a577bd96c17b0add6b2156f9a20cd03f8743916777531bdf27f1d5092",
+    "decision_json": "{\"code\":\"ALLOW\",\"reason\":\"BATCH_FINALIZED\"}",
+    "applied": 1,
+    "server_seq": 11,
+    "undo_report_json": null
+   },
+   {
+    "op_id": "outbox:inflight:87b11ef8d07201eefe091e802f1a8396e21d92dd393cdea795c75e3a111de2a5:Deliver:1",
+    "payload_hash": "e8e88245aedb7930e660b5e64ef782e33555e49f2b5802d9057220791b3a6036",
+    "decision_json": "{\"code\":\"ALLOW\",\"reason\":\"EFFECT_IN_FLIGHT\"}",
+    "applied": 1,
+    "server_seq": 12,
+    "undo_report_json": null
+   },
+   {
+    "op_id": "outbox:applied:87b11ef8d07201eefe091e802f1a8396e21d92dd393cdea795c75e3a111de2a5:Deliver:1",
+    "payload_hash": "6a98604782ce5a8011c9cd65c7dd85f30b273b9bab616ae465236f71b9c82ea3",
+    "decision_json": "{\"code\":\"ALLOW\",\"reason\":\"EFFECT_APPLIED\"}",
+    "applied": 1,
+    "server_seq": 13,
+    "undo_report_json": null
+   },
+   {
+    "op_id": "undo:13:1797992454485:27400-1",
+    "payload_hash": "b13c82537cb0211097e0983dd6111eb50ef15541bdfdbd7817dcb3f838161a67",
+    "decision_json": "{\"code\":\"ALLOW\",\"reason\":\"ORIGIN_UNDO_APPLIED\"}",
+    "applied": 1,
+    "server_seq": 14,
+    "undo_report_json": "{\"appliedFields\":[{\"field\":\"name\",\"objectId\":\"items/1\"}],\"batchId\":\"alice-6-2-0efbbf\",\"compensationMode\":\"QUEUED\",\"skippedConflicts\":[]}"
+   },
+   {
+    "op_id": "outbox:inflight:b2b74cf3166e5300a5295c740aa33a39c1a9ddf755007af303dff24d5ba29317:Compensate:1",
+    "payload_hash": "1cf41049715140694062067df594586343e614e167574f07cf276eee12a38ad6",
+    "decision_json": "{\"code\":\"ALLOW\",\"reason\":\"EFFECT_IN_FLIGHT\"}",
+    "applied": 1,
+    "server_seq": 15,
+    "undo_report_json": null
+   },
+   {
+    "op_id": "outbox:applied:b2b74cf3166e5300a5295c740aa33a39c1a9ddf755007af303dff24d5ba29317:Compensate:1",
+    "payload_hash": "68695e0fbabe0186116c7d6af9a553f937718a000a1a12cd7242bf215bb8ba8d",
+    "decision_json": "{\"code\":\"ALLOW\",\"reason\":\"COMPENSATION_APPLIED\"}",
+    "applied": 1,
+    "server_seq": 16,
+    "undo_report_json": null
+   }
+  ],
+  "operator_keys": [],
+  "outbox_intents": [
+   {
+    "effect_id": "87b11ef8d07201eefe091e802f1a8396e21d92dd393cdea795c75e3a111de2a5",
+    "effect_key": "k1",
+    "effect_kind": "Deliver",
+    "batch_id": "alice-6-2-0efbbf",
+    "scope_id": "items",
+    "class_id": "item",
+    "recipient_id": "send",
+    "supports_cas": 1,
+    "payload_json": "{\"key\":\"k1\"}",
+    "scope_hash": "8978aff54087d99cd2e806cd2e5d6cad25ea353862f5b9a3ef43c5a5fcac5978",
+    "approval_expires_at_ms": null,
+    "status": "APPLIED",
+    "attempts": 1,
+    "next_retry_at_ms": 1797992454485,
+    "updated_at_ms": 1797992454485
+   },
+   {
+    "effect_id": "b2b74cf3166e5300a5295c740aa33a39c1a9ddf755007af303dff24d5ba29317",
+    "effect_key": "k1/undo",
+    "effect_kind": "Compensate",
+    "batch_id": "87b11ef8d07201eefe091e802f1a8396e21d92dd393cdea795c75e3a111de2a5",
+    "scope_id": "*",
+    "class_id": "*",
+    "recipient_id": "send",
+    "supports_cas": 1,
+    "payload_json": "{}",
+    "scope_hash": null,
+    "approval_expires_at_ms": null,
+    "status": "APPLIED",
+    "attempts": 1,
+    "next_retry_at_ms": 1797992454485,
+    "updated_at_ms": 1797992454485
+   }
+  ],
+  "spent_approvals": []
+ }
+}

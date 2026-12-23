@@ -5,7 +5,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { isDeepStrictEqual } from 'node:util';
 import { DEFAULT_POLICY, createKeyringSignatureVerifier, hashCanonical } from '../kernel/index.ts';
-import type { KernelEvent, KernelState } from '../kernel/index.ts';
+import type { KernelState } from '../kernel/index.ts';
 import { SQLiteStore, replayFromStore } from '../runtime/index.ts';
 import type { EventStore, StoredLogRow } from '../runtime/index.ts';
 import { readStoredOperatorKeys } from './host.ts';
@@ -25,6 +25,9 @@ const DIGEST = /^[a-f0-9]{64}$/;
 
 export class EvidenceError extends Error {}
 
+/** The log does not hold. The message says where. */
+export class LogError extends Error {}
+
 export interface AuditedLog {
   readonly store: EventStore;
   readonly state: KernelState;
@@ -36,25 +39,35 @@ export interface AuditedLog {
 
 /**
  * Replays a private copy of a log database from the first entry and compares every entry, checkpoint and index.
- * The file itself is not touched. Throws the reason when the log does not hold.
+ * The file itself is not touched. Throws a LogError when the log does not hold.
  */
-export function withAuditedLog<T>(dbPath: string, use: (log: AuditedLog) => T): T {
+export function withAuditedLog<T>(dbPath: string, use: (log: AuditedLog) => T, visit?: (state: KernelState) => void): T {
   const work = fs.mkdtempSync(path.join(os.tmpdir(), 'certal-verify-'));
+  let done = false;
   try {
     const copy = path.join(work, LOG_FILE);
     for (const suffix of ['', '-wal', '-shm']) {
       if (fs.existsSync(dbPath + suffix)) fs.copyFileSync(dbPath + suffix, copy + suffix);
     }
     const keys = readStoredOperatorKeys(copy);
-    const store = new SQLiteStore(copy);
+    let store: SQLiteStore | undefined;
     try {
-      const replayed = replayFromStore(store, { signatureVerifier: createKeyringSignatureVerifier({ ed25519PublicKeysPem: keys }) }, { fromGenesis: true, audit: true });
-      return use({ ...replayed, store, operatorKeys: Object.keys(keys) });
+      let replayed: ReturnType<typeof replayFromStore>;
+      try {
+        store = new SQLiteStore(copy);
+        replayed = replayFromStore(store, { signatureVerifier: createKeyringSignatureVerifier({ ed25519PublicKeysPem: keys }) }, { fromGenesis: true, audit: true, ...(visit ? { visit } : {}) });
+      } catch (error) {
+        throw new LogError(String((error as Error).message ?? error));
+      }
+      const result = use({ ...replayed, store, operatorKeys: Object.keys(keys) });
+      done = true;
+      return result;
     } finally {
-      store.close();
+      store?.close();
     }
   } finally {
-    fs.rmSync(work, { recursive: true, force: true });
+    // A database that could not be opened may stay locked on Windows. Its own error matters more.
+    try { fs.rmSync(work, { recursive: true, force: true }); } catch (error) { if (done) throw error; }
   }
 }
 
@@ -72,18 +85,18 @@ export interface EvidenceReport {
     readonly policyHash: string;
   };
   /** What Certal decided about the batch. */
-  readonly result: { readonly outcome: 'ACCEPTED' | 'UNDONE' | 'REFUSED' | 'OPEN' | 'UNKNOWN'; readonly decision: string; readonly reason: string; readonly seq: number };
-  /** What happened in the scope on the way there. An accepted batch does not clear it. */
+  readonly result: { readonly outcome: 'ACCEPTED' | 'PARTLY_UNDONE' | 'UNDONE' | 'REFUSED' | 'OPEN'; readonly decision: string; readonly reason: string; readonly seq: number };
+  /** What happened to the same objects on the way there. An accepted batch does not clear it. */
   readonly trajectory: {
     readonly status: 'CLEAN' | 'REFUSALS' | 'OUTSIDE_CHANGE';
-    readonly refusals: readonly { readonly seq: number; readonly attemptId: string | null; readonly kind: string; readonly decision: string; readonly reason: string }[];
-    readonly outsideChanges: readonly { readonly seq: number; readonly actorId: string; readonly objectId: string }[];
-  };
-  /** Which part of that the log and the kept files can show. */
-  readonly coverage: {
-    readonly status: 'COMPLETE' | 'PARTIAL' | 'NONE';
     readonly fromSeq: number;
     readonly toSeq: number;
+    readonly refusals: readonly { readonly seq: number; readonly attemptId: string; readonly kind: string; readonly decision: string; readonly reason: string }[];
+    readonly outsideChanges: readonly { readonly seq: number; readonly actorId: string; readonly kind: string; readonly target: string }[];
+  };
+  /** Which checks of this attempt the log and the kept files can show. */
+  readonly coverage: {
+    readonly status: 'COMPLETE' | 'PARTIAL' | 'NONE';
     readonly stages: readonly { readonly stage: string; readonly verdict: string; readonly evidence: Readonly<Partial<Record<Phase, string>>> }[];
     readonly gaps: readonly string[];
   };
@@ -97,28 +110,73 @@ export interface EvidenceReport {
 
 type ArtifactReader = (digest: string) => Buffer | null;
 
-const attemptOf = (event: KernelEvent): string | null => ('attemptId' in event ? event.attemptId : null);
-const attemptOfRow = ({ entry, envelope }: StoredLogRow): string | null =>
-  attemptOf(envelope.event) ?? (entry.origin.kind === 'Agent' ? entry.origin.attemptId : null);
+const seqOf = (row: StoredLogRow): number => row.entry.serverSeq;
+const attemptOf = ({ entry, envelope: { event } }: StoredLogRow): string | null =>
+  'attemptId' in event ? event.attemptId : entry.origin.kind === 'Agent' ? entry.origin.attemptId : null;
+const accepts = ({ entry }: StoredLogRow): boolean => entry.kind === 'FinalizeBatch' && entry.applied && entry.decision.code === 'ALLOW';
 
-function resultOf(attemptId: string, state: KernelState, rows: readonly StoredLogRow[], opened: StoredLogRow, decided: StoredLogRow, committed: boolean): EvidenceReport['result'] {
-  const { decision, serverSeq: seq } = decided.entry;
-  const undone = rows.some(({ entry, envelope }) => envelope.event.kind === 'OriginUndo' && entry.applied && envelope.event.batchId === attemptId);
-  const status = [...state.activeAttempts, ...state.recentArchivedAttempts].find((attempt) => attempt.attemptId === attemptId)?.status;
-  const outcome = committed ? (undone ? 'UNDONE' : 'ACCEPTED')
-    : !opened.entry.applied || status === 'ABORTED' || status === 'HALTED' ? 'REFUSED'
-    // The state keeps a limited number of ended attempts.
-    : status === undefined ? 'UNKNOWN' : 'OPEN';
-  return { outcome, decision: decision.code, reason: decision.reason, seq };
+/** The steps of an attempt that decide about its change. Leases only coordinate the agents. */
+const STEPS: readonly string[] = ['OpenAttempt', 'SubmitBatch', 'WitnessVerdict', 'FinalizeBatch', 'CancelAttempt'];
+
+/** Certal stopped a step of an attempt. A wait for an approval is not a refusal. */
+const refuses = ({ entry: { kind, decision } }: StoredLogRow): boolean =>
+  STEPS.includes(kind) && decision.code !== 'ALLOW' && !(decision.code === 'PAUSE' && /^[A-Z_]*APPROVAL(_REQUIRED)?$/.test(decision.reason));
+
+interface Attempt {
+  readonly rows: readonly StoredLogRow[];
+  readonly agentId: string;
+  readonly objects: ReadonlySet<string>;
+  readonly acceptedAt: number | null;
+  /** The entry of an undo that restored a field of the batch, and if it restored all of them. */
+  readonly undone: { readonly seq: number; readonly all: boolean } | null;
 }
 
-function trajectoryOf(window: readonly StoredLogRow[]): EvidenceReport['trajectory'] {
-  const refusals = window
-    .filter(({ entry }) => entry.decision.code === 'REJECT' || entry.decision.code === 'HALT')
-    .map((row) => ({ seq: row.entry.serverSeq, attemptId: attemptOfRow(row), kind: row.entry.kind, decision: row.entry.decision.code, reason: row.entry.decision.reason }));
-  const outsideChanges = window.flatMap(({ entry, envelope: { event } }) =>
-    event.kind === 'HumanEdit' && entry.applied ? [{ seq: entry.serverSeq, actorId: entry.origin.actorId, objectId: event.objectId }] : []);
-  return { status: outsideChanges.length > 0 ? 'OUTSIDE_CHANGE' : refusals.length > 0 ? 'REFUSALS' : 'CLEAN', refusals, outsideChanges };
+function attemptsIn(rows: readonly StoredLogRow[]): ReadonlyMap<string, Attempt> {
+  const byId = Map.groupBy(rows.filter((row) => attemptOf(row) !== null), (row) => attemptOf(row) as string);
+  const undos = new Map(rows.flatMap(({ entry, envelope: { event } }) =>
+    event.kind === 'OriginUndo' && entry.applied && entry.undoReport !== undefined && entry.undoReport.appliedFields.length > 0
+      ? [[event.batchId, { seq: entry.serverSeq, all: entry.undoReport.skippedConflicts.length === 0 }] as const] : []));
+  return new Map([...byId].map(([id, own]) => {
+    const accepted = own.find(accepts);
+    return [id, {
+      rows: own,
+      agentId: own[0]?.entry.origin.actorId ?? '',
+      objects: new Set(own.flatMap(({ envelope: { event } }) => (event.kind === 'SubmitBatch' ? event.ops.map((op) => op.objectId) : []))),
+      acceptedAt: accepted ? seqOf(accepted) : null,
+      undone: undos.get(id) ?? null,
+    }];
+  }));
+}
+
+/**
+ * The attempts that led to this one: they proposed a change of the same object after its last accepted version.
+ * An attempt that was stopped before it proposed anything counts for its agent, since the last accepted batch of the scope.
+ */
+function earlierAttempts(own: Attempt, others: readonly Attempt[]): readonly Attempt[] {
+  const from = seqOf(own.rows[0] as StoredLogRow);
+  const settled = others.filter(({ acceptedAt, undone }) => acceptedAt !== null && acceptedAt < from && (undone === null || undone.seq > from));
+  const lastOf = (list: readonly Attempt[]) => list.reduce((last, { acceptedAt }) => Math.max(last, acceptedAt ?? 0), 0);
+  const settledAt = new Map([...own.objects].map((object) => [object, lastOf(settled.filter(({ objects }) => objects.has(object)))]));
+  const scopeSettledAt = lastOf(settled);
+  return others.filter((other) => {
+    const last = seqOf(other.rows.at(-1) as StoredLogRow);
+    if (settled.includes(other) || seqOf(other.rows[0] as StoredLogRow) > from) return false;
+    if (other.objects.size === 0) return other.agentId === own.agentId && last > scopeSettledAt && other.rows.some(refuses);
+    return [...settledAt].some(([object, seq]) => other.objects.has(object) && last > seq);
+  });
+}
+
+function trajectoryOf(own: Attempt, earlier: readonly Attempt[], scope: readonly StoredLogRow[], toSeq: number): EvidenceReport['trajectory'] {
+  const steps = [own, ...earlier].flatMap(({ rows }) => rows).filter((row) => seqOf(row) <= toSeq).sort((a, b) => seqOf(a) - seqOf(b));
+  const fromSeq = seqOf(steps[0] as StoredLogRow);
+  const refusals = steps.filter(refuses).map((row) => ({
+    seq: seqOf(row), attemptId: attemptOf(row) as string, kind: row.entry.kind, decision: row.entry.decision.code, reason: row.entry.decision.reason,
+  }));
+  // A reported edit took place, also when the halted task did not take it over.
+  const outsideChanges = scope.filter((row) => seqOf(row) >= fromSeq && seqOf(row) <= toSeq).flatMap(({ entry, envelope: { event } }) =>
+    event.kind === 'HumanEdit' || (event.kind === 'OriginUndo' && entry.applied)
+      ? [{ seq: entry.serverSeq, actorId: entry.origin.actorId, kind: event.kind, target: event.kind === 'HumanEdit' ? event.objectId : event.batchId }] : []);
+  return { status: outsideChanges.length > 0 ? 'OUTSIDE_CHANGE' : refusals.length > 0 ? 'REFUSALS' : 'CLEAN', fromSeq, toSeq, refusals, outsideChanges };
 }
 
 /** The digests of further files that a kept file names in its `attachments`. */
@@ -137,7 +195,7 @@ function evidenceOf(opId: string): Partial<Record<Phase, string>> {
   return { ...(main && main !== '-' ? { main } : {}), ...(probe && probe !== '-' ? { probe } : {}) };
 }
 
-function coverageOf(own: readonly StoredLogRow[], required: readonly string[], fromSeq: number, toSeq: number, read: ArtifactReader): EvidenceReport['coverage'] {
+function coverageOf(own: readonly StoredLogRow[], required: readonly string[], read: ArtifactReader): EvidenceReport['coverage'] {
   const gaps: string[] = [];
   let kept = 0;
   const look = (name: string, digest: string): Buffer | null => {
@@ -150,6 +208,7 @@ function coverageOf(own: readonly StoredLogRow[], required: readonly string[], f
     if (event.kind !== 'WitnessVerdict') return [];
     const evidence = evidenceOf(entry.opId);
     if (evidence.main === undefined) gaps.push(`${event.stage}:NO_DIGEST`);
+    else if (event.verdict === 'UNKNOWN' && evidence.probe === undefined) gaps.push(`${event.stage}:probe:NO_DIGEST`);
     for (const phase of ['main', 'probe'] as const) {
       const digest = evidence[phase];
       const bytes = digest === undefined ? null : look(`${event.stage}:${phase}`, digest);
@@ -158,48 +217,65 @@ function coverageOf(own: readonly StoredLogRow[], required: readonly string[], f
     return [{ stage: event.stage, verdict: event.verdict, evidence }];
   });
   for (const stage of required) if (!stages.some((found) => found.stage === stage)) gaps.push(`${stage}:NO_VERDICT`);
-  return { status: gaps.length === 0 ? 'COMPLETE' : kept > 0 ? 'PARTIAL' : 'NONE', fromSeq, toSeq, stages, gaps };
+  return { status: gaps.length === 0 ? 'COMPLETE' : kept > 0 ? 'PARTIAL' : 'NONE', stages, gaps };
 }
 
+/** The last states that still held the attempt and its batch. The kernel drops old ones, and later work must not change a report. */
+interface LastStates { attempt: KernelState | null; batch: KernelState | null }
+
 /** Derives the report of an attempt from the log and the kept files alone. */
-export function evidenceReport({ store, state }: AuditedLog, attemptId: string, read: ArtifactReader): EvidenceReport {
-  const rows = store.readLogFrom(0);
-  const opened = rows.find(({ envelope }) => envelope.event.kind === 'OpenAttempt' && envelope.event.attemptId === attemptId);
+function evidenceReport({ store }: AuditedLog, last: LastStates, attemptId: string, read: ArtifactReader): EvidenceReport {
+  const log = store.readLogFrom(0);
+  const opened = log.find(({ envelope }) => envelope.event.kind === 'OpenAttempt' && envelope.event.attemptId === attemptId);
   if (opened?.envelope.event.kind !== 'OpenAttempt') throw new EvidenceError('ATTEMPT_NOT_FOUND');
   const { taskId, toolId, scopeId, executorId: agentId } = opened.envelope.event;
 
-  const accepts = ({ entry }: StoredLogRow) => entry.kind === 'FinalizeBatch' && entry.applied && entry.decision.code === 'ALLOW';
-  const own = rows.filter((row) => attemptOfRow(row) === attemptId);
-  const committed = own.find(accepts);
-  const decided = committed ?? (own.at(-1) as StoredLogRow);
-  const previous = rows.findLast((row) => row.entry.serverSeq < opened.entry.serverSeq && row.entry.scopeId === scopeId && accepts(row));
-  const fromSeq = (previous?.entry.serverSeq ?? 0) + 1;
-  const toSeq = decided.entry.serverSeq;
-  const window = rows.filter(({ entry }) => entry.scopeId === scopeId && entry.serverSeq >= fromSeq && entry.serverSeq <= toSeq);
+  const scope = log.filter(({ entry }) => entry.scopeId === scopeId);
+  const attempts = attemptsIn(scope);
+  const own = attempts.get(attemptId) as Attempt;
+  const committed = own.rows.find(accepts);
+  const decided = committed ?? (own.rows.findLast(({ entry }) => STEPS.includes(entry.kind)) as StoredLogRow);
+  const toSeq = seqOf(decided);
 
-  const policies = rows.flatMap(({ entry, envelope: { event } }) => (event.kind === 'PolicyUpdated' && entry.applied && entry.serverSeq <= toSeq ? [event.policy] : []));
+  const batches = own.rows.filter(({ entry }) => entry.kind === 'SubmitBatch');
+  const submitted = batches.findLast(({ entry }) => entry.applied) ?? batches.at(-1);
+  const ops = submitted?.envelope.event.kind === 'SubmitBatch' ? submitted.envelope.event.ops : null;
+  const policies = log.flatMap(({ entry, envelope: { event } }) => (event.kind === 'PolicyUpdated' && entry.applied && entry.serverSeq <= toSeq ? [event.policy] : []));
   const required = policies.findLast((policy) => policy.requiredWitnessStages !== undefined)?.requiredWitnessStages ?? DEFAULT_POLICY.requiredWitnessStages;
-  const submitted = own.find(({ entry }) => entry.kind === 'SubmitBatch')?.entry;
-  const receipt = recoverReceipt(state, store, agentId, { attemptId });
+
+  const status = last.attempt && [...last.attempt.activeAttempts, ...last.attempt.recentArchivedAttempts].find((attempt) => attempt.attemptId === attemptId)?.status;
+  const outcome = committed ? (own.undone ? (own.undone.all ? 'UNDONE' : 'PARTLY_UNDONE') : 'ACCEPTED')
+    : status === 'ABORTED' || status === 'HALTED' || refuses(decided) ? 'REFUSED' : 'OPEN';
+  const receipt = last.batch && recoverReceipt(last.batch, store, agentId, { attemptId });
 
   return {
     attempt: {
       attemptId, taskId, agentId, toolId, scopeId,
-      inputHash: receipt.inputHash ?? null,
-      binding: submitted ? { diffHash: submitted.diffHash, scopeHash: submitted.scopeHash, inputSnapshotHash: submitted.inputSnapshotHash } : null,
+      inputHash: ops && hashCanonical('batch_ops', 1, ops),
+      binding: submitted ? { diffHash: submitted.entry.diffHash, scopeHash: submitted.entry.scopeHash, inputSnapshotHash: submitted.entry.inputSnapshotHash } : null,
       policyHash: hashCanonical('policy_history', 1, policies),
     },
-    result: resultOf(attemptId, state, rows, opened, decided, committed !== undefined),
-    trajectory: trajectoryOf(window),
-    coverage: coverageOf(own, required, fromSeq, toSeq, read),
-    delivery: receipt.batchId === undefined
-      ? { status: committed ? 'UNKNOWN' : 'NOT_COMMITTED', effects: [], receiptDigest: null }
-      : {
+    result: { outcome, decision: decided.entry.decision.code, reason: decided.entry.decision.reason, seq: toSeq },
+    trajectory: trajectoryOf(own, earlierAttempts(own, [...attempts].flatMap(([id, attempt]) => (id === attemptId ? [] : [attempt]))), scope, toSeq),
+    coverage: coverageOf(own.rows, required, read),
+    delivery: receipt
+      ? {
           status: receipt.deliveryStatus === 'NONE' ? 'NOT_REQUESTED' : receipt.recoveryStatus ?? 'UNKNOWN',
           effects: receipt.effects ?? [],
           receiptDigest: receipt.evidence?.evidenceDigest ?? null,
-        },
+        }
+      : { status: 'NOT_COMMITTED', effects: [], receiptDigest: null },
   };
+}
+
+function reportFrom<T>(dbPath: string, attemptId: string, read: ArtifactReader, use: (report: EvidenceReport, lastEntryHash: string) => T): T {
+  const last: LastStates = { attempt: null, batch: null };
+  const visit = (state: KernelState) => {
+    const held = (list: readonly { readonly attemptId: string }[]) => list.some((item) => item.attemptId === attemptId);
+    if (held(state.activeAttempts) || held(state.recentArchivedAttempts)) last.attempt = state;
+    if (held(state.batches)) last.batch = state;
+  };
+  return withAuditedLog(dbPath, (audited) => use(evidenceReport(audited, last, attemptId, read), audited.lastEntryHash), visit);
 }
 
 const sha256 = (bytes: Buffer): string => createHash('sha256').update(bytes).digest('hex');
@@ -216,13 +292,17 @@ interface BundleIndex {
 /** Writes the bundle of an attempt into a new directory. `artifacts` is the directory that a witness keeps its files in. */
 export function exportEvidence(dbPath: string, attemptId: string, artifacts: string | null, target: string): BundleIndex {
   if (fs.existsSync(target)) throw new EvidenceError('TARGET_EXISTS');
-  const work = `${target}.partial`;
-  fs.mkdirSync(path.join(work, 'evidence'), { recursive: true });
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  const work = fs.mkdtempSync(`${target}-`);
   try {
+    fs.mkdirSync(path.join(work, 'evidence'));
     const log = path.join(work, LOG_FILE);
     // One consistent file, also while a server writes to the database.
     const db = new DatabaseSync(dbPath, { readOnly: true });
-    try { db.prepare('VACUUM INTO ?').run(log); } finally { db.close(); }
+    try {
+      db.exec('PRAGMA busy_timeout = 5000');
+      db.prepare('VACUUM INTO ?').run(log);
+    } finally { db.close(); }
 
     const files: Record<string, string> = {};
     const collect = (digest: string): Buffer | null => {
@@ -234,7 +314,7 @@ export function exportEvidence(dbPath: string, attemptId: string, artifacts: str
       files[`evidence/${file}`] = digest;
       return bytes;
     };
-    const { report, lastEntryHash } = withAuditedLog(log, (audited) => ({ report: evidenceReport(audited, attemptId, collect), lastEntryHash: audited.lastEntryHash }));
+    const { report, lastEntryHash } = reportFrom(log, attemptId, collect, (derived, hash) => ({ report: derived, lastEntryHash: hash }));
     files[LOG_FILE] = sha256(fs.readFileSync(log));
     const index: BundleIndex = { format: FORMAT, version: VERSION, createdBy: `certal ${packageVersion()}`, lastEntryHash, files, report };
     fs.writeFileSync(path.join(work, INDEX_FILE), `${JSON.stringify(index, null, 2)}\n`);
@@ -289,21 +369,21 @@ export function verifyEvidence(dir: string): BundleCheck {
   if (problems.length > 0) return rejected(problems);
 
   try {
-    return withAuditedLog(path.join(dir, LOG_FILE), (audited) => {
-      const used = new Set<string>();
-      const report = evidenceReport(audited, index.report.attempt.attemptId, (digest) => {
-        if (!Object.hasOwn(index.files, `evidence/${digest}.json`)) return null;
-        used.add(`evidence/${digest}.json`);
-        return fs.readFileSync(path.join(dir, 'evidence', `${digest}.json`));
-      });
+    const used = new Set<string>();
+    const read = (digest: string) => {
+      if (!Object.hasOwn(index.files, `evidence/${digest}.json`)) return null;
+      used.add(`evidence/${digest}.json`);
+      return fs.readFileSync(path.join(dir, 'evidence', `${digest}.json`));
+    };
+    return reportFrom(path.join(dir, LOG_FILE), index.report.attempt.attemptId, read, (report, lastEntryHash) => {
       const names = Object.keys(report) as (keyof EvidenceReport)[];
       const differ = [
         ...names.filter((name) => !isDeepStrictEqual(report[name], index.report[name])).map((name) => `REPORT_DIFFERS:${name}`),
         ...Object.keys(index.report).filter((name) => !Object.hasOwn(report, name)).map((name) => `REPORT_DIFFERS:${name}`),
-        ...(audited.lastEntryHash === index.lastEntryHash ? [] : ['REPORT_DIFFERS:lastEntryHash']),
+        ...(lastEntryHash === index.lastEntryHash ? [] : ['REPORT_DIFFERS:lastEntryHash']),
         ...Object.keys(index.files).filter((file) => file !== LOG_FILE && !used.has(file)).map((file) => `FILE_NOT_REFERENCED:${file}`),
       ];
-      return { status: differ.length === 0 ? 'VERIFIED' : 'REJECTED', problems: differ, report, lastEntryHash: audited.lastEntryHash };
+      return { status: differ.length === 0 ? 'VERIFIED' : 'REJECTED', problems: differ, report, lastEntryHash };
     });
   } catch (error) {
     return rejected([error instanceof EvidenceError ? error.message : `LOG_NOT_VALID:${String((error as Error).message ?? error)}`]);

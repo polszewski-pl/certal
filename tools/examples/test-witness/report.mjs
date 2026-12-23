@@ -17,6 +17,7 @@ const isAssertion = (cause) => cause?.code === 'ERR_ASSERTION' || inspect(cause)
 function outcome(type, data) {
   if (data.todo !== undefined && data.todo !== false) return 'todo';
   if (data.skip !== undefined && data.skip !== false) return 'skipped';
+  if (data.expectFailure !== undefined && data.expectFailure !== false) return type === 'test:pass' ? 'expected-failure' : 'error';
   if (type === 'test:pass') return 'passed';
   const error = data.details.error;
   return error?.failureType === 'testCodeFailure' && isAssertion(error.cause) ? 'assertion' : 'error';

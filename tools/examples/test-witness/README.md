@@ -67,7 +67,7 @@ All paths are relative to the directory of `certal.json` and use forward slashes
 
 `resultMode` must be `json-v1`. In the default mode the witness refuses to answer, because Certal would read its exit code. Do not use `whenPathsMatch` with it.
 
-`budgetCpuMs` limits one phase. The time of both phases of every batch counts toward `maxCpuMs` of the task, which is 60000 by default. When it is used up, further batches do not pass. Choose it for the number of batches that you expect.
+`budgetCpuMs` limits both phases of a check together. The time of every batch counts toward `maxCpuMs` of the task, which is 60000 by default. When it is used up, further batches do not pass. Choose it for the number of batches that you expect.
 
 With the default policy a new tool starts in SHADOW, so a batch that passes still waits for the approval of the operator.
 
@@ -101,7 +101,7 @@ The check runs no test and writes nothing. It compares the digests, judges the r
 
 Add `--current witness.json` in the project to ask if the evidence still describes it. Any changed file of the setup, another Node executable or a project that differs from the tested files gives `NOT_CURRENT` with the name, also when the command in `certal.json` stays the same. Do not reuse such evidence.
 
-A report contains the names of your tests. To share a result without them, send only the record. Its check is then `INCOMPLETE`, and the digest still identifies the full report.
+The report contains the names of all tests that ran. The record contains the names of the required tests, the test files and the digest of every tested file. To share a result without them, send only the digest.
 
 ## Limits
 

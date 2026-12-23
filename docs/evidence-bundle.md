@@ -17,20 +17,23 @@ A single "passed" would hide too much. The report keeps four findings apart, and
 
 | Field | Question | Values |
 | --- | --- | --- |
-| `result.outcome` | What did Certal decide? | `ACCEPTED`, `UNDONE`, `REFUSED`, `OPEN`, `UNKNOWN` |
-| `trajectory.status` | What happened in the scope on the way there? | `CLEAN`, `REFUSALS`, `OUTSIDE_CHANGE` |
-| `coverage.status` | How much of it can the bundle show? | `COMPLETE`, `PARTIAL`, `NONE` |
+| `result.outcome` | What did Certal decide? | `ACCEPTED`, `PARTLY_UNDONE`, `UNDONE`, `REFUSED`, `OPEN` |
+| `trajectory.status` | What happened to the same objects on the way there? | `CLEAN`, `REFUSALS`, `OUTSIDE_CHANGE` |
+| `coverage.status` | Which checks of the attempt can the bundle show? | `COMPLETE`, `PARTIAL`, `NONE` |
 | `delivery.status` | What became of the effects? | `NOT_COMMITTED`, `NOT_REQUESTED`, `PENDING`, `APPLIED`, `REFUSED`, `REVERSED`, `UNKNOWN` |
 
-- **Result.** `UNKNOWN` means that the attempt ended without a commit and the state no longer holds its status.
-- **Trajectory.** It covers the scope from the entry after the previous accepted batch to the decision. `refusals` lists operations that Certal stopped. `outsideChanges` lists changes that took place without a batch. An accepted retry does not remove either.
-- **Coverage.** `fromSeq` and `toSeq` are the first and the last log entry of the trajectory. `gaps` names what is missing.
-- **Delivery.** It comes from the original receipt. `receiptDigest` equals `evidence.evidenceDigest` in the reply of `certal_status`. The export starts no delivery.
+- **Result.** `UNDONE` means that an undo restored every field of the batch, and `PARTLY_UNDONE` that it left a field that somebody had changed since. `OPEN` means that nothing has refused the attempt and nothing has accepted it. It can wait for an approval, or the agent has given it up.
+- **Trajectory.** It covers this attempt and the earlier attempts that led to it: those that proposed a change of the same object after its last accepted version. An undone batch does not count as accepted. `fromSeq` and `toSeq` are the first and the last log entry.
+  - `refusals` lists the steps of these attempts that Certal stopped. A wait for an approval is not a refusal. An accepted retry does not remove it. An agent that was stopped before it proposed anything has no objects in the log, so such a refusal counts for its next attempts until a batch is accepted in the scope.
+  - `outsideChanges` lists edits that were reported and undos in the scope during that time, on any object.
+- **Coverage.** `gaps` names what is missing for the checks of this attempt. Export an earlier attempt to see the evidence of its checks.
+- **Delivery.** It comes from the original receipt. While the server still holds the batch, `receiptDigest` equals `evidence.evidenceDigest` in the reply of `certal_status`. The export starts no delivery.
 
 | Gap | Meaning |
 | --- | --- |
 | `L0:NO_VERDICT` | The policy requires the stage, and the attempt has no verdict for it |
-| `L0:NO_DIGEST` | The stage uses the default result mode, which records no evidence |
+| `L0:NO_DIGEST` | The stage uses the default result mode, which records no evidence, or the command gave no valid result |
+| `L0:probe:NO_DIGEST` | The verdict is `UNKNOWN`, and the probe did not run or gave no valid result |
 | `L0:main:FILE_MISSING` | The log has a digest, and the bundle does not have the file |
 | `L0:main:attachment:FILE_MISSING` | The same for a file that the evidence names in `attachments` |
 
@@ -65,5 +68,7 @@ The log does not hold requests that the gate refused before they became an event
 `report.attempt` identifies the attempt, the agent, the tool and the scope. It also holds the hashes of the proposed operations, of the binding and of the policy changes up to the decision.
 
 A witness that keeps files names each one after the SHA-256 of its bytes, with the extension `.json`. A JSON file can list the digests of further files in a top-level `attachments` array.
+
+Later work in the project does not change the report of an attempt that has ended. An undo, a delivery that ends later and an approval do.
 
 **Compatibility.** A change of the fields, of their values or of the way they are derived gets a new `version`. A reader must refuse a version that it does not know. Later versions of Certal keep checking version 1.

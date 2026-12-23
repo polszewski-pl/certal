@@ -107,6 +107,7 @@ test('only the proposed bytes of a declared file are tested', async () => {
     'operation on another field': ['UNSUPPORTED_OPERATION', { op: { field: 'mode' } }],
     'unknown version': ['INVALID_CONFIG', { config: { version: 2 } }],
     'no smallest number of tests': ['INVALID_CONFIG', { config: { minPassed: 0 } }],
+    'evidence among the sources': ['INVALID_CONFIG', { config: { evidence: 'SRC/evidence' } }],
     'unknown setting': ['INVALID_CONFIG', { config: { minpassed: 3 } }],
     'a test outside the checks': ['INVALID_CONFIG', { config: { tests: ['src/price.test.mjs'] } }],
     'no required test declared': ['INVALID_CONFIG', { config: { required: [] } }],
@@ -114,6 +115,17 @@ test('only the proposed bytes of a declared file are tested', async () => {
     'a declared file without tests': ['TEST_FILE_INCOMPLETE', { config: { tests: ['checks/price.test.mjs', 'checks/empty.test.mjs'] } }],
   };
   await inconclusive(cases);
+});
+
+test('an inverted result is not a pass', { skip: !('expectFailure' in test) && 'this Node has no expectFailure' }, async () => {
+  await inconclusive({ inverted: ['REQUIRED_TEST_NOT_RUN', { check: CHECK.replace("to 29', () =>", "to 29', { expectFailure: true }, () =>").replace('29))', '30))') }] });
+});
+
+test('a required test with subtests rejects the known bad version', async () => {
+  const check = CHECK.replace("() => assert.equal(cents(0.29), 29))", "async (t) => { await t.test('value', () => assert.equal(cents(0.29), 29)); })");
+  assert.notEqual(check, CHECK);
+  const { verdict, reasons } = await run({ check, nearMiss: true });
+  assert.deepEqual([verdict, reasons], ['PASS', ['REQUIRED_TESTS_PASSED', 'KNOWN_BAD_VERSION_REJECTED']]);
 });
 
 test('a probe that does not reject the known bad version stops the batch', async () => {
@@ -154,7 +166,7 @@ test('a report counts only when it belongs to this run and agrees with itself', 
   const entry = (name: string, outcome = 'passed'): Entry => ({ name, outcome });
   const report = (tests: Entry[], patch: Record<string, unknown> = {}) => {
     const n = (...outcomes: string[]) => tests.filter((t) => outcomes.includes(t.outcome)).length;
-    return { version: 1, run: 'this', files: ['x.mjs'], tests, counts: { tests: tests.length, passed: n('passed'), failed: n('assertion', 'error'), cancelled: 0, skipped: n('skipped'), todo: n('todo') }, ...patch };
+    return { version: 1, run: 'this', files: ['x.mjs'], tests, counts: { tests: tests.length, passed: n('passed', 'expected-failure'), failed: n('assertion', 'error'), cancelled: 0, skipped: n('skipped'), todo: n('todo') }, ...patch };
   };
   const verdict = (value: unknown, exitCode: number | null = 0, minPassed = 1) => {
     const { verdict: v, reason } = judge(value, { id: 'this', exitCode, tests: ['x.mjs'], required: ['a'], minPassed });
@@ -178,7 +190,11 @@ test('a report counts only when it belongs to this run and agrees with itself', 
   assert.equal(verdict(report([a, a])), 'UNKNOWN REQUIRED_TEST_AMBIGUOUS');
   assert.equal(verdict(report([entry('a', 'skipped'), entry('b')])), 'UNKNOWN REQUIRED_TEST_NOT_RUN');
   assert.equal(verdict(report([entry('a', 'todo'), entry('b')])), 'UNKNOWN REQUIRED_TEST_NOT_RUN');
+  assert.equal(verdict(report([entry('a', 'expected-failure'), entry('b')])), 'UNKNOWN REQUIRED_TEST_NOT_RUN');
+  assert.equal(verdict(report([a, entry('b', 'expected-failure')]), 0, 2), 'UNKNOWN TOO_FEW_TESTS');
   assert.equal(verdict(report([a, entry('b', 'error')]), 1), 'UNKNOWN TEST_DID_NOT_COMPLETE');
+  assert.equal(verdict(report([entry('a', 'error'), entry('a > step', 'assertion')]), 1), 'FAIL REQUIRED_TEST_FAILED');
+  assert.equal(verdict(report([a, entry('ab > step', 'assertion')]), 1), 'FAIL ASSERTION_FAILED');
   assert.equal(verdict(report([a, entry('b', 'skipped')]), 0, 2), 'UNKNOWN TOO_FEW_TESTS');
   for (const exitCode of [1, 7, null]) assert.equal(verdict(report([a]), exitCode), 'UNKNOWN RUNNER_EXIT');
   assert.equal(verdict(report([entry('a', 'assertion')]), 0), 'UNKNOWN RUNNER_EXIT');

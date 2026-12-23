@@ -1,5 +1,5 @@
 // Decides what a test report proves. It has no side effects.
-const OUTCOMES = ['passed', 'assertion', 'error', 'skipped', 'todo'];
+const OUTCOMES = ['passed', 'expected-failure', 'assertion', 'error', 'skipped', 'todo'];
 
 const isObject = (value) => typeof value === 'object' && value !== null && !Array.isArray(value);
 const isList = (list, valid) => Array.isArray(list) && list.every(valid);
@@ -18,13 +18,14 @@ export function judge(report, expected) {
 
   const { counts, tests } = report;
   const count = (outcome) => tests.filter((test) => test.outcome === outcome).length;
-  if (counts.tests !== tests.length || counts.passed !== count('passed') || counts.skipped !== count('skipped') || counts.todo !== count('todo') ||
+  if (counts.tests !== tests.length || counts.passed !== count('passed') + count('expected-failure') || counts.skipped !== count('skipped') || counts.todo !== count('todo') ||
       counts.failed + counts.cancelled !== count('assertion') + count('error')) return unknown('INCONSISTENT_COUNTS');
 
   const broken = count('assertion') + count('error') > 0;
   if (expected.exitCode !== (broken ? 1 : 0)) return unknown('RUNNER_EXIT');
   if (count('assertion') > 0) {
-    const required = tests.some((test) => test.outcome === 'assertion' && expected.required.includes(test.name));
+    // An assertion in a subtest also breaks the test around it.
+    const required = tests.some((test) => test.outcome === 'assertion' && expected.required.some((name) => test.name === name || test.name.startsWith(`${name} > `)));
     return { verdict: 'FAIL', reason: required ? 'REQUIRED_TEST_FAILED' : 'ASSERTION_FAILED' };
   }
   if (broken) return unknown('TEST_DID_NOT_COMPLETE');

@@ -11,6 +11,7 @@ import { main } from '../cli/main.ts';
 import { exportEvidence, verifyEvidence } from '../mcp/evidence.ts';
 import { CertalHost } from '../mcp/host.ts';
 import { McpGateway, recoverReceipt } from '../mcp/server.ts';
+import { SQLiteStore } from '../runtime/index.ts';
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'certal-bundle-'));
 process.env.CERTAL_HOME = home;
@@ -24,13 +25,13 @@ const WITNESS = `
 import fs from 'node:fs'; import { createHash } from 'node:crypto';
 const input = JSON.parse(fs.readFileSync(0, 'utf8')); const { attemptId, verifyId, stage, phase, applicability, binding } = input;
 const keep = (text) => { const digest = createHash('sha256').update(text).digest('hex'); fs.mkdirSync('kept', { recursive: true }); fs.writeFileSync('kept/' + digest + '.json', text); return digest; };
-const verdict = phase === 'probe' ? 'PASS' : input.ops[0].value;
+const verdict = phase === 'probe' ? 'PASS' : input.ops[0].value.split(' ')[0];
 const evidenceDigest = keep(JSON.stringify({ attemptId, phase, verdict, attachments: [keep(JSON.stringify([attemptId, phase, 'output']))] }));
 process.stdout.write(JSON.stringify({ version: 1, attemptId, verifyId, stage, phase, applicability, sha: binding.inputSnapshotHash, scopeHash: binding.scopeHash, diffHash: binding.diffHash, verdict, evidenceDigest }));
 `;
 const RECEIVER = "import fs from 'node:fs'; process.exitCode = process.argv[2] === 'deliver' && fs.readFileSync(0, 'utf8').includes('refuse') ? 2 : 0;";
 
-async function setup(witness: Record<string, unknown> = {}, policy: Record<string, unknown> = {}) {
+async function setup(witness: Record<string, unknown> | null = {}, policy: Record<string, unknown> = {}) {
   const cwd = fs.mkdtempSync(path.join(home, 'case-'));
   fs.writeFileSync(path.join(cwd, 'witness.mjs'), WITNESS);
   fs.writeFileSync(path.join(cwd, 'receiver.mjs'), RECEIVER);
@@ -43,21 +44,21 @@ async function setup(witness: Record<string, unknown> = {}, policy: Record<strin
       save: { reversibility: 'REVERSIBLE', supportsCas: false },
       send: { reversibility: 'COMPENSABLE', supportsCas: true, preflightCommand: receiver('check'), deliverCommand: receiver('deliver'), reconcileCommand: receiver('lookup'), compensateCommand: receiver('compensate') },
     },
-    witness: { L0: { command, nearMissProbeCommand: command, resultMode: 'json-v1', budgetCpuMs: 20_000, requireNearMiss: true, ...witness } },
+    witness: { L0: witness === null ? { builtin: 'accept', budgetCpuMs: 1_000, requireNearMiss: false } : { command, nearMissProbeCommand: command, resultMode: 'json-v1', budgetCpuMs: 20_000, requireNearMiss: true, ...witness } },
   }));
   let now = Date.now();
   const host = await CertalHost.open({ cwd, serveOperator: false, watch: false, clock: () => now });
   const gate = new McpGateway(host);
 
-  const propose = async (value: string, toolId = 'save', key?: string, scopeId = 'items') => {
+  const propose = async (value: string, toolId = 'save', key?: string, scopeId = 'items', object = '1', field = 'name') => {
     const { attemptId = '' } = await gate.leaseAcquire('alice', { scopeId });
     const effect = key === undefined ? {} : { effect: { key, payload: { key }, inversePayload: {} } };
-    const reply = await gate.proposeBatch('alice', { attemptId, toolId, ops: [{ objectId: `${scopeId}/1`, field: 'name', value, ...effect }] });
+    const reply = await gate.proposeBatch('alice', { attemptId, toolId, ops: [{ objectId: `${scopeId}/${object}`, field, value, ...effect }] });
     if (value === 'PASS') assert.equal(reply.decision, 'ALLOW', reply.reason);
     return attemptId;
   };
-  const accept = async (value = 'PASS', toolId?: string, key?: string, scopeId?: string) => {
-    const attemptId = await propose(value, toolId, key, scopeId);
+  const accept = async (value = 'PASS', toolId?: string, key?: string, scopeId?: string, object?: string, field?: string) => {
+    const attemptId = await propose(value, toolId, key, scopeId, object, field);
     const reply = await gate.finalizeBatch('alice', { attemptId });
     assert.equal(reply.decision, 'ALLOW', reply.reason);
     return attemptId;
@@ -70,6 +71,8 @@ async function setup(witness: Record<string, unknown> = {}, policy: Record<strin
     }
     return assert.fail('the delivery did not end');
   };
+  const edit = (objectId: string, field = 'name', scopeId = 'items') =>
+    host.runtime.submit(`edit-${now += 1}`, HUMAN, { kind: 'HumanEdit', scopeId, classId: 'item', objectId, field, value: 'x' });
   let count = 0;
   const bundle = (attemptId: string, artifacts: string | null = path.join(cwd, 'kept')) => {
     const dir = path.join(cwd, `bundle-${count += 1}`);
@@ -83,7 +86,7 @@ async function setup(witness: Record<string, unknown> = {}, policy: Record<strin
     return found;
   };
   const wait = (ms: number) => { now += ms; };
-  return { cwd, host, gate, wait, propose, accept, settled, bundle, report };
+  return { cwd, host, gate, wait, edit, propose, accept, settled, bundle, report };
 }
 
 const contents = (dir: string) => fs.readdirSync(dir, { recursive: true, encoding: 'utf8' }).sort()
@@ -103,8 +106,9 @@ test('a delivered batch has four separate findings, and its bundle holds without
   assert.deepEqual(contents(moved), before);
 
   assert.deepEqual([report.result.outcome, report.result.reason], ['ACCEPTED', 'BATCH_FINALIZED']);
-  assert.deepEqual(report.trajectory, { status: 'CLEAN', refusals: [], outsideChanges: [] });
-  assert.deepEqual([report.coverage.status, report.coverage.gaps, report.coverage.fromSeq], ['COMPLETE', [], 1]);
+  assert.deepEqual([report.trajectory.status, report.trajectory.refusals, report.trajectory.outsideChanges], ['CLEAN', [], []]);
+  assert.equal(report.trajectory.toSeq, report.result.seq);
+  assert.deepEqual([report.coverage.status, report.coverage.gaps], ['COMPLETE', []]);
   assert.deepEqual(Object.keys(report.coverage.stages[0]?.evidence ?? {}), ['main', 'probe']);
   assert.deepEqual([report.delivery.status, report.delivery.effects.length], ['APPLIED', 1]);
   assert.equal(report.delivery.receiptDigest, receipt.evidence?.evidenceDigest);
@@ -140,21 +144,20 @@ test('an accepted retry does not clear the refusals before it', async () => {
   // The window of a batch starts after the batch before it.
   const clean = s.report(s.bundle(third));
   assert.equal(clean.trajectory.status, 'CLEAN');
-  assert.equal(clean.coverage.fromSeq, retried.coverage.toSeq + 1);
+  assert.ok(clean.trajectory.fromSeq > retried.trajectory.toSeq);
   s.host.close();
 });
 
 test('a change from outside is told apart from a refused operation, and other scopes do not count', async () => {
   const s = await setup();
-  const edit = (scopeId: string) => s.host.runtime.submit(`edit-${scopeId}`, HUMAN, { kind: 'HumanEdit', scopeId, classId: 'item', objectId: `${scopeId}/2`, field: 'name', value: 'x' });
-  await edit('other');
   await s.propose('FAIL');
-  await edit('items');
+  await s.edit('other/2', 'name', 'other');
+  await s.edit('items/2');
   s.wait(3_600_000); // the pin that protects the edit has expired
   const { result, trajectory } = s.report(s.bundle(await s.accept()));
   assert.equal(result.outcome, 'ACCEPTED');
   assert.equal(trajectory.status, 'OUTSIDE_CHANGE');
-  assert.deepEqual(trajectory.outsideChanges.map(({ actorId, objectId }) => [actorId, objectId]), [['operator', 'items/2']]);
+  assert.deepEqual(trajectory.outsideChanges.map(({ actorId, kind, target }) => [actorId, kind, target]), [['operator', 'HumanEdit', 'items/2']]);
   assert.equal(trajectory.refusals.length, 1);
   s.host.close();
 });
@@ -207,13 +210,119 @@ test('later entries do not change what a report says', async () => {
   s.host.close();
 });
 
+test('work on another object does not clear a refusal, and a refusal of another object does not count', async () => {
+  const s = await setup();
+  const failed = await s.propose('FAIL');
+  const elsewhere = await s.accept('PASS', undefined, undefined, undefined, '2');
+  const { trajectory } = s.report(s.bundle(await s.accept()));
+  assert.deepEqual([trajectory.status, trajectory.refusals.map(({ attemptId }) => attemptId)], ['REFUSALS', [failed]]);
+  assert.equal(s.report(s.bundle(elsewhere)).trajectory.status, 'CLEAN');
+  s.host.close();
+});
+
+test('a spent budget is a refusal, and a wait for an approval is not', async () => {
+  const s = await setup({}, { maxAttempts: 1 });
+  await s.accept();
+  const stopped = await s.propose('BLOCKED');
+  assert.equal(s.report(s.bundle(stopped)).trajectory.status, 'REFUSALS');
+  assert.equal((await s.host.runtime.submit('resume', HUMAN, { kind: 'HumanResume', scopeId: '*', extraAttempts: 5 })).decision.code, 'ALLOW');
+  assert.equal((await s.gate.leaseRelease('alice', { attemptId: stopped })).decision, 'ALLOW');
+  const { trajectory } = s.report(s.bundle(await s.accept()));
+  assert.deepEqual(trajectory.refusals.map(({ attemptId, decision, reason }) => [attemptId, decision, reason]), [[stopped, 'PAUSE', 'BUDGET_EXHAUSTED']]);
+  s.host.close();
+
+  const shadow = await setup({}, { enforceAutonomyLadder: true });
+  const { result, trajectory: waiting } = shadow.report(shadow.bundle(await shadow.propose('PASS wait')));
+  assert.deepEqual([result.outcome, result.decision, waiting.status], ['OPEN', 'PAUSE', 'CLEAN']);
+  shadow.host.close();
+});
+
+test('what the operator does is told apart from a refusal', async () => {
+  const s = await setup();
+  await s.propose('FAIL');
+  await s.host.operatorCommand('halt', { reason: 'look at this' });
+  await s.edit('items/1'); // not taken over by the halted task, but it took place
+  await s.host.operatorCommand('reset', { reason: 'continue' });
+  s.wait(3_600_000);
+  const { trajectory } = s.report(s.bundle(await s.accept()));
+  assert.equal(trajectory.status, 'OUTSIDE_CHANGE');
+  assert.deepEqual(trajectory.refusals.map(({ reason }) => reason), ['WITNESS_FAIL']);
+  assert.deepEqual(trajectory.outsideChanges.map(({ kind, target }) => [kind, target]), [['HumanEdit', 'items/1']]);
+  s.host.close();
+});
+
+test('an undone batch does not count as an accepted version', async () => {
+  const s = await setup();
+  await s.propose('FAIL');
+  const undone = await s.accept();
+  assert.equal((await s.host.operatorCommand('undo', { batchId: undone })).ok, true);
+  const { trajectory } = s.report(s.bundle(await s.accept()));
+  assert.deepEqual(trajectory.refusals.map(({ reason }) => reason), ['WITNESS_FAIL']);
+  assert.deepEqual(trajectory.outsideChanges.map(({ kind, target }) => [kind, target]), [['OriginUndo', undone]]);
+  s.host.close();
+});
+
+test('an undo counts for the fields that it restored', async () => {
+  const s = await setup();
+  const outcome = async (attemptId: string) => {
+    assert.equal((await s.host.operatorCommand('undo', { batchId: attemptId })).ok, true);
+    return s.report(s.bundle(attemptId)).result.outcome;
+  };
+  const { attemptId = '' } = await s.gate.leaseAcquire('alice', { scopeId: 'items' });
+  await s.gate.proposeBatch('alice', { attemptId, toolId: 'save', ops: ['name', 'size'].map((field) => ({ objectId: 'items/1', field, value: 'PASS' })) });
+  assert.equal((await s.gate.finalizeBatch('alice', { attemptId })).decision, 'ALLOW');
+  await s.edit('items/1');
+  assert.equal(await outcome(attemptId), 'PARTLY_UNDONE');
+  s.wait(3_600_000);
+  const replaced = await s.accept('PASS', undefined, undefined, undefined, '3');
+  await s.edit('items/3');
+  assert.equal(await outcome(replaced), 'ACCEPTED');
+  s.host.close();
+});
+
+test('a released lease does not hide the refusal before it', async () => {
+  const s = await setup();
+  await s.edit('items/1');
+  const attemptId = await s.propose('BLOCKED');
+  assert.equal((await s.gate.leaseRelease('alice', { attemptId })).decision, 'ALLOW');
+  const { result } = s.report(s.bundle(attemptId));
+  assert.deepEqual([result.outcome, result.decision], ['REFUSED', 'REJECT']);
+  s.host.close();
+});
+
+test('a report stays the same after the state has dropped the attempt', async () => {
+  const s = await setup(null, { maxAttempts: 1_000 });
+  const delivered = await s.accept('PASS', 'send', 'k1');
+  await s.settled(delivered);
+  await s.edit('items/9');
+  const refused = await s.propose('BLOCKED', undefined, undefined, undefined, '9');
+  const before = [delivered, refused].map((attemptId) => s.report(s.bundle(attemptId)));
+  assert.deepEqual(before.map(({ delivery }) => delivery.status), ['APPLIED', 'NOT_COMMITTED']);
+  s.wait(7 * 24 * 3_600_000);
+  for (let i = 0; i < 135; i += 1) await s.accept('PASS', undefined, undefined, undefined, '2');
+  const state = s.host.runtime.getState();
+  assert.ok(!state.batches.some((batch) => batch.batchId === delivered) && !state.recentArchivedAttempts.some((attempt) => attempt.attemptId === refused));
+  assert.deepEqual([delivered, refused].map((attemptId) => s.report(s.bundle(attemptId))), before);
+  s.host.close();
+});
+
+test('a check that died without an answer is a gap', async () => {
+  const died = [process.execPath, '-e', 'process.exit(3)'];
+  for (const [witness, status, gap] of [[{ command: died }, 'NONE', 'L0:NO_DIGEST'], [{ nearMissProbeCommand: died }, 'PARTIAL', 'L0:probe:NO_DIGEST']] as const) {
+    const s = await setup(witness);
+    const { coverage } = s.report(s.bundle(await s.propose('PASS here')));
+    assert.deepEqual([coverage.stages[0]?.verdict, coverage.status, coverage.gaps], ['UNKNOWN', status, [gap]]);
+    s.host.close();
+  }
+});
+
 test('a check without a digest or without a verdict is a gap', async () => {
   const plain = await setup({ command: [process.execPath, '-e', '0'], nearMissProbeCommand: [process.execPath, '-e', '0'], resultMode: 'exit-code' });
   assert.deepEqual(plain.report(plain.bundle(await plain.accept())).coverage.gaps, ['L0:NO_DIGEST']);
-  await plain.host.runtime.submit('edit', HUMAN, { kind: 'HumanEdit', scopeId: 'items', classId: 'item', objectId: 'items/1', field: 'name', value: 'x' });
+  await plain.edit('items/1');
   const attemptId = await plain.propose('BLOCKED');
   const { result, coverage } = plain.report(plain.bundle(attemptId));
-  assert.deepEqual([result.outcome, coverage.status, coverage.gaps], ['OPEN', 'NONE', ['L0:NO_VERDICT']]);
+  assert.deepEqual([result.outcome, coverage.status, coverage.gaps], ['REFUSED', 'NONE', ['L0:NO_VERDICT']]);
   plain.host.close();
 });
 
@@ -276,6 +385,12 @@ test('an export refuses changed files, and leaves nothing behind when it fails',
   fs.appendFileSync(path.join(kept, `${record}.json`), ' ');
   assert.throws(() => s.bundle(attemptId), new RegExp(`FILE_CHANGED:${record}`));
   assert.deepEqual(fs.readdirSync(s.cwd).filter((name) => name.startsWith('bundle')), ['bundle-1']);
+  // A directory of somebody else next to the target is not used and not removed.
+  fs.mkdirSync(path.join(s.cwd, 'bundle-5.partial'));
+  fs.writeFileSync(path.join(s.cwd, 'bundle-5.partial/mine.txt'), '');
+  exportEvidence(path.join(s.cwd, '.certal/certal.db'), attemptId, null, path.join(s.cwd, 'bundle-5'));
+  assert.deepEqual(contents(path.join(s.cwd, 'bundle-5')).map(([file]) => file), ['bundle.json', 'certal.db', 'evidence']);
+  assert.ok(fs.existsSync(path.join(s.cwd, 'bundle-5.partial/mine.txt')));
   s.host.close();
 });
 
@@ -299,10 +414,38 @@ test('the command line exports and verifies a bundle', async () => {
   const answer = JSON.parse(checked.out);
   assert.deepEqual([answer.decision, answer.reason, answer.report.result.outcome], ['ALLOW', 'EVIDENCE_VERIFIED', 'ACCEPTED']);
   assert.match((await cli('evidence', 'verify', 'out')).out, /coverage +COMPLETE/);
+  fs.writeFileSync(path.join(s.cwd, 'text.db'), 'no database');
+  const text = JSON.parse((await cli('verify', '--offline', path.join(s.cwd, 'text.db'), '--agent')).out);
+  assert.deepEqual([text.decision, text.reason, text.retryable], ['REJECT', 'ERROR', false]);
   fs.appendFileSync(path.join(dir, 'certal.db'), ' ');
   const changed = await cli('evidence', 'verify', 'out', '--agent');
   assert.equal(changed.code, 1);
   assert.deepEqual([JSON.parse(changed.out).decision, JSON.parse(changed.out).problems], ['REJECT', ['FILE_CHANGED:certal.db']]);
   for (const args of [[], ['other'], ['verify'], ['export', '--attempt', attemptId], ['export', '--out', 'x']]) assert.match((await cli('evidence', ...args)).out, /usage: certal evidence/);
   assert.match((await cli('evidence', 'export', '--attempt', 'nobody', '--out', 'x')).out, /ATTEMPT_NOT_FOUND/);
+});
+
+// The compatibility rule of docs/evidence-bundle.md. If this test fails, the way a report is derived has changed: use a new version.
+test('a recorded bundle of version 1 still holds', () => {
+  const { index, evidence, tables } = JSON.parse(fs.readFileSync(new URL('./fixtures/evidence-bundle-v1.json', import.meta.url), 'utf8')) as
+    { index: Record<string, unknown>; evidence: string[]; tables: Record<string, Record<string, string | number | null>[]> };
+  const dir = path.join(home, 'version-1');
+  fs.mkdirSync(path.join(dir, 'evidence'), { recursive: true });
+  const files: Record<string, string> = {};
+  for (const text of evidence) {
+    fs.writeFileSync(path.join(dir, `evidence/${sha256(text)}.json`), text);
+    files[`evidence/${sha256(text)}.json`] = sha256(text);
+  }
+  const log = path.join(dir, 'certal.db');
+  new SQLiteStore(log).close();
+  const db = new DatabaseSync(log);
+  db.exec('PRAGMA journal_mode = DELETE; DELETE FROM meta');
+  for (const [table, rows] of Object.entries(tables)) {
+    for (const row of rows) db.prepare(`INSERT INTO ${table} (${Object.keys(row).join()}) VALUES (${Object.keys(row).map(() => '?').join()})`).run(...Object.values(row));
+  }
+  db.close();
+  fs.writeFileSync(path.join(dir, 'bundle.json'), JSON.stringify({ ...index, files: { ...files, 'certal.db': sha256(fs.readFileSync(log)) } }));
+  const { status, problems, report } = verifyEvidence(dir);
+  assert.deepEqual([status, problems], ['VERIFIED', []]);
+  assert.deepEqual(report, index.report);
 });

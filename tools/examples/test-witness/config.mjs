@@ -23,7 +23,9 @@ export function readConfig(file) {
   need(minPassed === undefined || (Number.isInteger(minPassed) && minPassed > 0), 'INVALID_CONFIG');
   need(knownBad === undefined || isInside(knownBad), 'INVALID_CONFIG');
   need(tests.every((test) => isBelow(test, checks)) && !files.some((changed) => isBelow(changed, checks)), 'INVALID_CONFIG');
+  // Two names that differ only in case can be the same directory.
+  const overlaps = (a, b) => isBelow(a.toLowerCase(), b.toLowerCase()) || isBelow(b.toLowerCase(), a.toLowerCase());
   const read = [...copy, staged, checks, ...(knownBad === undefined ? [] : [knownBad])];
-  need(evidence === undefined || (isInside(evidence) && !read.some((dir) => isBelow(evidence, dir) || isBelow(dir, evidence))), 'INVALID_CONFIG');
+  need(evidence === undefined || (isInside(evidence) && !read.some((dir) => overlaps(evidence, dir))), 'INVALID_CONFIG');
   return config;
 }

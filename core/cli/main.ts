@@ -11,7 +11,7 @@ import { MANIFEST_FILE, ManifestError, changedSections, manifestFingerprint } fr
 import { agentTokenDir, ensureOperatorKey, loadOperatorKey, operatorKeyPath, signApprovalToken, signOperatorCommand } from '../adapters/operator-auth.ts';
 import { CertalHost, DB_FILE, projectManifest as loadManifest, readManifestPin, readRuntimeInfo, readStatus, withProjectState, readStoredOperatorKeys, writeManifestPin } from '../mcp/host.ts';
 import type { HostStatus, OperatorReply, RuntimeInfo } from '../mcp/host.ts';
-import { EvidenceError, exportEvidence, verifyEvidence, withAuditedLog } from '../mcp/evidence.ts';
+import { EvidenceError, LogError, exportEvidence, verifyEvidence, withAuditedLog } from '../mcp/evidence.ts';
 import type { EvidenceReport } from '../mcp/evidence.ts';
 import { AGENT_ID_PATTERN, McpGateway, checkAgentOps, packageVersion, recoverReceipt, serveHttp, serveStdio, toStateOps } from '../mcp/server.ts';
 import { isNodeVersion, nodeNotice } from './node-notice.ts';
@@ -402,7 +402,8 @@ function cmdVerify(parsed: Parsed, out: Output): number {
       return 0;
     });
   } catch (err) {
-    const reason = String((err as Error).message ?? err);
+    if (!(err instanceof LogError)) throw err;
+    const reason = err.message;
     if (out.agent) out.json({ decision: 'REJECT', reason: reason.split(/[ :]/)[0], detail: reason });
     else out.line(`FAILED: ${reason}`);
     return 1;
@@ -412,8 +413,8 @@ function cmdVerify(parsed: Parsed, out: Output): number {
 function printReport({ attempt, result, trajectory, coverage, delivery }: EvidenceReport, lastEntryHash: string | null, out: Output): void {
   out.line(`attempt          ${attempt.attemptId} (${attempt.agentId}, ${attempt.toolId}, ${attempt.scopeId})`);
   out.line(`result           ${result.outcome}: ${result.reason}`);
-  out.line(`trajectory       ${trajectory.status}: ${trajectory.refusals.length} refusals, ${trajectory.outsideChanges.length} changes from outside`);
-  out.line(`coverage         ${coverage.status}: log entries ${coverage.fromSeq} to ${coverage.toSeq}${coverage.gaps.length > 0 ? `, gaps ${coverage.gaps.join(', ')}` : ''}`);
+  out.line(`trajectory       ${trajectory.status}: ${trajectory.refusals.length} refusals, ${trajectory.outsideChanges.length} changes from outside, log entries ${trajectory.fromSeq} to ${trajectory.toSeq}`);
+  out.line(`coverage         ${coverage.status}${coverage.gaps.length > 0 ? `: gaps ${coverage.gaps.join(', ')}` : ''}`);
   out.line(`delivery         ${delivery.status}: ${delivery.effects.length} effects`);
   out.line(`last entry hash  ${lastEntryHash ?? 'none'}`);
   out.line('Compare the last entry hash with a value you hold elsewhere: a log rewritten from scratch is consistent with itself.');
