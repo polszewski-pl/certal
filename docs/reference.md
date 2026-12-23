@@ -188,7 +188,7 @@ A path that still has two owners is refused with `OBJECT_SCOPE_AMBIGUOUS` under 
 | What the witness checks | The proposal that will be delivered: `ops[].effect` on stdin | The declaration on stdin: `ops[].value` is the declared hash. It runs before the file is written, so it does not see the file. |
 | What Certal guarantees | Delivery requires a fresh verdict and any approval the policy requires. After an uncertain delivery, Certal schedules a lookup. | Leases, scope epochs, pins and the audit log. It does not guarantee that the file on disk matches the declared hash. |
 
-**Structured checks.** See the [witness result protocol](witness-results.md) for bound JSON results and path filters, and [Stopbar integration](stopbar.md) for a complete example. A filtered stage still requires a matching witness response.
+**Structured checks.** See the [witness result protocol](witness-results.md) for bound JSON results and path filters, [Stopbar integration](stopbar.md) for a complete example and the [reference test witness](../tools/examples/test-witness/README.md) for a check that requires tests which really ran. A filtered stage still requires a matching witness response.
 
 **Delivery receipts.** Save the lease's `attemptId` and the proposal's `inputHash`. If the finalization reply is lost, call `certal_status` with both values under the same agent identity. An ALLOW decision commits a batch. Check `recoveryStatus`, `effects` and `nextLegalAction` before claiming completion. Never send another delivery for an unknown result. See [receipt recovery](recovery.md) and the [Git receiver](../tools/examples/git-receiver/README.md).
 

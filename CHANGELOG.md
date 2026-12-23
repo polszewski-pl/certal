@@ -3,6 +3,7 @@
 ## 0.7.0 (unreleased)
 
 - A new [reference MCP client](tools/examples/mcp-consumer/README.md) finalizes a batch once, recovers a lost reply by status and confirms a delivery only from a complete receipt for the same batch.
+- A new [reference test witness](tools/examples/test-witness/README.md) passes a change only when the declared tests ran and passed on the proposed bytes. A skipped or missing test, a file without tests, an early exit and a report of another run give `UNKNOWN`.
 
 ## 0.6.5
 

@@ -4,7 +4,7 @@
 
 [![CI](https://github.com/polszewski-pl/certal/actions/workflows/ci.yml/badge.svg)](https://github.com/polszewski-pl/certal/actions/workflows/ci.yml)
 [![npm](https://img.shields.io/npm/v/certal)](https://www.npmjs.com/package/certal)
-[Try it](#try-a-lost-reply) · [Connect an MCP client](#connect-an-mcp-client) · [MCP client example](tools/examples/mcp-consumer/README.md) · [Git example](tools/examples/git-receiver/README.md) · [Releases](https://github.com/polszewski-pl/certal/releases)
+[Try it](#try-a-lost-reply) · [Connect an MCP client](#connect-an-mcp-client) · [MCP client example](tools/examples/mcp-consumer/README.md) · [Test witness example](tools/examples/test-witness/README.md) · [Git example](tools/examples/git-receiver/README.md) · [Releases](https://github.com/polszewski-pl/certal/releases)
 
 A coding agent asks a service to advance `main`. Git accepts the update, but the reply never arrives. Did the change land? Checking the branch tip alone cannot tell you who moved it.
 
