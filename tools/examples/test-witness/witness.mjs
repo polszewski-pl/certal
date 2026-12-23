@@ -5,16 +5,23 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { Inconclusive, need, readConfig } from './config.mjs';
-import { describeFiles, describeNode, keep, sha256 } from './evidence.mjs';
+import { describeFiles, describeNode, filesBelow, keep, sha256 } from './evidence.mjs';
 import { conclude, judge } from './judge.mjs';
 
-const RESERVE_MS = 1000;
+const RESERVE_MS = 2000;
 const ENVIRONMENT = ['PATH', 'SystemRoot', 'TEMP', 'TMP', 'TMPDIR'];
 
-/** Builds a private copy: the project with the proposal, then the known bad version, then the checks. Returns what is in it. */
+/** Builds a private copy: the project with the proposal, the checks and, for the probe, the known bad version. Returns what is in it. */
 function prepare(work, configFile, config, input) {
-  const copy = (from, to) => fs.cpSync(from, path.join(work, to), { recursive: true, dereference: true });
-  for (const entry of config.copy) copy(entry, entry);
+  // Copies the content behind links, so that nothing in the copy leads back to the project.
+  const copy = (root, entry) => {
+    need(fs.existsSync(path.join(root, entry)), 'PATH_MISSING');
+    for (const file of filesBelow(root, entry)) {
+      fs.mkdirSync(path.dirname(path.join(work, file)), { recursive: true });
+      fs.copyFileSync(path.join(root, file), path.join(work, file));
+    }
+  };
+  for (const entry of config.copy) copy('.', entry);
   for (const op of input.ops) {
     need(config.files.includes(op.objectId), 'UNDECLARED_FILE');
     need(op.field === 'sha256' && typeof op.value === 'string' && /^[a-f0-9]{64}$/.test(op.value), 'UNSUPPORTED_OPERATION');
@@ -25,13 +32,12 @@ function prepare(work, configFile, config, input) {
     fs.mkdirSync(path.dirname(path.join(work, op.objectId)), { recursive: true });
     fs.writeFileSync(path.join(work, op.objectId), bytes);
   }
-  fs.rmSync(path.join(work, config.checks), { recursive: true, force: true });
-  copy(config.checks, config.checks);
+  copy('.', config.checks);
   const files = describeFiles(configFile, config, work, work);
   if (input.phase === 'probe') {
     need(config.knownBad !== undefined, 'NO_KNOWN_BAD_VERSION');
+    need(filesBelow(config.knownBad, '.').every((file) => config.files.includes(file)), 'UNDECLARED_FILE');
     copy(config.knownBad, '.');
-    copy(config.checks, config.checks);
   }
   return files;
 }
@@ -47,7 +53,7 @@ function runTests(dir, work, config, budgetMs) {
     cwd: work, env: { ...env, CERTAL_TEST_RUN: id }, timeout, killSignal: 'SIGKILL', stdio: 'ignore', windowsHide: true,
   });
   need(child.error?.code !== 'ETIMEDOUT', 'TESTS_TIMED_OUT');
-  const run = { id, exitCode: child.status, required: config.required, minPassed: config.minPassed ?? config.required.length };
+  const run = { id, exitCode: child.status, tests: config.tests, required: config.required, minPassed: config.minPassed ?? config.required.length };
   return { run, bytes: fs.existsSync(file) ? fs.readFileSync(file) : Buffer.alloc(0) };
 }
 
@@ -56,7 +62,7 @@ function check(input, configFile) {
   const { attemptId, verifyId, stage, phase, applicability, binding, ops } = input;
   const record = {
     version: 1, attemptId, verifyId, stage, applicability, binding, proposal: ops.map((op) => ({ path: op.objectId, sha256: op.value })),
-    node: null, files: null, phase, run: null, report: null,
+    node: null, files: null, phase, run: null, attachments: [],
   };
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'certal-tests-'));
   let evidence;
@@ -70,7 +76,7 @@ function check(input, configFile) {
     record.node = describeNode();
     record.files = prepare(work, configFile, config, input);
     ({ run: record.run, bytes } = runTests(dir, work, config, input.budgetCpuMs));
-    record.report = sha256(bytes);
+    record.attachments = [sha256(bytes)];
     try { report = JSON.parse(bytes.toString('utf8')); } catch { /* judge() refuses a missing or cut report */ }
     Object.assign(record, conclude(phase, judge(report, record.run)));
   } catch (error) {

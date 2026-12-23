@@ -3,24 +3,26 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
+import { isBelow, need } from './config.mjs';
 import { conclude, judge } from './judge.mjs';
 
 const SCRIPTS = ['config.mjs', 'evidence.mjs', 'judge.mjs', 'report.mjs', 'witness.mjs'];
 
 export const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
-export const isBelow = (file, dir) => file === dir || file.startsWith(`${dir}/`);
 
-/** The digest of every file at or below the given paths. A path that does not exist adds nothing. */
+/** Every file at or below a path, also behind links. A path that does not exist has none. */
+export function filesBelow(root, file, parents = []) {
+  const full = path.join(root, file);
+  if (!fs.existsSync(full)) return [];
+  if (!fs.statSync(full).isDirectory()) return [file];
+  const real = fs.realpathSync.native(full);
+  need(!parents.includes(real), 'LINK_TO_PARENT');
+  return fs.readdirSync(full).flatMap((name) => filesBelow(root, file === '.' ? name : `${file}/${name}`, [...parents, real]));
+}
+
 function digests(root, paths) {
-  const found = {};
-  const visit = (file) => {
-    const full = path.join(root, file);
-    if (!fs.existsSync(full)) return;
-    if (fs.statSync(full).isDirectory()) for (const name of fs.readdirSync(full)) visit(file === '.' ? name : `${file}/${name}`);
-    else found[file] = sha256(fs.readFileSync(full));
-  };
-  paths.forEach(visit);
-  return Object.fromEntries(Object.entries(found).sort(([a], [b]) => (a < b ? -1 : 1)));
+  const files = paths.flatMap((file) => filesBelow(root, file));
+  return Object.fromEntries(files.map((file) => [file, sha256(fs.readFileSync(path.join(root, file)))]));
 }
 
 export function describeNode() {
@@ -66,12 +68,13 @@ function checkRecord(dir, digest, phase, problems) {
   if (!bytes) { problems.push(`RECORD_MISSING:${phase}`); return null; }
   if (sha256(bytes) !== digest) { problems.push(`RECORD_CHANGED:${phase}`); return null; }
   const record = parse(bytes);
-  if (record?.version !== 1) { problems.push(`INVALID_RECORD:${phase}`); return null; }
+  if (record?.version !== 1 || !Array.isArray(record.attachments)) { problems.push(`INVALID_RECORD:${phase}`); return null; }
   if (record.phase !== phase) problems.push(`OTHER_PHASE:${phase}`);
 
-  const report = record.report === null ? null : read(dir, record.report);
-  if (record.report !== null && report === null) problems.push(`REPORT_MISSING:${phase}`);
-  else if (report !== null && sha256(report) !== record.report) problems.push(`REPORT_CHANGED:${phase}`);
+  const [digestOfReport] = record.attachments;
+  const report = digestOfReport === undefined ? null : read(dir, digestOfReport);
+  if (digestOfReport !== undefined && report === null) problems.push(`REPORT_MISSING:${phase}`);
+  else if (report !== null && sha256(report) !== digestOfReport) problems.push(`REPORT_CHANGED:${phase}`);
   else {
     const { verdict, reason } = supported(record, report);
     if (verdict !== record.verdict || reason !== record.reason) problems.push(`VERDICT_NOT_SUPPORTED:${phase}`);
@@ -80,7 +83,7 @@ function checkRecord(dir, digest, phase, problems) {
 }
 
 /** What both phases of one check have in common. */
-const common = ({ phase: _phase, run: _run, report: _report, verdict: _verdict, reason: _reason, ...rest }) => rest;
+const common = ({ phase: _phase, run: _run, attachments: _attachments, verdict: _verdict, reason: _reason, ...rest }) => rest;
 
 /**
  * Checks one record, or the records of both phases. `attemptId` is the attempt that the evidence must belong to.

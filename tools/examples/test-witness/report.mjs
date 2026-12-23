@@ -1,31 +1,45 @@
 // A reporter for `node --test`. It writes one JSON report when the whole run has ended.
+import fs from 'node:fs';
 import path from 'node:path';
+import { inspect } from 'node:util';
+
+const project = fs.realpathSync.native('.');
+
+/** The path of a file in the project, with forward slashes. */
+function local(file) {
+  const full = path.resolve(file);
+  return path.relative(project, fs.existsSync(full) ? fs.realpathSync.native(full) : full).split(path.sep).join('/');
+}
+
+// Node sends an error between processes as text when it holds a promise or a function. Then only the text names it.
+const isAssertion = (cause) => cause?.code === 'ERR_ASSERTION' || inspect(cause).startsWith('AssertionError [ERR_ASSERTION]');
 
 function outcome(type, data) {
   if (data.todo !== undefined && data.todo !== false) return 'todo';
   if (data.skip !== undefined && data.skip !== false) return 'skipped';
   if (type === 'test:pass') return 'passed';
   const error = data.details.error;
-  return error?.failureType === 'testCodeFailure' && error.cause?.code === 'ERR_ASSERTION' ? 'assertion' : 'error';
+  return error?.failureType === 'testCodeFailure' && isAssertion(error.cause) ? 'assertion' : 'error';
 }
 
 export default async function* report(source) {
   const names = [];
   const tests = [];
+  const files = [];
   let counts = null;
   for await (const { type, data } of source) {
     if (type === 'test:start') {
       names.length = data.nesting;
       names.push(data.name);
     } else if ((type === 'test:pass' || type === 'test:fail') && data.details.type !== 'suite') {
-      // Node reports a file without tests, or one that broke, as a test with the name of the file.
-      const kind = data.nesting === 0 && data.file !== undefined && path.resolve(data.name) === path.resolve(data.file) ? 'file' : 'test';
-      tests.push({ name: [...names.slice(0, data.nesting), data.name].join(' > '), kind, outcome: outcome(type, data) });
+      tests.push({ name: [...names.slice(0, data.nesting), data.name].join(' > '), outcome: outcome(type, data) });
+    } else if (type === 'test:summary' && data.file !== undefined) {
+      // A file gets its own summary only when it ran to its end.
+      files.push(local(data.file));
     } else if (type === 'test:summary') {
-      // The summary of the whole run comes last, after one for each file.
       const { tests: total, passed, failed, cancelled, skipped, todo } = data.counts;
       counts = { tests: total, passed, failed, cancelled, skipped, todo };
     }
   }
-  yield `${JSON.stringify({ version: 1, run: process.env.CERTAL_TEST_RUN ?? null, counts, tests })}\n`;
+  yield `${JSON.stringify({ version: 1, run: process.env.CERTAL_TEST_RUN ?? null, files, counts, tests })}\n`;
 }

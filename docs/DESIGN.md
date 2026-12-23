@@ -167,18 +167,20 @@ These parts turn a declared setup into a running runtime. They decide nothing ab
 | 5 | Run a declared command as a witness stage or as a step of an effect, inside a time limit | `adapters/commands.ts` |
 | 6 | Own one state directory and connect the log, the outbox, the watcher and the operator endpoint | `mcp/host.ts` |
 | 7 | Give an agent five tools over stdio and HTTP | `mcp/server.ts` |
-| 8 | Give the operator one command for every operator action, and show what a declared command would read | `cli/main.ts`, `cli/node-notice.ts` |
+| 8 | Show from the log and the kept files what happened to one attempt, without a server | `mcp/evidence.ts` |
+| 9 | Give the operator one command for every operator action, and show what a declared command would read | `cli/main.ts`, `cli/node-notice.ts` |
 
-| FR \ DP | operator-auth | approval-channel | file-watcher | manifest | commands | host | server | main |
-|---|---|---|---|---|---|---|---|---|
-| 1 Operator key | X | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| 2 Approval channel | 0 | X | 0 | 0 | 0 | 0 | 0 | 0 |
-| 3 Paths | 0 | 0 | X | 0 | 0 | 0 | 0 | 0 |
-| 4 Declared setup | 0 | 0 | X | X | 0 | 0 | 0 | 0 |
-| 5 Declared commands | 0 | 0 | 0 | X | X | 0 | 0 | 0 |
-| 6 Host | X | X | X | X | X | X | 0 | 0 |
-| 7 Agent tools | 0 | 0 | X | X | 0 | X | X | 0 |
-| 8 Operator commands | X | 0 | 0 | X | X | X | X | X |
+| FR \ DP | operator-auth | approval-channel | file-watcher | manifest | commands | host | server | evidence | main |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 Operator key | X | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| 2 Approval channel | 0 | X | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| 3 Paths | 0 | 0 | X | 0 | 0 | 0 | 0 | 0 | 0 |
+| 4 Declared setup | 0 | 0 | X | X | 0 | 0 | 0 | 0 | 0 |
+| 5 Declared commands | 0 | 0 | 0 | X | X | 0 | 0 | 0 | 0 |
+| 6 Host | X | X | X | X | X | X | 0 | 0 | 0 |
+| 7 Agent tools | 0 | 0 | X | X | 0 | X | X | 0 | 0 |
+| 8 Evidence | 0 | 0 | 0 | 0 | 0 | X | X | X | 0 |
+| 9 Operator commands | X | 0 | 0 | X | X | X | X | X | X |
 
 The path rules come before the manifest. `file-watcher.ts` owns the shape of a scope that it needs (`ScopePaths`), and the manifest declares scopes of that shape, so the two modules do not depend on each other.
 
@@ -191,6 +193,7 @@ The command line uses one function of `commands.ts`: `witnessInput`, which build
 | 5 / file-watcher | A witness or deliver command needs to know which scope owns a path. |
 | 7 / commands | The agent tools start a declared command themselves, without the host. |
 | 7 / operator-auth | An agent tool can sign as the operator. |
+| 8 / commands | A bundle can be checked only by running a witness again. |
 
 ## Changing the design
 

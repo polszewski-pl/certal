@@ -4,9 +4,9 @@ An exit code of 0 does not show that a test ran. `node --test` answers 0 for a f
 
 | Verdict | When |
 | --- | --- |
-| `PASS` | Every required test ran and passed, and nothing else in the run failed |
+| `PASS` | Every declared test file ran to its end, every required test passed, and nothing else failed |
 | `FAIL` | An assertion failed |
-| `UNKNOWN` | A required test is missing, skipped, `todo` or ambiguous, a test broke without a failed assertion, the time ran out, or the report is absent, cut, inconsistent or from another run |
+| `UNKNOWN` | A required test is missing, skipped, `todo` or ambiguous, a test file is missing, empty or ended early, a test broke without a failed assertion, the time ran out, or the report is absent, cut, inconsistent or from another run |
 
 Certal accepts only `PASS`. `FAIL` means that a test showed a wrong answer. `UNKNOWN` means that nothing was shown, also when the change itself throws a `TypeError`. Both reject the batch and count toward the failures in a row that halt a task.
 
@@ -36,7 +36,7 @@ It needs Node 24 or newer and no packages. Copy the `.mjs` files of this example
 | `staged` | Where the agent puts the new version of a file, under the same relative path |
 | `files` | The files that a batch may change |
 | `checks` | The directory with the tests and their helpers |
-| `tests` | The test files to run, below `checks` |
+| `tests` | The test files to run, below `checks`. Node reads them as patterns, so avoid `*`, `?`, `[` and `{` in their names. |
 | `required` | Tests that must run and pass. Join the names of suites and tests with ` > `. |
 | `minPassed` | Optional. The smallest number of passed tests. The default is the number of required tests. |
 | `knownBad` | A version of the files with the defect that the tests must find, under the same relative paths |
@@ -50,7 +50,7 @@ All paths are relative to the directory of `certal.json` and use forward slashes
 {
   "version": 1,
   "profile": "custom",
-  "policy": { "requiredWitnessStages": ["L0"] },
+  "policy": { "requiredWitnessStages": ["L0"], "maxCpuMs": 600000 },
   "scopes": [{ "id": "source", "classId": "file", "paths": ["src/**"] }],
   "tools": { "edit": { "reversibility": "REVERSIBLE", "supportsCas": false } },
   "witness": {
@@ -67,16 +67,19 @@ All paths are relative to the directory of `certal.json` and use forward slashes
 
 `resultMode` must be `json-v1`. In the default mode the witness refuses to answer, because Certal would read its exit code. Do not use `whenPathsMatch` with it.
 
+`budgetCpuMs` limits one phase. The time of both phases of every batch counts toward `maxCpuMs` of the task, which is 60000 by default. When it is used up, further batches do not pass. Choose it for the number of batches that you expect.
+
 With the default policy a new tool starts in SHADOW, so a batch that passes still waits for the approval of the operator.
 
 ## What one check does
 
-1. The agent writes the new version to `staged/src/price.mjs` and proposes its SHA-256 for `src/price.mjs`.
+1. The agent writes the new version to `staged/src/price.mjs` and proposes `{"objectId": "src/price.mjs", "field": "sha256", "value": "<digest>"}`, with the SHA-256 of the file in lowercase.
 2. The witness makes a private copy of the project, adds the staged bytes if their hash is the proposed one, and copies the checks last. The change cannot replace a test.
 3. It runs the tests with a small environment and a time limit, and judges the report.
-4. The probe repeats this with the known bad version. The same tests must find a failed assertion there. If they do not, the batch gets `UNKNOWN`, because the tests cannot see the defect.
+4. The probe repeats this with the known bad version. An assertion in a required test must fail there. If none does, the batch gets `UNKNOWN`, because the required tests cannot see the defect.
+5. After Certal accepts the batch, the agent copies the staged file to `src/price.mjs`. The witness does not see this step. See [file mode](../../../docs/reference.md) for what Certal checks then.
 
-The witness writes the reason of each verdict to stderr, such as `REQUIRED_TEST_NOT_RUN`.
+The record of the evidence names the reason of each verdict, such as `REQUIRED_TEST_NOT_RUN`. To see it without a batch, save the output of `certal witness-input` as `input.json` and run `node witness/witness.mjs witness.json < input.json`. The reason is on stderr.
 
 ## Keep and check the evidence
 
@@ -106,7 +109,7 @@ A report contains the names of your tests. To share a result without them, send 
 - The witness deletes nothing in your project and does not check the files listed in `copy`. Other uncommitted work in them takes part in the run.
 - The evidence is as trustworthy as the digest you compare it with. Take the digest from the audit log, not from the evidence directory.
 - It checks new content for a file. A proposal to delete a file gets `UNKNOWN`.
-- Packages from `node_modules` are available only when `copy` lists that directory.
+- Add `node_modules` to `copy` when the tests need packages. The copy takes time from the budget.
 
 From the Certal checkout, run the scenarios with real test files.
 

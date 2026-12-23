@@ -5,6 +5,8 @@
 - A new [reference MCP client](tools/examples/mcp-consumer/README.md) finalizes a batch once, recovers a lost reply by status and confirms a delivery only from a complete receipt for the same batch.
 - A new [reference test witness](tools/examples/test-witness/README.md) passes a change only when the declared tests ran and passed on the proposed bytes. A skipped or missing test, a file without tests, an early exit and a report of another run give `UNKNOWN`.
 - The reference test witness can keep its evidence. `verify.mjs` checks it later without running a test, and finds a changed report, script, input or Node executable.
+- New commands `certal evidence export` and `certal evidence verify`. A [bundle](docs/evidence-bundle.md) shows what Certal decided about an attempt, what happened on the way, how much of it is recorded and what became of its effects. It can be checked without the project or the server.
+- `certal witness-input` now prints `resultVersion`, `phase` and `applicability` for a stage with `"resultMode": "json-v1"`, as a live run does.
 
 ## 0.6.5
 

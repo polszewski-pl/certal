@@ -74,7 +74,7 @@ test('changed bytes of a record or a report are found', async (t) => {
   const [main, probe] = [p.result.evidenceDigest, p.result.probeEvidenceDigest];
   const files: [string | undefined, string][] = [
     [main, 'RECORD_CHANGED:main'], [probe, 'RECORD_CHANGED:probe'],
-    [p.read(main).report, 'REPORT_CHANGED:main'], [p.read(probe).report, 'REPORT_CHANGED:probe'],
+    [p.read(main).attachments[0], 'REPORT_CHANGED:main'], [p.read(probe).attachments[0], 'REPORT_CHANGED:probe'],
   ];
   for (const [digest, problem] of files) {
     const bytes = fs.readFileSync(p.file(digest));
@@ -89,10 +89,11 @@ test('changed bytes of a record or a report are found', async (t) => {
 
 test('missing files leave the check incomplete', async (t) => {
   const p = await recorded(t);
-  const { report } = p.read(p.result.evidenceDigest);
+  const { attachments: [report] } = p.read(p.result.evidenceDigest);
   fs.rmSync(p.file(report));
   assert.deepEqual(verify(p.cwd, ['evidence', ...p.digests]).problems, ['REPORT_MISSING:main']);
   assert.equal(verify(p.cwd, ['evidence', ...p.digests]).status, 'INCOMPLETE');
+  assert.equal(verify(p.cwd, ['evidence', ...p.digests, '--attempt', 'a2']).status, 'REJECTED');
   fs.rmSync(p.file(p.result.probeEvidenceDigest));
   assert.deepEqual(verify(p.cwd, ['evidence', ...p.digests]).problems, ['REPORT_MISSING:main', 'RECORD_MISSING:probe']);
 });
@@ -123,7 +124,7 @@ test('a verdict that its report does not support is rejected', async (t) => {
   const pass = { verdict: 'PASS', reason: 'REQUIRED_TESTS_PASSED' };
   for (const change of [
     (record: object) => Object.assign(record, pass),
-    (record: object) => Object.assign(record, pass, { report: null }),
+    (record: object) => Object.assign(record, pass, { attachments: [] }),
     (record: object) => Object.assign(record, { reason: 'INVALID_REPORT' }),
   ]) {
     const answer = verify(p.cwd, ['evidence', forge(p, p.result.evidenceDigest, change)]);
@@ -132,7 +133,8 @@ test('a verdict that its report does not support is rejected', async (t) => {
   }
   const broken = 'not a record';
   fs.writeFileSync(p.file(sha256(broken)), broken);
-  assert.deepEqual(verify(p.cwd, ['evidence', sha256(broken)]).problems, ['INVALID_RECORD:main']);
+  const other = [forge(p, p.result.evidenceDigest, (record) => { record.version = 2; }), forge(p, p.result.evidenceDigest, (record) => { delete record.attachments; })];
+  for (const digest of [sha256(broken), ...other]) assert.deepEqual(verify(p.cwd, ['evidence', digest]).problems, ['INVALID_RECORD:main']);
 });
 
 test('evidence describes the present setup only while nothing in it has changed', async (t) => {
@@ -155,12 +157,22 @@ test('evidence describes the present setup only while nothing in it has changed'
     assert.deepEqual(current().problems, [`NOT_CURRENT:${name}`], file);
     p.write(file, text);
   }
+  const upgraded = p.digests.map((digest) => forge(p, digest, (record) => { record.node.version = 'v0.0.0'; }));
+  assert.deepEqual(verify(p.cwd, ['evidence', ...upgraded, '--current', 'witness.json']).problems, ['NOT_CURRENT:node']);
   p.write('src/new.mjs', '');
   p.write('checks/helper.mjs', '');
   assert.deepEqual(current().problems, ['NOT_CURRENT:checks/checks/helper.mjs', 'NOT_CURRENT:tree/src/new.mjs']);
   fs.rmSync(path.join(p.cwd, 'src/new.mjs'));
   fs.rmSync(path.join(p.cwd, 'checks'), { recursive: true });
   assert.deepEqual(current().problems, ['NOT_CURRENT:checks/checks/empty.test.mjs', 'NOT_CURRENT:checks/checks/price.test.mjs']);
+});
+
+test('checks inside a copied directory are recorded as checks only', async (t) => {
+  const p = await recorded(t, { config: { copy: ['src', 'checks'] } });
+  assert.equal(p.result.verdict, 'PASS');
+  const { files } = p.read(p.result.evidenceDigest);
+  assert.deepEqual(Object.keys(files.tree), ['src/price.mjs']);
+  assert.deepEqual(Object.keys(files.checks), ['checks/empty.test.mjs', 'checks/price.test.mjs']);
 });
 
 test('a check that could not run leaves a record with its reason', async (t) => {
@@ -189,7 +201,7 @@ test('the evidence stays outside everything that a check reads', async (t) => {
 });
 
 test('wrong arguments give no answer', () => {
-  for (const args of [[], ['evidence'], ['evidence', '../x'], ['evidence', 'a'.repeat(64), '--attempt'], ['evidence', 'a'.repeat(64), '--other', 'x']]) {
+  for (const args of [[], ['evidence'], ['evidence', '../x'], Array(4).fill('a'.repeat(64)), ['evidence', 'a'.repeat(64), '--attempt'], ['evidence', 'a'.repeat(64), '--other', 'x']]) {
     const child = spawnSync(process.execPath, [verifier, ...args], { encoding: 'utf8' });
     assert.equal(child.status, 3);
     assert.equal(child.stdout, '');

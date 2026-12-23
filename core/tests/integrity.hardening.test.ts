@@ -515,6 +515,25 @@ test('witness-input: a dry run prints the document that the witness command read
   }
 });
 
+test('witness-input: a stage with JSON results gets the fields that a live run adds', async () => {
+  const dir = project({ ...WITNESS_PROJECT, witness: { L0: { ...WITNESS_PROJECT.witness.L0, resultMode: 'json-v1' } } });
+  fs.writeFileSync(path.join(dir, 'witness.mjs'), RECORDING_WITNESS);
+  const host = await open(dir);
+  try {
+    const gate = new McpGateway(host);
+    const ops = [{ objectId: 'orders/a.txt', field: 'sha256', value: 'abc123' }];
+    const { document } = await dryRun(dir, 'edit', 'orders', ops);
+    const lease = await gate.leaseAcquire('a', { scopeId: 'orders' });
+    await gate.proposeBatch('a', { attemptId: lease.attemptId, toolId: 'edit', ops });
+    const live = JSON.parse(fs.readFileSync(path.join(dir, 'witness.jsonl'), 'utf8').split('\n')[0] ?? '').input as WitnessDocument;
+    assert.deepEqual(withoutLiveFields(document as WitnessDocument), withoutLiveFields(live));
+    assert.deepEqual([live.resultVersion, live.phase, live.applicability], [1, 'main', 'REQUIRED']);
+  } finally {
+    host.close();
+    remove(dir);
+  }
+});
+
 /** Every file below a directory with the hash of its content. */
 function contentOf(dir: string): Record<string, string> {
   const found: Record<string, string> = {};
