@@ -158,7 +158,6 @@ function coverageOf(own: readonly StoredLogRow[], required: readonly string[], f
     return [{ stage: event.stage, verdict: event.verdict, evidence }];
   });
   for (const stage of required) if (!stages.some((found) => found.stage === stage)) gaps.push(`${stage}:NO_VERDICT`);
-  if (required.length === 0 && stages.length === 0) gaps.push('NO_CHECK_REQUIRED');
   return { status: gaps.length === 0 ? 'COMPLETE' : kept > 0 ? 'PARTIAL' : 'NONE', fromSeq, toSeq, stages, gaps };
 }
 

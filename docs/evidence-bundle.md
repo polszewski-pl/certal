@@ -33,7 +33,6 @@ A single "passed" would hide too much. The report keeps four findings apart, and
 | `L0:NO_DIGEST` | The stage uses the default result mode, which records no evidence |
 | `L0:main:FILE_MISSING` | The log has a digest, and the bundle does not have the file |
 | `L0:main:attachment:FILE_MISSING` | The same for a file that the evidence names in `attachments` |
-| `NO_CHECK_REQUIRED` | The policy requires no witness stage |
 
 ## What the check does
 

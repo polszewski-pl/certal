@@ -30,14 +30,14 @@ process.stdout.write(JSON.stringify({ version: 1, attemptId, verifyId, stage, ph
 `;
 const RECEIVER = "import fs from 'node:fs'; process.exitCode = process.argv[2] === 'deliver' && fs.readFileSync(0, 'utf8').includes('refuse') ? 2 : 0;";
 
-async function setup(witness: Record<string, unknown> = {}) {
+async function setup(witness: Record<string, unknown> = {}, policy: Record<string, unknown> = {}) {
   const cwd = fs.mkdtempSync(path.join(home, 'case-'));
   fs.writeFileSync(path.join(cwd, 'witness.mjs'), WITNESS);
   fs.writeFileSync(path.join(cwd, 'receiver.mjs'), RECEIVER);
   const command = [process.execPath, 'witness.mjs'];
   const receiver = (phase: string) => [process.execPath, 'receiver.mjs', phase];
   fs.writeFileSync(path.join(cwd, 'certal.json'), JSON.stringify({
-    version: 1, profile: 'custom', policy: { enforceAutonomyLadder: false, requiredWitnessStages: ['L0'] },
+    version: 1, profile: 'custom', policy: { enforceAutonomyLadder: false, requiredWitnessStages: ['L0'], ...policy },
     scopes: [{ id: 'items', classId: 'item', paths: ['items/**'] }, { id: 'other', classId: 'item', paths: ['other/**'] }],
     tools: {
       save: { reversibility: 'REVERSIBLE', supportsCas: false },
@@ -49,15 +49,15 @@ async function setup(witness: Record<string, unknown> = {}) {
   const host = await CertalHost.open({ cwd, serveOperator: false, watch: false, clock: () => now });
   const gate = new McpGateway(host);
 
-  const propose = async (value: string, toolId = 'save', key?: string) => {
-    const { attemptId = '' } = await gate.leaseAcquire('alice', { scopeId: 'items' });
+  const propose = async (value: string, toolId = 'save', key?: string, scopeId = 'items') => {
+    const { attemptId = '' } = await gate.leaseAcquire('alice', { scopeId });
     const effect = key === undefined ? {} : { effect: { key, payload: { key }, inversePayload: {} } };
-    const reply = await gate.proposeBatch('alice', { attemptId, toolId, ops: [{ objectId: 'items/1', field: 'name', value, ...effect }] });
+    const reply = await gate.proposeBatch('alice', { attemptId, toolId, ops: [{ objectId: `${scopeId}/1`, field: 'name', value, ...effect }] });
     if (value === 'PASS') assert.equal(reply.decision, 'ALLOW', reply.reason);
     return attemptId;
   };
-  const accept = async (value = 'PASS', toolId?: string, key?: string) => {
-    const attemptId = await propose(value, toolId, key);
+  const accept = async (value = 'PASS', toolId?: string, key?: string, scopeId?: string) => {
+    const attemptId = await propose(value, toolId, key, scopeId);
     const reply = await gate.finalizeBatch('alice', { attemptId });
     assert.equal(reply.decision, 'ALLOW', reply.reason);
     return attemptId;
@@ -126,6 +126,7 @@ test('a refused delivery and an undone batch stay visible next to the accepted d
 test('an accepted retry does not clear the refusals before it', async () => {
   const s = await setup();
   const first = await s.propose('FAIL');
+  await s.accept('PASS', undefined, undefined, 'other');
   const second = await s.accept('PASS');
   const third = await s.accept('PASS');
   const blocked = s.report(s.bundle(first));
@@ -175,6 +176,34 @@ test('missing observations are gaps, and an unfinished attempt is open', async (
   fs.rmSync(path.join(kept, `${probe}.json`));
   assert.deepEqual(gaps(), ['PARTIAL', 'L0:main:attachment:FILE_MISSING', 'L0:probe:FILE_MISSING']);
   assert.deepEqual(gaps(null), ['NONE', 'L0:main:FILE_MISSING', 'L0:probe:FILE_MISSING']);
+  s.host.close();
+});
+
+test('an attempt that could not start is refused, not unknown', async () => {
+  const s = await setup({}, { maxAttempts: 1 });
+  await s.accept();
+  const { result, coverage, delivery } = s.report(s.bundle(await s.propose('BLOCKED')));
+  assert.deepEqual([result.outcome, result.decision, coverage.gaps, delivery.status], ['REFUSED', 'PAUSE', ['L0:NO_VERDICT'], 'NOT_COMMITTED']);
+  s.host.close();
+});
+
+test('the refusal that halts a task is part of its history', async () => {
+  const s = await setup({}, { maxFailStreak: 2 });
+  await s.propose('FAIL');
+  const { result, trajectory } = s.report(s.bundle(await s.propose('FAIL')));
+  assert.deepEqual([result.outcome, result.decision], ['REFUSED', 'HALT']);
+  assert.deepEqual(trajectory.refusals.map(({ decision }) => decision), ['REJECT', 'HALT']);
+  s.host.close();
+});
+
+test('later entries do not change what a report says', async () => {
+  const s = await setup();
+  const attemptId = await s.accept();
+  const before = s.report(s.bundle(attemptId));
+  await s.propose('FAIL');
+  await s.host.systemPort.submit('policy', { origin: { kind: 'System', actorId: 'certal-runtime' }, roles: ['system'], authMethod: 'internal' }, { kind: 'PolicyUpdated', policy: { requiredWitnessStages: ['L0', 'L1'] } });
+  assert.deepEqual(s.host.runtime.getState().policy.requiredWitnessStages, ['L0', 'L1']);
+  assert.deepEqual(s.report(s.bundle(attemptId)), before);
   s.host.close();
 });
 
