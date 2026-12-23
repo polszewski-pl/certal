@@ -352,6 +352,42 @@ test('steps after the decision do not change its history', async () => {
   s.host.close();
 });
 
+test('what happens after an attempt has begun does not move its last accepted version', async () => {
+  const s = await setup();
+  await s.propose('FAIL');
+  const accepted = await s.accept();
+  const next = await s.propose('PASS');
+  assert.equal((await s.host.operatorCommand('undo', { batchId: accepted })).ok, true);
+  await s.gate.finalizeBatch('alice', { attemptId: next });
+  const first = s.report(s.bundle(next)).trajectory;
+  // The undo made the last step stale. The refusal before the accepted batch stays out.
+  assert.deepEqual([first.refusals.map(({ attemptId }) => attemptId), first.outsideChanges.map(({ kind }) => kind)], [[next], ['OriginUndo']]);
+  s.host.close();
+
+  const t = await setup();
+  const failed = await t.propose('FAIL');
+  const bob = { origin: { kind: 'Agent', actorId: 'bob', taskId: 't', attemptId: 'late' }, roles: ['executor'], authMethod: 'mcp' } as const;
+  await t.host.runtime.submit('open-late', bob, { kind: 'OpenAttempt', attemptId: 'late', taskId: 't', toolId: 'save', clusterId: 'c', executorId: 'bob', scopeId: 'items', classId: 'item', expectedScopeHash: 'x' });
+  await t.accept();
+  const batch = t.host.runtime.getStore().readLogFrom(0).map(({ envelope }) => envelope.event).findLast((event) => event.kind === 'SubmitBatch');
+  assert.ok(batch);
+  assert.equal((await t.host.runtime.submit('submit-late', bob, { ...batch, attemptId: 'late', executorId: 'bob' })).decision.code, 'REJECT');
+  const refused = t.report(t.bundle('late')).trajectory.refusals.map(({ attemptId }) => attemptId);
+  assert.ok(refused.includes(failed) && refused.includes('late'), refused.join());
+  t.host.close();
+});
+
+test('a stopped start in another scope is not part of the history', async () => {
+  const s = await setup();
+  const { decision } = await s.host.runtime.submit('open-other', { origin: { kind: 'Agent', actorId: 'alice', taskId: 't', attemptId: 'elsewhere' }, roles: ['executor'], authMethod: 'mcp' }, {
+    kind: 'OpenAttempt', attemptId: 'elsewhere', taskId: 't', toolId: 'save', clusterId: 'c', executorId: 'alice', scopeId: 'other', classId: 'item', expectedScopeHash: 'x',
+  });
+  assert.equal(decision.code, 'REJECT');
+  assert.equal(s.report(s.bundle(await s.accept())).trajectory.status, 'CLEAN');
+  assert.deepEqual(s.report(s.bundle(await s.accept('PASS', undefined, undefined, 'other'))).trajectory.refusals.map(({ attemptId }) => attemptId), ['elsewhere']);
+  s.host.close();
+});
+
 test('an undo that Certal refused changed nothing', async () => {
   const s = await setup();
   const batchId = await s.accept();
