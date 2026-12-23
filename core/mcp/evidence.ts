@@ -137,12 +137,14 @@ interface Attempt {
   readonly undone: { readonly seq: number; readonly all: boolean } | null;
 }
 
-function attemptsIn(rows: readonly StoredLogRow[]): ReadonlyMap<string, Attempt> {
-  const byId = Map.groupBy(rows.filter((row) => attemptOf(row) !== null), (row) => attemptOf(row) as string);
+/** The attempts in a scope, with all their steps: the kernel logs some refusals without the scope. */
+function attemptsIn(scopeId: string, rows: readonly StoredLogRow[]): ReadonlyMap<string, Attempt> {
+  const byId = [...Map.groupBy(rows.filter((row) => attemptOf(row) !== null), (row) => attemptOf(row) as string)]
+    .filter(([, own]) => own.some(({ entry }) => entry.scopeId === scopeId));
   const undos = new Map(rows.flatMap(({ entry, envelope: { event } }) =>
     event.kind === 'OriginUndo' && entry.undoReport !== undefined && entry.undoReport.appliedFields.length > 0
       ? [[event.batchId, { seq: entry.serverSeq, all: entry.undoReport.skippedConflicts.length === 0 }] as const] : []));
-  return new Map([...byId].map(([id, own]) => {
+  return new Map(byId.map(([id, own]) => {
     const accepted = own.find(accepts);
     return [id, {
       rows: own,
@@ -187,9 +189,10 @@ function trajectoryOf(own: Attempt, others: readonly Attempt[], scope: readonly 
   const outsideChanges = scope.flatMap(({ entry, envelope: { event } }): EvidenceReport['trajectory']['outsideChanges'] => {
     const { serverSeq: seq, origin: { actorId } } = entry;
     if (seq > toSeq) return [];
+    const sinceAccepted = (object: string) => seq > (accepted.get(object) ?? seq);
     // A reported edit took place, also when the halted task did not take it over.
-    if (event.kind === 'HumanEdit' && (seq >= start || seq > (accepted.get(event.objectId) ?? seq))) return [{ seq, actorId, kind: event.kind, target: event.objectId }];
-    return event.kind === 'OriginUndo' && entry.applied && seq >= start ? [{ seq, actorId, kind: event.kind, target: event.batchId }] : [];
+    if (event.kind === 'HumanEdit' && (seq >= start || sinceAccepted(event.objectId))) return [{ seq, actorId, kind: event.kind, target: event.objectId }];
+    return event.kind === 'OriginUndo' && entry.applied && (seq >= start || entry.undoReport?.appliedFields.some(({ objectId }) => sinceAccepted(objectId))) ? [{ seq, actorId, kind: event.kind, target: event.batchId }] : [];
   });
   return {
     status: outsideChanges.length > 0 ? 'OUTSIDE_CHANGE' : refusals.length > 0 ? 'REFUSALS' : 'CLEAN',
@@ -248,13 +251,12 @@ function evidenceReport({ store }: AuditedLog, last: LastStates, attemptId: stri
   if (opened?.envelope.event.kind !== 'OpenAttempt') throw new EvidenceError('ATTEMPT_NOT_FOUND');
   const { taskId, toolId, scopeId, executorId: agentId } = opened.envelope.event;
 
-  const scope = log.filter(({ entry }) => entry.scopeId === scopeId);
-  const own = attemptsIn(scope).get(attemptId) as Attempt;
+  const own = attemptsIn(scopeId, log).get(attemptId) as Attempt;
   const committed = own.rows.find(accepts);
   const decided = committed ?? (own.rows.findLast(({ entry }) => STEPS.includes(entry.kind)) as StoredLogRow);
   const toSeq = seqOf(decided);
   // What another attempt did after the decision is not part of the way there.
-  const others = [...attemptsIn(scope.filter((row) => seqOf(row) <= toSeq))].flatMap(([id, attempt]) => (id === attemptId ? [] : [attempt]));
+  const others = [...attemptsIn(scopeId, log.filter((row) => seqOf(row) <= toSeq))].flatMap(([id, attempt]) => (id === attemptId ? [] : [attempt]));
 
   const batches = own.rows.filter(({ entry }) => entry.kind === 'SubmitBatch');
   const submitted = batches.findLast(({ entry }) => entry.applied) ?? batches.at(-1);
@@ -275,7 +277,7 @@ function evidenceReport({ store }: AuditedLog, last: LastStates, attemptId: stri
       policyHash: hashCanonical('policy_history', 1, policies),
     },
     result: { outcome, decision: decided.entry.decision.code, reason: decided.entry.decision.reason, seq: toSeq },
-    trajectory: trajectoryOf(own, others, scope, toSeq),
+    trajectory: trajectoryOf(own, others, log.filter(({ entry }) => entry.scopeId === scopeId), toSeq),
     coverage: coverageOf(own.rows, required, read),
     delivery: receipt
       ? {

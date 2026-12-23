@@ -307,6 +307,51 @@ test('coordination between agents and the work of others leave the history clean
   s.host.close();
 });
 
+test('an undo of an older batch counts for the object that it changed', async () => {
+  const s = await setup();
+  const older = await s.accept();
+  await s.accept('PASS', undefined, undefined, undefined, '1', 'size');
+  assert.equal((await s.host.operatorCommand('undo', { batchId: older })).ok, true);
+  const other = s.report(s.bundle(await s.accept('PASS', undefined, undefined, undefined, '2')));
+  assert.equal(other.trajectory.status, 'CLEAN');
+  const { trajectory } = s.report(s.bundle(await s.accept('PASS', undefined, undefined, undefined, '1', 'size')));
+  assert.deepEqual([trajectory.status, trajectory.outsideChanges.map(({ target }) => target)], ['OUTSIDE_CHANGE', [older]]);
+  s.host.close();
+});
+
+test('one accepted object does not settle a refusal of two', async () => {
+  const s = await setup();
+  const both = async (value: string) => {
+    const { attemptId = '' } = await s.gate.leaseAcquire('alice', { scopeId: 'items' });
+    await s.gate.proposeBatch('alice', { attemptId, toolId: 'save', ops: ['1', '2'].map((object) => ({ objectId: `items/${object}`, field: 'name', value })) });
+    return attemptId;
+  };
+  const failed = await both('FAIL');
+  await s.accept();
+  assert.deepEqual(s.report(s.bundle(await both('PASS'))).trajectory.refusals.map(({ attemptId }) => attemptId), [failed]);
+  s.host.close();
+});
+
+test('steps after the decision do not change its history', async () => {
+  const s = await setup();
+  const bob = { origin: { kind: 'Agent', actorId: 'bob', taskId: 't', attemptId: 'late' }, roles: ['executor'], authMethod: 'mcp' } as const;
+  await s.host.runtime.submit('open-late', bob, { kind: 'OpenAttempt', attemptId: 'late', taskId: 't', toolId: 'save', clusterId: 'c', executorId: 'bob', scopeId: 'items', classId: 'item', expectedScopeHash: 'x' });
+  const attemptId = await s.accept();
+  const before = s.report(s.bundle(attemptId));
+  assert.equal(before.trajectory.status, 'CLEAN');
+  const batch = s.host.runtime.getStore().readLogFrom(0).map(({ envelope }) => envelope.event).find((event) => event.kind === 'SubmitBatch');
+  assert.ok(batch);
+  const alice = { ...bob, origin: { ...bob.origin, actorId: 'alice', attemptId } };
+  assert.equal((await s.host.runtime.submit('submit-late', bob, { ...batch, attemptId: 'late', executorId: 'bob' })).decision.code, 'REJECT');
+  assert.equal((await s.host.runtime.submit('finalize-again', alice, { kind: 'FinalizeBatch', attemptId })).decision.code, 'REJECT');
+  assert.deepEqual(s.host.runtime.getStore().readLogFrom(0).slice(-2).map(({ entry }) => entry.kind), ['SubmitBatch', 'FinalizeBatch']);
+  assert.deepEqual(s.report(s.bundle(attemptId)), before);
+  // For the next change of the object they are part of the way there, although the kernel logs them without the scope.
+  const { refusals } = s.report(s.bundle(await s.accept())).trajectory;
+  assert.deepEqual(refusals.map((refusal) => [refusal.attemptId, refusal.kind]), [['late', 'SubmitBatch'], [attemptId, 'FinalizeBatch']]);
+  s.host.close();
+});
+
 test('an undo that Certal refused changed nothing', async () => {
   const s = await setup();
   const batchId = await s.accept();
@@ -334,9 +379,13 @@ test('the report names the proposal that was taken over, not a later one', async
 test('a cancelled attempt has ended without a refused step', async () => {
   const s = await setup();
   const attemptId = await s.propose('PASS');
+  assert.equal((await s.gate.leaseAcquire('bob', { scopeId: 'items' })).decision, 'REJECT');
   assert.equal((await s.host.runtime.submit('cancel', HUMAN, { kind: 'CancelAttempt', attemptId, reason: 'not needed' })).decision.code, 'ALLOW');
   const { result, trajectory } = s.report(s.bundle(attemptId));
   assert.deepEqual([result.outcome, result.decision, result.reason, trajectory.status], ['REFUSED', 'ALLOW', 'ATTEMPT_CANCELLED', 'CLEAN']);
+  // The lease that Bob did not get before is no part of his change: lease, attempt, batch, verdict and decision.
+  const { fromSeq, toSeq } = s.report(s.bundle(await s.accept('PASS', undefined, undefined, undefined, '5', undefined, 'bob'))).trajectory;
+  assert.equal(toSeq - fromSeq, 4);
   s.host.close();
 });
 
