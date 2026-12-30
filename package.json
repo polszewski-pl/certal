@@ -97,7 +97,7 @@
     "prepack": "npm run build && node tools/windows-helper.mjs check-package"
   },
   "devDependencies": {
-    "@biomejs/biome": "2.6.11",
+    "@biomejs/biome": "2.6.12",
     "@types/node": "^24.19.4",
     "typescript": "^7.0.2"
   }
